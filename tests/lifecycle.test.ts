@@ -24,28 +24,27 @@ it('keeps automatic work opt-in, coalesces edits while busy and clears timers on
 		},
 		manifest: { id: 'gdrive-vault-sync-xhs' },
 		auth: { hasCredentials: () => true },
-		isBusy: false,
 		triggerSync: vi.fn(),
 		register: cleanup,
 		registerEvent: vi.fn(),
 		registerDomEvent: vi.fn(),
 	};
-	const scheduler = new SyncScheduler(plugin as unknown as GDriveVaultSyncPlugin);
+	const scheduler = new SyncScheduler(plugin as unknown as GDriveVaultSyncPlugin, vi.fn());
 	scheduler.start();
 	const edit = listeners.get('modify')!;
 	edit({ path: 'a.md' });
 	await vi.advanceTimersByTimeAsync(180000);
 	expect(plugin.triggerSync).not.toHaveBeenCalled();
-	plugin.settings.autoSync = true;
-	plugin.settings.pollIntervalMin = 3;
-	scheduler.refresh();
-	plugin.isBusy = true;
-	edit({ path: 'a.md' });
-	edit({ path: 'b.md' });
-	await vi.advanceTimersByTimeAsync(20000);
-	expect(plugin.triggerSync).not.toHaveBeenCalled();
-	plugin.isBusy = false;
-	scheduler.onIdle();
+	await scheduler.saveSettings(async () => {
+		plugin.settings.autoSync = true;
+		plugin.settings.pollIntervalMin = 3;
+	});
+	await scheduler.withOperation(async () => {
+		edit({ path: 'a.md' });
+		edit({ path: 'b.md' });
+		await vi.advanceTimersByTimeAsync(20000);
+		expect(plugin.triggerSync).not.toHaveBeenCalled();
+	});
 	await vi.advanceTimersByTimeAsync(15000);
 	expect(plugin.triggerSync).toHaveBeenCalledTimes(1);
 	edit({ path: 'c.md' });

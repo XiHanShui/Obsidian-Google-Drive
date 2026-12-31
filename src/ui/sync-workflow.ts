@@ -21,15 +21,13 @@ export type SyncRequest =
 
 interface WorkflowContext {
 	plugin: GDriveVaultSyncPlugin;
-	scheduler?: SyncScheduler;
-	tracking?: EditTracking;
+	scheduler: SyncScheduler;
 	signal: AbortSignal;
 	redraw: () => void;
-	persistPause: (value: 'manual' | null) => Promise<void>;
 }
 
 export async function runWorkflow(request: SyncRequest, workflow: WorkflowContext): Promise<SyncResult | null> {
-	const { plugin, scheduler, signal, redraw, persistPause } = workflow;
+	const { plugin, scheduler, signal, redraw } = workflow;
 	const { manual, kind } = request;
 	const tool = kind === 'tool' ? request.tool : undefined;
 	const onlyFile = kind === 'file' ? request.path : undefined;
@@ -57,13 +55,7 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 		progressNotice?.setMessage(label);
 	};
 
-	try {
-		if (resumeAutomatic && typeof plugin.settings.automaticPause === 'number') {
-			// 先把到期转为手动暂停，关闭预览或重启都不再触发。
-			plugin.settings.automaticPause = 'manual';
-			scheduler?.refresh();
-			await persistPause('manual');
-		}
+	const execute = async (tracking: EditTracking) => {
 		const loaded = manual && !resumeAutomatic ? undefined : await plugin.store.load();
 		signal.throwIfAborted();
 		if (loaded?.pendingMerge && resumeAutomatic) {
@@ -95,11 +87,10 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 			else plugin.setStatus('Drive: Idle', 'idle');
 			return null;
 		}
-		const result = await runSync({
-			...context, ...workflow.tracking, loaded,
+		return runSync({
+			...context, ...tracking, loaded,
 			allowInitial: manual && !resumeAutomatic,
 			resumeAutomatic,
-			pauseRequested: () => !paused && !!plugin.settings.automaticPause,
 			preview,
 			resumePath,
 			onlyFile,
@@ -115,14 +106,13 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 				return decision;
 			},
 		});
+	};
 
+	try {
+		const result = await scheduler.withSync(request, signal, execute);
 		signal.throwIfAborted();
-		if (resumeAutomatic && result.status === 'ok' && !result.pendingMerge) {
-			await persistPause(null);
-			signal.throwIfAborted();
-			scheduler?.refresh();
-			new Notice('Automatic sync resumed.');
-		}
+		if (!result) return null;
+		if (resumeAutomatic && !plugin.settings.automaticPause) new Notice('Automatic sync resumed.');
 		if (result.errors.length) {
 			const message = failureSummary(result, plugin.settings);
 			await plugin.store.saveFailure(message);
