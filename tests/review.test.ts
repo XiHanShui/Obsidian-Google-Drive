@@ -47,11 +47,11 @@ function setup(local: Record<string, string> = {}, cloud: Record<string, string>
 	};
 	const options: SyncExecutorOptions = {
 		app: env.app as never, drive: drive as unknown as GoogleDriveClient, store,
-		pluginId: 'test', allowInitial: true, accountId: 'account', settings: { ...DEFAULT_SETTINGS },
+		pluginId: 'test', allowInitial: true, auth: { getAccountId: async () => 'account' }, settings: { ...DEFAULT_SETTINGS },
 		review: async () => 'sync',
 	};
 	const run = (opts: Partial<SyncExecutorOptions> = {}) => runSync({ ...options, ...opts });
-	return { ...env, options, run, drive, store, cloud };
+	return { ...env, options: { ...options, accountId: 'account' }, run, drive, store, cloud };
 }
 
 it('does not mark an untagged Drive folder or create a missing one during lookup', async () => {

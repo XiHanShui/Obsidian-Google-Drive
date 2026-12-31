@@ -1,4 +1,3 @@
-import { type ConfigChoices, compareConfig, resolveConfig } from './config-conflicts';
 import type { App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
 import type { SyncStore } from '../state/sync-store';
@@ -6,59 +5,35 @@ import type { PluginSettings, SyncPlan, SyncProgress, SyncState } from '../types
 import { ancestorDirsOf, isConfigPath, syncFilter } from '../utils/path';
 import { foldDirectoryMove } from './directory-moves';
 import { reserveCopies } from './effects';
-import { applyReceiptChoice, receiveOnly } from './receive-only';
+import { receiveOnly } from './receive-only';
 import { buildSyncPlan } from './planner';
 import { changedFiles } from './incremental';
 import { fetchRemote, remoteTree, requireRoot, syncTarget } from './remote';
 import { prepareFile } from './single-file';
 import { scanLocalVault } from './scanner';
 
-export type Decision = { config: ConfigChoices } | 'receive' | 'sync' | 'create' | false;
-export interface ReviewData {
-	compareConfig: (path: string) => ReturnType<typeof compareConfig>;
-	plan: SyncPlan;
-	receivePlan?: SyncPlan;
-	folderName: string;
-	accountId: string;
-	vaultName: string;
-	root: string;
-	initial: boolean;
-	pendingMerge: boolean;
-	remoteCount: number;
-	changed: boolean;
-	resumePath?: string;
-	missingBaseline?: boolean;
-}
-
-export interface SyncExecutorOptions {
+export interface SyncContext {
 	app: App;
 	pluginId: string;
 	drive: GoogleDriveClient;
 	store: SyncStore;
-	loaded?: SyncState;
 	settings: PluginSettings;
 	accountId: string;
 	allowInitial?: boolean;
-	resumeAutomatic?: boolean;
-	pauseRequested?: () => boolean;
-	preview?: boolean;
 	resumePath?: string;
 	onlyFile?: string;
-	review?: (data: ReviewData) => Promise<Decision>;
 	signal?: AbortSignal;
 	forceFullScan?: boolean;
 	dirtyPaths?: ReadonlySet<string> | null;
 	reviewChanges?: () => ReadonlySet<string> | null;
-	onCommitted?: (base: SyncState['base']) => Promise<void> | undefined;
 	onProgress?: (progress: SyncProgress) => void;
 }
 
-export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncState, copyDate = new Date(), reviewed?: SyncPlan) {
+export async function prepareSync(options: SyncContext, state: SyncState, copyDate = new Date(), reviewed?: SyncPlan) {
 	const { app, store, settings, pluginId, drive, accountId, onProgress, signal } = options;
 	const check = () => signal?.throwIfAborted();
 	const { vault } = app;
 	const { configDir } = vault;
-	const state = loaded ?? await store.load();
 	// 路径来自用户文件名，不能与 Object 原型上的键混淆。
 	Object.setPrototypeOf(state.base, null);
 	check();
@@ -176,106 +151,10 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 	return { state, snapshot, checkpoint, plan, targetFile: undefined, receivePlan, remote, initial, returning: [...returning], resumePath };
 }
 
-type Prepared = Awaited<ReturnType<typeof prepareSync>>;
+export type Prepared = Awaited<ReturnType<typeof prepareSync>>;
 
-async function verifyReviewRoot(drive: GoogleDriveClient, { state, checkpoint }: Pick<Prepared, 'state' | 'checkpoint'>) {
+export async function verifyReviewRoot(drive: GoogleDriveClient, { state, checkpoint }: Pick<Prepared, 'state' | 'checkpoint'>) {
 	if (!state.rootFolderId || checkpoint.verified) return;
 	checkpoint.folderName = await requireRoot(drive, state.rootFolderId);
 	checkpoint.verified = true;
-}
-
-function reviewData(p: Prepared, changed: boolean, options: SyncExecutorOptions): ReviewData {
-	return {
-		compareConfig: path => compareConfig(options, p.plan, path),
-		resumePath: p.resumePath,
-		missingBaseline: p.returning.some(path => !p.state.base[path]),
-		initial: p.initial, plan: p.plan, receivePlan: p.receivePlan, changed,
-		pendingMerge: !!p.state.pendingMerge,
-		root: p.state.rootFolderId, folderName: p.checkpoint.folderName ?? p.state.target!.folderName,
-		accountId: p.state.target!.accountId, vaultName: p.state.target!.vaultName,
-		remoteCount: Object.keys(p.state.remoteNodes).length,
-	};
-}
-
-// 异步读盘完成顺序可能不同，比较内容时忽略动作排列顺序。
-function signature(data: Prepared) {
-	const { state, plan, snapshot } = data;
-	// 合并目录操作后，动作本身不再携带各子项的版本。
-	const versions: string[] = [];
-	const capture = (source: string, local = source) => {
-		const path = source.replace(/\/$/, '');
-		const base = state.base[path];
-		versions.push(JSON.stringify([path, base && state.remoteNodes[base.id], snapshot.files[local]]));
-	};
-	for (const path of [...plan.deletePreview.local, ...plan.deletePreview.remote]) capture(path);
-	for (const action of plan.actions) {
-		if ('remote' in action) {
-			const { id } = action.remote;
-			versions.push(JSON.stringify([id, state.remoteNodes[id]?.version]));
-		}
-		if (action.kind === 'remoteMove') capture(action.fromPath, action.toPath);
-		if (action.kind !== 'renameFolder') continue;
-		const { fromPath, toPath, onDrive, descendants } = action;
-		for (const path of [fromPath, ...descendants]) {
-			capture(path, onDrive ? toPath + path.slice(fromPath.length) : path);
-		}
-	}
-	return JSON.stringify([
-		versions.sort(), data.targetFile?.nodes,
-		state.rootFolderId, state.revision, state.target, state.pendingMerge, data.checkpoint.folderName,
-		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
-		data.receivePlan?.actions.map(a => JSON.stringify(a)).sort(),
-	]);
-}
-
-export async function approvedSync(options: SyncExecutorOptions) {
-	const { drive, review, signal, settings } = options;
-	const saved = options.loaded ?? await options.store.load();
-	if (saved.pendingMerge && !options.allowInitial) return 'paused' as const;
-	const copyDate = new Date();
-	let current = await prepareSync(options, saved, copyDate);
-	if (options.pauseRequested?.()) return;
-	if (options.resumeAutomatic) {
-		await verifyReviewRoot(drive, current);
-		if (!current.returning.length && current.plan.actions.every(a =>
-			a.kind === 'converge' || a.kind === 'convergeFolder' || a.kind === 'pruneBase')) return current;
-	}
-	const { local, remote } = current.plan.deletePreview;
-	const count = local.length + remote.length;
-	const bulk = settings.massDeleteThreshold > 0 && count >= settings.massDeleteThreshold;
-	const directory = local.some(p => p.endsWith('/')) || remote.some(p => p.endsWith('/'));
-	const required = options.resumeAutomatic || current.returning.length || options.forceFullScan || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
-	if (!required) return current;
-	if (!review) return;
-	await verifyReviewRoot(drive, current);
-	let changed = false;
-	for (;;) {
-		signal?.throwIfAborted();
-		const decision = await review(reviewData(current, changed, options));
-		signal?.throwIfAborted();
-		if (!decision) return;
-		const before = signature(current);
-		current = await prepareSync(options, undefined, copyDate, current.plan);
-		await verifyReviewRoot(drive, current);
-		signal?.throwIfAborted();
-		if (options.pauseRequested?.()) return;
-		if (before !== signature(current)) {
-			changed = true;
-			continue;
-		}
-		const { state, checkpoint, initial } = current;
-		if (!state.rootFolderId) {
-			if (!initial || decision !== 'create') throw new Error('Choose an existing Drive folder.');
-			state.rootFolderId = await drive.createRootFolder(state.target!.folderName);
-			await requireRoot(drive, state.rootFolderId);
-			checkpoint.token = await drive.getStartPageToken();
-			if (!checkpoint.token) throw new Error('Missing Drive checkpoint.');
-			checkpoint.verified = true;
-		} else if (decision === 'create') {
-			throw new Error('The sync target changed. Preview again.');
-		}
-		applyReceiptChoice(current, decision === 'receive');
-		if (typeof decision === 'object') current.plan = resolveConfig(current.plan, decision.config);
-		return current;
-	}
 }

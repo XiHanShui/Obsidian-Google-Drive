@@ -1,10 +1,10 @@
 import { remoteFileAt } from '../drive/tree';
 import type { RemoteNode, SyncState } from '../types';
 import { ancestorDirsOf, baseNameOf } from '../utils/path';
-import type { SyncExecutorOptions } from './prepare';
+import type { SyncContext } from './prepare';
 import { matchesTarget, syncTarget, requireRoot, ROOT_ERROR } from './remote';
 
-export async function lookupTargetFile(options: SyncExecutorOptions, state: SyncState, path: string, allowNew = false) {
+export async function lookupTargetFile(options: SyncContext, state: SyncState, path: string, allowNew = false) {
 	const { drive, settings, accountId, app, signal } = options;
 	const vaultName = app.vault.getName();
 	if (!matchesTarget(state, syncTarget(settings, vaultName, accountId))) throw new Error(ROOT_ERROR);

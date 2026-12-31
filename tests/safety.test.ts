@@ -115,7 +115,7 @@ function fixture(
 		});
 		return runSync({
 			app: env.app as never,
-			accountId: 'account',
+			auth: { getAccountId: async () => 'account' },
 			store,
 			drive: drive as unknown as GoogleDriveClient,
 			pluginId,
@@ -294,7 +294,7 @@ it('aborts before applying a download or saving a checkpoint after unload', asyn
 	await expect(
 		runSync({
 			app: env.app as never,
-			accountId: 'account',
+			auth: { getAccountId: async () => 'account' },
 			pluginId,
 			drive: drive as unknown as GoogleDriveClient,
 			store,
@@ -313,7 +313,7 @@ it('refuses a different account even with an unchanged root name', async () => {
 	await expect(
 		runSync({
 			app: env.app as never,
-			accountId: 'other',
+			auth: { getAccountId: async () => 'other' },
 			pluginId,
 			drive: drive as unknown as GoogleDriveClient,
 			store,
@@ -385,7 +385,7 @@ it('does not auto-bind an empty index or silently replace a damaged one', async 
 	const sync = () =>
 		runSync({
 			app: env.app as never,
-			accountId: 'account',
+			auth: { getAccountId: async () => 'account' },
 			pluginId,
 			drive: drive as unknown as GoogleDriveClient,
 			store,
@@ -435,7 +435,7 @@ it.each([false, true])(
 		async function sync(device: 0 | 1) {
 			const result = await runSync({
 				app: (device === 0 ? desktop : mobile).app as never,
-				accountId: 'account',
+				auth: { getAccountId: async () => 'account' },
 				pluginId,
 				drive: drive as unknown as GoogleDriveClient,
 				store: stores[device]!,
@@ -569,7 +569,7 @@ it.each([true, false])('renames an intact nested directory once, onDrive = %s', 
 	drive.listChanges.mockResolvedValue({ changes: [], newStartPageToken: 'after' });
 	const next = await runSync({
 		app: env.app as never,
-		accountId: 'account',
+		auth: { getAccountId: async () => 'account' },
 		store,
 		drive: drive as unknown as GoogleDriveClient,
 		pluginId,
@@ -824,7 +824,7 @@ it.each([
 	await env.adapter.write(path, 'new');
 	drive.updateFile.mockResolvedValue(node('f', file, 'dir', 'new'));
 	const result = await runSync({
-		app: env.app as never, accountId: 'account', pluginId,
+		app: env.app as never, auth: { getAccountId: async () => 'account' }, pluginId,
 		drive: drive as unknown as GoogleDriveClient, store,
 		settings: { ...DEFAULT_SETTINGS, syncConfigDir: config },
 		review: async ({ plan }) => {
