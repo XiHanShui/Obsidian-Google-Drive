@@ -45,6 +45,13 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	if (state.pendingMerge) result.pendingMerge = true;
 	result.skipped = plan.summary.skipped;
 	const { actions, deletePreview } = plan;
+	const unresolved = actions.flatMap(a => a.kind === 'conflict' && !a.receive && a.local.isConfig ? [a.path] : []);
+	const pending = new Set(unresolved);
+	for (const a of actions) if ('configResolution' in a && a.configResolution) pending.add(a.path);
+	if (!options.onlyFile && state.configConflicts?.length && !pending.size) {
+		delete state.configConflicts;
+		checkpoint.dirty = true;
+	}
 	if (!actions.length) {
 		if (options.onlyFile) return finish('ok');
 		state.lastSyncAt = Date.now();
@@ -78,10 +85,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const folderCreated = () => { result.folderCreates++; };
 	const local = localFiles(app, snapshot, check, folderCreated);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
-	const transfer = transfers(state, drive, local, ensureRemote, check);
+	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget);
 	const byKind = <K extends SyncAction['kind']>(kind: K) =>
 		actions.filter((a): a is Extract<SyncAction, { kind: K }> => a.kind === kind);
-	let completed = 0;
+	let completed = unresolved.length;
 	const total = actions.length;
 	const attempt = async (act: SyncAction, work: () => Promise<void>) => {
 		// 只在动作之间暂停，让已发出的写入和冲突副本完整落盘。
@@ -90,9 +97,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		try {
 			check();
 			await work();
+			pending.delete(path);
 		} catch (error) {
-			const message =
-				act.kind + ' ' + path + ': ' + (error instanceof Error ? error.message : String(error));
+			const message = pending.has(path) ? 'Configuration unchanged or unverified. Preview again: ' + path
+				: act.kind + ' ' + path + ': ' + (error instanceof Error ? error.message : String(error));
 			result.errors.push(message);
 			store.log('error', message);
 		}
@@ -180,13 +188,13 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		4,
 		(act) =>
 			attempt(act, async () => {
-				await transfer.download(act.remote, act.isConfig);
+				await transfer.download(act);
 				result.downloads++;
 				await received?.(state.base[act.path]!);
 			}),
 	);
 	await mapBySize(
-		byKind('conflict'),
+		byKind('conflict').filter(a => a.receive || !a.local.isConfig),
 		(a) => Math.max(a.local.size, a.remote.size),
 		// 不同目录的同名文件可能同时恢复到同一个本地目录。
 		state.pendingMerge ? 1 : 2,
@@ -272,12 +280,14 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	check();
 	onProgress?.({ phase: 'saving', completed, total, detail: 'Saving sync state' });
 	const paused = options.pauseRequested?.() && completed < total;
-	if (!paused && !result.errors.length && !options.onlyFile) {
+	if (pending.size) result.configConflicts = [...pending];
+	if (!options.onlyFile) state.configConflicts = result.configConflicts;
+	if (!paused && !result.errors.length && !pending.size && !options.onlyFile) {
 		state.changesPageToken = checkpoint.token;
 		state.lastSyncAt = Date.now();
 	}
 	await store.save(state, check);
 	if (paused && !result.errors.length) return finish('paused');
 	if (!result.errors.length && !options.onlyFile && !signal?.aborted) await options.onCommitted?.(state.base);
-	return finish(result.errors.length ? 'partial' : 'ok');
+	return finish(result.errors.length || unresolved.length ? 'partial' : 'ok');
 }

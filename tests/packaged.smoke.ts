@@ -470,8 +470,17 @@ it('leaves both configuration originals intact with a visible unresolved conflic
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
 	expect(writes.size).toBe(0);
 	expect(await adapter.read(path)).toBe('mine');
-	expect(messages.at(-1)).toContain('↑0 ↓0 · 1 failed');
+	expect(messages.at(-1)).toMatch(/↑0 ↓0.*Bookmarks.*\.obsidian\/bookmarks.json.*Preview sync/);
 	stop();
+	messages.length = 0;
+	const unload = await load();
+	await vi.advanceTimersByTimeAsync(360000);
+	expect(messages.filter(m => m.includes('Preview sync'))).toEqual([]);
+	expect(messages.at(-1)).toContain('Bookmarks');
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
+	expect(writes.size).toBe(0);
+	expect(await adapter.read(path)).toBe('mine');
+	unload();
 });
 
 it('counts identical files separately from affected paths and transfers nothing', async () => {
@@ -1361,5 +1370,86 @@ it('opens and compares distinct recovery copies for same-named notes while prese
 	for (const name of ['A', 'B']) expect(await adapter.read(name + '/note.md')).toBe('draft in ' + name);
 	expect(await adapter.read(statePath)).toBe(snapshot);
 	expect(await adapter.read(cursorPath)).toBe(cursor);
+	stop();
+});
+
+it('compares bookmarks privately, cancels a draft choice and applies a reviewed replacement', async () => {
+	const path = '.obsidian/bookmarks.json';
+	const { load, select, adapter, settings, folders, remote, messages, writes } = host({
+		[path]: '{"items":["local"],"refreshToken":"private-token"}',
+		'.obsidian/plugins/demo/data.json': 'plugin-secret',
+	});
+	settings.syncConfigDir = true;
+	folders.add('.obsidian');
+	remote.name = 'bookmarks.json';
+	remote.parents = ['config'];
+	const unload = await load();
+	await select('preview-sync');
+	await select('Merge both sides');
+	await select('Compare versions');
+	expect(messages.join(' ')).toMatch(/Bookmarks.*This device.*local.*Drive.*abc/s);
+	expect(messages.join(' ')).not.toMatch(/private-token|plugin-secret/);
+	await select('Use cloud version');
+	expect(messages.join(' ')).toMatch(/↑ 0 +↓ 1.*Replace on this device/s);
+	await select('Cancel');
+	expect(await adapter.read(path)).toContain('local');
+	expect(await adapter.exists(statePath)).toBe(false);
+	await select('preview-sync');
+	await select('Merge both sides');
+	await select('Compare versions');
+	await select('Use cloud version');
+	await select('Confirm merge');
+	expect(await adapter.read(path)).toBe('abc');
+	expect(writes.size).toBe(0);
+	expect(await adapter.read(statePath)).not.toMatch(/private-token|plugin-secret/);
+	unload();
+});
+
+it('never applies a draft bookmark upload after switching to receive only', async () => {
+	const path = '.obsidian/bookmarks.json';
+	const { load, select, adapter, settings, folders, remote, messages, writes } = host({ [path]: 'mine' });
+	settings.syncConfigDir = true;
+	folders.add('.obsidian');
+	remote.name = 'bookmarks.json';
+	remote.parents = ['config'];
+	const unload = await load();
+	await select('preview-sync');
+	await select('Merge both sides');
+	await select('Compare versions');
+	await select('Use this device');
+	expect(messages.join(' ')).toMatch(/↑ 1 +↓ 0.*Replace on Drive/s);
+	await select('Back');
+	await select('Receive only');
+	await select('Confirm downloads');
+	expect(await adapter.read(path)).toBe('mine');
+	expect(writes.size).toBe(0);
+	expect(messages.at(-1)).toMatch(/Automatic sync paused/);
+	unload();
+});
+
+it('syncs a selected note past unrelated Drive duplicates without consuming the next edit or a stale account', async () => {
+	const { load, settings, select, panel, tree, messages, adapter, cursors, drive, writes, account, listeners } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.allowUpload = true;
+	tree.items.push(note, { ...note, id: 'a', name: 'duplicate.md' }, { ...note, id: 'b', name: 'duplicate.md' });
+	const stop = await load();
+	await adapter.write('pending.md', 'other edit');
+	listeners.get('modify')!({ path: 'pending.md' });
+	await adapter.write('note.md', 'edited');
+	await panel();
+	await select('Sync this file with Drive');
+	expect(messages).toContain('File synced · note.md');
+	expect([...writes.entries()]).toEqual([['note.md', 'edited']]);
+	expect(cursors).toEqual([]);
+	expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: 'current', lastSyncAt: 2000 });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(cursors).toEqual(['current']);
+	expect(writes.get('pending.md')).toBe('other edit');
+	await adapter.write('note.md', 'must stay local');
+	account.permissionId = 'other';
+	await panel();
+	await select('Sync this file with Drive');
+	expect(writes.get('note.md')).toBe('edited');
+	expect(messages.join(' ')).toMatch(/preview vault sync/i);
 	stop();
 });

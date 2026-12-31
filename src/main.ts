@@ -1,3 +1,4 @@
+import { preference } from './sync/config-conflicts';
 import { Notice, Platform, Plugin } from 'obsidian';
 import { AuthError, GoogleAuthManager } from './drive/auth';
 import { GoogleDriveClient } from './drive/client';
@@ -292,7 +293,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		const paused = !!this.settings.automaticPause;
 		const preview = opts.preview || paused;
 		const inspecting = opts.tool || preview;
-		const fileTool = opts.tool && opts.tool.kind !== 'health';
+		const fileTool = !!opts.onlyFile || (opts.tool && opts.tool.kind !== 'health');
 		let closedPreview = false;
 		this.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
 
@@ -386,9 +387,13 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 					'Automatic sync paused. Select Sync now to retry downloads, view copies or review two-way sync.', 10000);
 				return result;
 			}
-			if (opts.onlyFile && result.status === 'ok' && !result.conflicts.length) {
+			if (opts.onlyFile && result.status === 'ok') {
 				this.setStatus('Drive: Idle', 'idle');
-				new Notice('File synced · ' + opts.onlyFile);
+				const copy = result.conflicts[0];
+				new Notice('File synced · ' + opts.onlyFile + (copy ? ' · Drive version saved as ' + copy : ''));
+			} else if (opts.onlyFile && result.status === 'partial') {
+				this.setStatus('Drive: File sync incomplete', 'error');
+				new Notice('Could not finish syncing ' + opts.onlyFile + '. Check access and preview vault sync.');
 			} else this.handleSyncResult(result, opts.manual);
 			return result;
 		} catch (err) {
@@ -440,6 +445,14 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. ${receipt(result)}. Check your vault or sync log.`,
 				8000,
 			);
+			return;
+		}
+
+		if (result.configConflicts?.length) {
+			const paths = result.configConflicts.map(preference);
+			const failed = result.errors.length ? ' · ' + result.errors.length + ' failed' : '';
+			this.setStatus('Drive: Review ' + paths[0] + failed, failed ? 'error' : 'conflict');
+			if (manual) new Notice(receipt(result) + failed + ' · Review ' + paths.join(', ') + ' in Preview sync.', 10000);
 			return;
 		}
 
