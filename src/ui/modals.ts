@@ -1,4 +1,4 @@
-import { App, Modal, Notice, Setting } from 'obsidian';
+import { App, Modal, Notice, Platform, Setting } from 'obsidian';
 import { parseCredentialJson, type CredentialImport, type ExportedCredentials } from '../drive/credentials';
 import type { PluginSettings, SyncLogEntry } from '../types';
 
@@ -53,9 +53,7 @@ export class SyncLogModal extends Modal {
 export class CredentialTransferModal extends Modal {
 	constructor(
 		app: App,
-		private readonly mode: 'export' | 'import',
-		private readonly settings: PluginSettings,
-		private readonly onImport: (data: CredentialImport) => Promise<void>,
+		private readonly transfer: PluginSettings | ((data: CredentialImport) => void),
 	) {
 		super(app);
 	}
@@ -64,33 +62,32 @@ export class CredentialTransferModal extends Modal {
 		const { contentEl } = this;
 		contentEl.empty();
 
-		if (this.mode === 'export') {
+		const transfer = this.transfer;
+		if (typeof transfer !== 'function') {
 			this.setTitle('Export credentials');
 			contentEl.createEl('p', {
-				text: 'Copy this JSON and paste it into the import dialog on your mobile or secondary device. Keep it private.',
+				text: 'This private JSON grants access to files in Google Drive. Transfer it only to a trusted device. Keep it outside your vault and clear the clipboard afterward.',
 			});
 			const payload: ExportedCredentials = {
-				clientId: this.settings.clientId,
-				clientSecret: this.settings.clientSecret,
-				refreshToken: this.settings.refreshToken,
-				oauthScope: this.settings.oauthScope,
-				remoteFolderName: this.settings.remoteFolderName.trim() || this.app.vault.getName(),
+				clientId: transfer.clientId,
+				clientSecret: transfer.clientSecret,
+				refreshToken: transfer.refreshToken,
+				oauthScope: transfer.oauthScope,
+				remoteFolderName: transfer.remoteFolderName.trim() || this.app.vault.getName(),
 			};
 			const json = JSON.stringify(payload, null, 2);
-			const textarea = contentEl.createEl('textarea', {
-				cls: 'gdrive-transfer-textarea',
-			});
-			textarea.value = json;
-			textarea.readOnly = true;
-
 			new Setting(contentEl)
 				.addButton((btn) =>
 					btn
 						.setButtonText('Copy to clipboard')
 						.setCta()
 						.onClick(async () => {
-							await navigator.clipboard.writeText(json);
-							new Notice('Credentials copied to clipboard.');
+							try {
+								await navigator.clipboard.writeText(json);
+								new Notice('Credentials copied to clipboard.');
+							} catch {
+								new Notice('Could not copy credentials. Check clipboard permissions and try again.');
+							}
 						}),
 				)
 				.addButton((btn) =>
@@ -101,29 +98,31 @@ export class CredentialTransferModal extends Modal {
 
 		this.setTitle('Import JSON');
 		contentEl.createEl('p', {
-			text: 'A Google desktop client fills in the sign-in form. A plugin export restores the saved account, access scope and folder. Only use files you trust.',
+			text: Platform.isDesktopApp
+				? 'A Google desktop client fills the sign-in form. A signed-in plugin export lets you review the connection.'
+				: 'Use a signed-in plugin export from a trusted device.',
 		});
 		const file = contentEl.createEl('input', {
 			attr: { type: 'file', accept: '.json,application/json', 'aria-label': 'Choose a JSON file' },
 		});
-		const textarea = contentEl.createEl('textarea', {
-			cls: 'gdrive-transfer-textarea',
-			attr: { placeholder: 'Or paste JSON here', 'aria-label': 'Paste JSON', spellcheck: 'false' },
+		const paste = contentEl.createEl('input', {
+			cls: 'gdrive-transfer-input',
+			attr: { type: 'password', autocomplete: 'off', placeholder: 'Or paste JSON here', 'aria-label': 'Paste JSON', spellcheck: 'false' },
 		});
 		file.onchange = () => {
-			if (file.files?.length) textarea.value = '';
+			if (file.files?.length) paste.value = '';
 		};
-		textarea.oninput = () => { file.value = ''; };
+		paste.oninput = () => { file.value = ''; };
 
 		new Setting(contentEl)
 			.addButton((btn) => btn.setButtonText('Cancel').onClick(() => this.close()))
 			.addButton((btn) => btn.setButtonText('Import').setCta().onClick(async () => {
 				const selected = file.files?.[0];
-				if (!selected && !textarea.value.trim()) {
+				if (!selected && !paste.value.trim()) {
 					new Notice('Choose a JSON file or paste its contents.');
 					return;
 				}
-				if ((selected?.size ?? textarea.value.length) > 64 * 1024) {
+				if ((selected?.size ?? paste.value.length) > 64 * 1024) {
 					new Notice('This file is too large. Choose a credentials file under 64 kilobytes.');
 					return;
 				}
@@ -131,10 +130,18 @@ export class CredentialTransferModal extends Modal {
 				try {
 					const text = selected ? await selected.text().catch(() => {
 						throw new Error('Could not read the selected file. Choose it again or paste the JSON.');
-					}) : textarea.value;
+					}) : paste.value;
 					if (this.closed || selected !== file.files?.[0]) return;
-					const parsed = parseCredentialJson(text);
-					await this.onImport(parsed);
+					let parsed: CredentialImport;
+					try {
+						parsed = parseCredentialJson(text);
+					} catch (error) {
+						if (!Platform.isDesktopApp) throw new Error('Choose a signed-in plugin export from a trusted device.');
+						throw error;
+					}
+					if (parsed.kind === 'google' && !Platform.isDesktopApp)
+						throw new Error('Choose a signed-in plugin export from a trusted device.');
+					transfer(parsed);
 					this.close();
 				} catch (error) {
 					if (!this.closed) new Notice(error instanceof Error ? error.message : 'Could not import credentials.');

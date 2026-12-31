@@ -37,7 +37,7 @@ function host(files: Record<string, string> = {}) {
 	const remote = { ...note };
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
-	const drive = { allowUpload: false, failUpload: false };
+	const drive = { allowUpload: false, failUpload: false, emptyFolder: false };
 	const tree = {
 		items: [] as DriveApiFile[], trash: [] as string[], changes: [] as DriveChangeItem[], deny: '',
 	};
@@ -56,6 +56,8 @@ function host(files: Record<string, string> = {}) {
 
 	class Element {
 		open = false;
+		onclick?: () => void;
+		remove() {}
 		ontoggle?: () => void;
 		querySelector() { return null; }
 		toggleClass() {}
@@ -65,6 +67,7 @@ function host(files: Record<string, string> = {}) {
 			if (options?.text) messages.push(options.text);
 			const child = new Element();
 			if (_tag === 'details') details.push(child);
+			if (_tag === 'button' && options?.text) buttons.set(options.text, () => child.onclick?.());
 			return child;
 		}
 		createDiv() { return new Element(); }
@@ -141,6 +144,11 @@ function host(files: Record<string, string> = {}) {
 					case '/drive/v3/about': return ok({ user: account });
 					case '/drive/v3/files/generateIds': return ok({ ids: ['copy'] });
 					case '/drive/v3/files':
+						if (drive.emptyFolder && !searchParams.get('q')?.includes('appProperties')) {
+							return ok({ files: searchParams.get('q')?.includes("'empty' in parents") ? [] : [
+								remote, { id: 'empty', name: 'Empty', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' },
+							] });
+						}
 						return ok({ files: searchParams.get('q')?.includes('appProperties') ? [{ id: 'folder' }]
 							: remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents") ? [remote]
 							: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
@@ -557,13 +565,59 @@ it('preserves the edit deadline across focus review without reopening after the 
 	stop();
 });
 
+it.each(['Receive only', 'Merge both sides'])('reports creating only an empty local folder via %s', async mode => {
+	const { load, drive, select, messages, expand, folders } = host({ 'note.md': 'abc' });
+	drive.emptyFolder = true;
+	const stop = await load();
+	await select('preview-sync');
+	expand();
+	expect(messages).toContain('Create local folder · 1');
+	expect(messages).toContain('Empty');
+	expect(folders.has('Empty')).toBe(false);
+	await select(mode);
+	expect(folders.has('Empty')).toBe(true);
+	expect(messages.at(-1)).toContain('1 folder created');
+	stop();
+});
+
+it('loads folder move descendants only on expansion and shows the next page on request', async () => {
+	const { load, settings, snapshot, adapter, folders, select, expand, messages } = upgrade(true);
+	settings.syncOnStartup = false;
+	const saved = JSON.parse(snapshot) as { remoteNodes: Record<string, object>; base: Record<string, [string, number]> };
+	folders.add('new');
+	const root = { id: 'old', name: 'old', type: 'folder', parentId: 'folder', size: 0, md5: '', modifiedTime: note.modifiedTime, trashed: false };
+	saved.remoteNodes.old = root;
+	saved.base.old = ['old', 1000];
+	for (let i = 0; i < 101; i++) {
+		const id = 'file' + String(i).padStart(3, '0');
+		const name = id + '.md';
+		saved.remoteNodes[id] = { ...root, id, name, type: 'file', parentId: 'old', size: id.length,
+			md5: createHash('md5').update(id).digest('hex') };
+		saved.base['old/' + name] = [id, 1000];
+		await adapter.write('new/' + name, id);
+	}
+	await adapter.write(statePath, JSON.stringify(saved));
+	const stop = await load();
+	await select('preview-sync');
+	expect(messages).toContain('Move on Drive · old/ → new/ · 101 files, 1 folder');
+	const visible = () => messages.filter(text => text.startsWith('old/file'));
+	expect(visible()).toHaveLength(0);
+	expand();
+	expect(visible()).toHaveLength(100);
+	await select('Show more');
+	expect(visible()).toHaveLength(101);
+	expect(visible().at(-1)).toBe('old/file100.md → new/file100.md');
+	await select('Close preview');
+	stop();
+});
+
 it('reviews even a single deletion on full rescan and leaves files and checkpoints intact on cancel', async () => {
 	const { load, settings, select, messages, adapter, snapshot, cursor } = upgrade(true);
 	settings.syncOnStartup = false;
 	await adapter.remove('note.md');
 	const stop = await load();
 	await select('full-rescan-sync');
-	expect(messages).toContain('Trash on Drive · 1');
+	expect(messages).toContain('Trash on Drive · 1 file, 0 folders');
 	await select('Close preview');
 	expect(adapter.write).not.toHaveBeenCalled();
 	expect(await adapter.read(statePath)).toBe(snapshot);
@@ -667,7 +721,7 @@ it('retains the previous checkpoint when a trash request loses access and retrie
 it('requires another review when a descendant revision changed inside a collapsed folder deletion', async () => {
 	const { select, stop, messages, tree } = await removedFiles(1, true);
 	await select('sync-now');
-	expect(messages).toContain('Trash on Drive · 2');
+	expect(messages).toContain('Trash on Drive · 1 file, 1 folder');
 	const child = tree.items[1]!;
 	child.modifiedTime = '2026-02-01T00:00:00Z';
 	tree.changes.push({ fileId: child.id, file: child });
@@ -685,7 +739,7 @@ it.each([
 	const { select, stop, tree, messages } = await removedFiles(count, false, threshold);
 	await select('sync-now');
 	if (review) {
-		expect(messages).toContain('Trash on Drive · 20');
+		expect(messages).toContain('Trash on Drive · 20 files, 0 folders');
 		await select('Close preview');
 	}
 	expect(tree.trash).toHaveLength(review ? 0 : count);
@@ -695,7 +749,7 @@ it.each([
 it('protects an unlisted new child on the final subtree check even when the count limit is off', async () => {
 	const { select, stop, tree, messages } = await removedFiles(1, true, 0);
 	await select('sync-now');
-	expect(messages).toContain('Trash on Drive · 2');
+	expect(messages).toContain('Trash on Drive · 1 file, 1 folder');
 	tree.items.push({ ...note, name: 'new.md', parents: ['box'] });
 	await select('Sync now');
 	expect(messages.at(-1)).toMatch(/1 failed/);
@@ -709,7 +763,7 @@ it('sends a reviewed Drive deletion through the vault trash preference', async (
 	tree.changes.push({ fileId: note.id, file: { ...note, trashed: true } });
 	const stop = await load();
 	await select('preview-sync');
-	expect(messages).toContain('Trash on this device · 1');
+	expect(messages).toContain('Trash on this device · 1 file, 0 folders');
 	await select('Sync now');
 	expect(fileManager.trashFile).toHaveBeenCalledWith(expect.objectContaining({ path: 'note.md' }));
 	expect(await adapter.exists('note.md')).toBe(false);
@@ -722,7 +776,7 @@ it('keeps the parent and an excluded child when a directory disappears locally',
 	settings.ignorePatterns = 'Box/1.md';
 	const unload = await load();
 	await select('preview-sync');
-	expect(messages).toContain('Trash on Drive · 1');
+	expect(messages).toContain('Trash on Drive · 1 file, 0 folders');
 	await select('Sync now');
 	expect(tree.trash).toEqual(['id0']);
 	unload();

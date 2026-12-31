@@ -9,14 +9,25 @@ import {
 	type SyncProgress,
 	type SyncResult,
 } from './types';
-import type { DesktopClient, ExportedCredentials } from './drive/credentials';
-import { CredentialTransferModal, SyncLogModal, confirmReset } from './ui/modals';
+import type { ExportedCredentials } from './drive/credentials';
+import { SyncLogModal, confirmReset } from './ui/modals';
 import { DriveSetupModal } from './ui/setup-modal';
 import { GDriveSettingTab } from './ui/settings-tab';
 import { reviewSync } from './ui/review-modal';
 import { registerTools, showTool, type Tool } from './ui/file-tools';
 import { normalizeVaultPath } from './utils/path';
 import { SyncScheduler } from './sync/scheduler';
+
+function receipt(result: SyncResult) {
+	const { uploads, downloads, folderCreates, folderRemovals, deletes, movedItems } = result;
+	let text = `↑${uploads} ↓${downloads}`;
+	if (movedItems) text += ` · ${movedItems} item${movedItems === 1 ? '' : 's'} moved`;
+	if (folderCreates) text += ` · ${folderCreates} folder${folderCreates === 1 ? '' : 's'} created`;
+	const files = deletes - folderRemovals;
+	if (files) text += ` · ${files} file${files === 1 ? '' : 's'} trashed`;
+	if (folderRemovals) text += ` · ${folderRemovals} folder${folderRemovals === 1 ? '' : 's'} removed`;
+	return text;
+}
 
 export default class GDriveVaultSyncPlugin extends Plugin {
 	settings: PluginSettings = { ...DEFAULT_SETTINGS };
@@ -28,11 +39,12 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	private ribbonEl: HTMLElement | null = null;
 	private statusBarEl: HTMLElement | null = null;
 	private active?: AbortController;
+	private savingConnection = false;
 	private disposed = false;
 	private scheduler?: SyncScheduler;
 
 	get isBusy() {
-		return !!this.active;
+		return !!this.active || this.savingConnection;
 	}
 
 	cancelSync() {
@@ -151,38 +163,13 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		}
 	}
 
-	openSetup(client?: DesktopClient) {
-		if (this.disposed) return;
-		if (this.setup) {
-			if (client) this.setup.fillClient(client);
-			return;
-		}
+	openSetup(importJson = false) {
+		if (this.disposed || this.setup) return;
 		this.setup = new DriveSetupModal(this, () => {
 			this.setup = undefined;
-		}, client);
-		this.setup.open();
-	}
-
-	importCredentials(done?: () => void) {
-		const modal = new CredentialTransferModal(this.app, 'import', this.settings, async (result) => {
-			if (this.disposed) return;
-			if (result.kind === 'google') {
-				if (!Platform.isDesktopApp) {
-					throw new Error('Sign in on desktop first, then import the JSON exported by the plugin.');
-				}
-				this.openSetup(result.data);
-				return;
-			}
-			try {
-				await this.applyCredentials(result.data);
-			} catch {
-				throw new Error('Could not save credentials. Check local storage and try again.');
-			}
-			new Notice('Credentials restored. Check your sync folder before syncing.');
-			done?.();
 		});
-		modal.open();
-		return modal;
+		this.setup.open();
+		if (importJson) this.setup.openImport();
 	}
 
 	async applyCredentials(data: ExportedCredentials) {
@@ -194,12 +181,17 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			oauthScope: data.oauthScope ?? 'drive.file',
 			remoteFolderName: data.remoteFolderName?.trim() ?? '',
 		};
-		this.cancelSync();
-		await this.saveData({ ...this.settings, ...next, settingsVersion: 2 });
-		if (this.disposed) return;
-		this.auth.clearCachedAccessToken();
-		Object.assign(this.settings, next);
-		this.scheduler?.refresh();
+		if (this.isBusy) throw new Error('Wait for sync to finish.');
+		this.savingConnection = true;
+		try {
+			await this.saveData({ ...this.settings, ...next, settingsVersion: 2 });
+			if (this.disposed) return;
+			this.auth.clearCachedAccessToken();
+			Object.assign(this.settings, next);
+		} finally {
+			this.savingConnection = false;
+			if (!this.disposed) this.scheduler?.finish();
+		}
 		this.updateConnectionStatus();
 		this.settingsTab.redrawIfOpen();
 	}
@@ -328,7 +320,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			if (opts.manual) this.settingsTab.redrawIfOpen();
 			if (result.pendingMerge) {
 				this.setStatus('Drive: Review required', 'idle');
-				if (opts.manual) new Notice(`↑${result.uploads} ↓${result.downloads} · ${result.skipped} skipped · ${result.errors.length} failed. ` +
+				if (opts.manual) new Notice(`${receipt(result)} · ${result.skipped} skipped · ${result.errors.length} failed. ` +
 					'Automatic sync paused. Select sync to review and enable two-way sync.', 8000);
 				return result;
 			}
@@ -375,7 +367,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		if (result.conflicts.length > 0 && result.status !== 'partial') {
 			this.setStatus(`GDrive: ${result.conflicts.length} conflict(s)`, 'conflict');
 			new Notice(
-				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. ↑${result.uploads} ↓${result.downloads}. Check your vault or sync log.`,
+				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. ${receipt(result)}. Check your vault or sync log.`,
 				8000,
 			);
 			return;
@@ -385,14 +377,14 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			this.setStatus(`GDrive: ${result.errors.length} error(s)`, 'error');
 			if (manual) {
 				new Notice(
-					`↑${result.uploads} ↓${result.downloads} · ${result.errors.length} failed. Checkpoint was kept for safe retry.`,
+					`${receipt(result)} · ${result.errors.length} failed. Checkpoint was kept for safe retry.`,
 					6000,
 				);
 			}
 			return;
 		}
 
-		const totalOps = result.uploads + result.downloads + result.moves + result.deletes;
+		const totalOps = result.uploads + result.downloads + result.moves + result.deletes + result.folderCreates;
 		this.setStatus(`GDrive: Synced ${timeLabel}`, 'idle');
 
 		if (manual) {
@@ -400,7 +392,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				new Notice('Vault is already up to date.');
 			} else {
 				new Notice(
-					`Synced (↑${result.uploads} ↓${result.downloads} ⇄${result.moves} ✕${result.deletes}) in ${(result.durationMs / 1000).toFixed(1)}s.`,
+					`Synced (${receipt(result)}) in ${(result.durationMs / 1000).toFixed(1)}s.`,
 				);
 			}
 		}

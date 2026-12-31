@@ -19,6 +19,7 @@ vi.mock('obsidian', () => {
 	}
 	return {
 		TAbstractFile,
+		Modal: class {},
 		TFile,
 		TFolder,
 		Platform: { isDesktopApp: true },
@@ -33,6 +34,8 @@ import type { GoogleAuthManager } from '../src/drive/auth';
 import { SyncStore } from '../src/state/sync-store';
 import { runSync, type SyncExecutorOptions } from '../src/sync/executor';
 import { DEFAULT_SETTINGS, type SyncState, type RemoteNode, type PluginSettings } from '../src/types';
+import { previewGroups } from '../src/ui/review-modal';
+import { affectedItems } from '../src/sync/effects';
 import { md5String } from '../src/utils/md5';
 
 const bytes = (text: string) => new TextEncoder().encode(text).buffer;
@@ -535,6 +538,18 @@ function renameFixture(onDrive: boolean, extra: Entry[] = []) {
 	return { ...fx, move };
 }
 
+it.each([true, false])('reviews a single nested rename with all descendants, onDrive = %s', async onDrive => {
+	const { run, move, env } = renameFixture(onDrive);
+	const result = await run({}, { preview: true, review: async ({ plan }) => {
+		expect(affectedItems(plan)).toBe(4);
+		expect([...previewGroups(plan).values()]).toEqual([['box/a.md', 'box/nested/', 'box/nested/b.md']]);
+		return false;
+	} });
+	expect(result.status).toBe('cancelled');
+	expect(move).not.toHaveBeenCalled();
+	expect(env.app.fileManager.renameFile).not.toHaveBeenCalled();
+});
+
 it.each([true, false])('renames an intact nested directory once, onDrive = %s', async (onDrive) => {
 	const { env, drive, store, run, move, confirmMassDelete } = renameFixture(onDrive);
 	const result = await run({ massDeleteThreshold: 1 });
@@ -683,7 +698,11 @@ it('creates siblings concurrently, never exceeding four Drive calls or using an 
 			return node(id, name, parent, null);
 		},
 	});
-	expect((await run()).status).toBe('ok');
+	const result = await run({}, { preview: true, review: async ({ plan }) => {
+		expect(previewGroups(plan).get('Create folder on Drive')).toHaveLength(16);
+		return 'sync';
+	} });
+	expect(result).toMatchObject({ status: 'ok', folderCreates: 16, uploads: 0 });
 	expect(ready.size).toBe(17);
 	expect(peak).toBe(4);
 });
@@ -713,7 +732,7 @@ it('reduces a 183-file, ten-folder rename to one write with no delete or upload'
 	const move = vi.fn(async () => ({ ...folder, name: 'new' }));
 	drive.moveOrRename = move;
 	const result = await run({ massDeleteThreshold: 1 });
-	expect(result).toMatchObject({ status: 'ok', moves: 1, uploads: 0, downloads: 0, deletes: 0 });
+	expect(result).toMatchObject({ status: 'ok', moves: 1, movedItems: 193, uploads: 0, downloads: 0, deletes: 0 });
 	expect(move).toHaveBeenCalledExactlyOnceWith('dir', { name: 'new' });
 	expect(drive.trashFile).not.toHaveBeenCalled();
 	const saved = await store.load();
@@ -721,6 +740,57 @@ it('reduces a 183-file, ten-folder rename to one write with no delete or upload'
 		expect(saved.base[path]).toBeUndefined();
 		expect(saved.base['new' + path.slice(3)]?.id).toBe(item.id);
 	}
+});
+
+it('reviews trash separately and reports all files and folders, including a single cascade on Drive', async () => {
+	const sub = node('sub', 'nested', 'dir', null);
+	const a = node('a', 'a.md', 'sub');
+	const { run, drive, env } = fixture({ 'gone/b.md': 'old' }, ['gone'], [
+		['box', folder], ['box/nested', sub], ['box/nested/a.md', a],
+		['gone', node('g', 'gone', 'root', null)], ['gone/b.md', node('b', 'b.md', 'g')],
+	]);
+	drive.listSubtree = async () => ({ sub, a });
+	drive.listChanges.mockResolvedValue({
+		changes: [{ fileId: 'g', file: { id: 'g', name: 'gone', mimeType: 'application/vnd.google-apps.folder', trashed: true } }],
+		newStartPageToken: 'next',
+	});
+	const result = await run({}, { review: async ({ plan }) => {
+		expect(affectedItems(plan)).toBe(5);
+		expect(previewGroups(plan)).toEqual(new Map([
+			['Trash on this device', ['gone/', 'gone/b.md']],
+			['Trash on Drive', ['box/', 'box/nested/', 'box/nested/a.md']],
+		]));
+		return 'sync';
+	} });
+	expect(result).toMatchObject({ status: 'ok', deletes: 5, folderRemovals: 3 });
+	expect(drive.trashFile).toHaveBeenCalledExactlyOnceWith('dir');
+	expect(env.folders.has('gone')).toBe(false);
+	expect(env.files.has('gone/b.md')).toBe(false);
+});
+
+it.each(['rename', 'trash'])('requires fresh approval for a revised descendant before a folded Drive %s', async effect => {
+	const { run, drive, env, move } = renameFixture(true);
+	if (effect === 'trash') {
+		env.folders.clear();
+		env.files.clear();
+	}
+	const decisions: boolean[] = [];
+	const result = await run({}, { preview: true, review: async ({ changed }) => {
+		decisions.push(changed);
+		if (changed) return false;
+		drive.listChanges.mockResolvedValue({
+			changes: [{ fileId: 'b', file: {
+				id: 'b', name: 'b.md', parents: ['sub'], mimeType: 'text/plain',
+				modifiedTime: '2026-06-01T00:00:00Z', size: '6', md5Checksum: md5String('second'),
+			} }],
+			newStartPageToken: 'next',
+		});
+		return 'sync';
+	} });
+	expect(decisions).toEqual([false, true]);
+	expect(result.status).toBe('cancelled');
+	expect(move).not.toHaveBeenCalled();
+	expect(drive.trashFile).not.toHaveBeenCalled();
 });
 
 it('omits ancestor removals from review while a local child is excluded', async () => {

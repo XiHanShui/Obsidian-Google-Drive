@@ -174,14 +174,26 @@ function reviewData(p: Prepared, changed: boolean): ReviewData {
 
 // 异步读盘完成顺序可能不同，比较内容时忽略动作排列顺序。
 function signature(data: Prepared) {
-	const { state, plan, remote, snapshot } = data;
+	const { state, plan, snapshot } = data;
+	// 合并目录操作后，动作本身不再携带各子项的版本。
+	const versions: string[] = [];
+	const capture = (source: string, local = source) => {
+		const path = source.replace(/\/$/, '');
+		const base = state.base[path];
+		versions.push(JSON.stringify([path, base && state.remoteNodes[base.id], snapshot.files[local]]));
+	};
+	for (const path of [...plan.deletePreview.local, ...plan.deletePreview.remote]) capture(path);
+	for (const action of plan.actions) {
+		if (action.kind !== 'renameFolder') continue;
+		const { fromPath, toPath, onDrive, descendants } = action;
+		for (const path of [fromPath, ...descendants]) {
+			capture(path, onDrive ? toPath + path.slice(fromPath.length) : path);
+		}
+	}
 	return JSON.stringify([
+		versions.sort(),
 		state.rootFolderId, state.revision, state.target, state.pendingMerge,
 		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
-		// 目录回收折叠为一次操作，授权仍须匹配每个子项的版本。
-		plan.deletePreview.remote.map(path => path.endsWith('/')
-			? remote.snapshot.folders[path.slice(0, -1)] : remote.snapshot.files[path]),
-		plan.deletePreview.local.map(path => snapshot.files[path]),
 		data.receivePlan?.actions.map(a => JSON.stringify(a)).sort(),
 	]);
 }

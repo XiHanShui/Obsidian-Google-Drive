@@ -3,7 +3,7 @@ import type { LocalSnapshot } from '../types';
 import { ancestorDirsOf, normalizeVaultPath, parentPathOf } from '../utils/path';
 import { md5 } from '../utils/md5';
 
-export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void) {
+export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void, folderCreated: () => void) {
 	const { vault } = app;
 	const { adapter } = vault;
 
@@ -31,6 +31,7 @@ export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void)
 				if (!(await adapter.exists(dir))) {
 					check();
 					await adapter.mkdir(dir);
+					folderCreated();
 				}
 			}
 			return;
@@ -40,6 +41,7 @@ export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void)
 			if (!vault.getFolderByPath(dir) && !(await adapter.exists(dir))) {
 				check();
 				await vault.createFolder(dir);
+				folderCreated();
 			}
 		}
 	};
@@ -106,23 +108,23 @@ export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void)
 		}
 	};
 
-	const removeLocalEmptyDir = async (dirPath: string, isConfig: boolean): Promise<boolean> => {
-		if (!(await adapter.exists(dirPath))) return true;
+	const removeLocalEmptyDir = async (dirPath: string, isConfig: boolean) => {
+		if (!(await adapter.exists(dirPath))) return 'absent';
 		const listed = await adapter.list(dirPath);
 		// 安全底线：若磁盘上仍有任意残留文件或子目录（例如同步期间刚新建的），绝不误删
 		if (listed.files.length > 0 || listed.folders.length > 0) {
-			return false;
+			return 'protected';
 		}
 		check();
 		if (!isConfig) {
 			const folder = vault.getAbstractFileByPath(dirPath);
 			if (folder instanceof TFolder) {
 				await app.fileManager.trashFile(folder);
-				return true;
+				return 'removed';
 			}
 		}
 		await adapter.rmdir(dirPath, false);
-		return true;
+		return 'removed';
 	};
 
 	return {

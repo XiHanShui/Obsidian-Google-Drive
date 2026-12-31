@@ -65,12 +65,14 @@ function foldCandidate(
 	)
 		return;
 
+	const descendants: string[] = [];
 	let files = 0,
 		folders = 0;
 	for (const path in base) {
 		const b = base[path]!;
 		if (inside(b.path, dst)) return;
 		if (!inside(b.path, src)) continue;
+		if (path !== src) descendants.push(path + (b.type === 'folder' ? '/' : ''));
 		const suffix = b.path.slice(src.length);
 		const lp = localRoot + suffix;
 		const rp = remoteRoot + suffix;
@@ -119,7 +121,7 @@ function foldCandidate(
 	plan.summary.folderCreates -= created;
 	if (!onDrive) plan.summary.emptyDirRemovals -= removed;
 	plan.actions = plan.actions.filter((a) => !affected.has(a));
-	plan.actions.unshift({ kind: 'renameFolder', fromPath: src, toPath: dst, onDrive });
+	plan.actions.unshift({ kind: 'renameFolder', fromPath: src, toPath: dst, onDrive, descendants: descendants.sort() });
 }
 
 export async function renameDirectory(
