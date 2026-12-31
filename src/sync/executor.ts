@@ -71,6 +71,8 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	let completed = 0;
 	const total = actions.length;
 	const attempt = async (act: SyncAction, work: () => Promise<void>) => {
+		// 只在动作之间暂停，让已发出的写入和冲突副本完整落盘。
+		if (options.pauseRequested?.()) return;
 		const path = 'path' in act ? act.path : act.toPath;
 		try {
 			check();
@@ -256,11 +258,13 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 
 	check();
 	onProgress?.({ phase: 'saving', completed, total, detail: 'Saving sync state' });
-	if (!result.errors.length && !options.onlyFile) {
+	const paused = options.pauseRequested?.() && completed < total;
+	if (!paused && !result.errors.length && !options.onlyFile) {
 		state.changesPageToken = checkpoint.token;
 		state.lastSyncAt = Date.now();
 	}
 	await store.save(state, check);
+	if (paused && !result.errors.length) return finish('paused');
 	if (!result.errors.length && !options.onlyFile && !signal?.aborted) await options.onCommitted?.(state.base);
 	return finish(result.errors.length ? 'partial' : 'ok');
 }

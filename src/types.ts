@@ -25,6 +25,7 @@ export interface PluginSettings {
 	syncAttachments: boolean;
 	configGroups: ConfigGroup[];
 	pausedPaths: string[];
+	automaticPause?: number | 'manual' | null;
 	/** 额外忽略路径规则（每行一条，支持简单前缀和 * 通配） */
 	ignorePatterns: string;
 	/** 单次删除数量保护阈值（超过则弹窗确认，0 表示禁用） */
@@ -210,7 +211,7 @@ export interface SyncProgress {
 export interface SyncResult {
 	pendingMerge?: boolean;
 	skipped: number;
-	status: 'ok' | 'cancelled' | 'partial' | 'error';
+	status: 'ok' | 'paused' | 'cancelled' | 'partial' | 'error';
 	uploads: number;
 	downloads: number;
 	moves: number;

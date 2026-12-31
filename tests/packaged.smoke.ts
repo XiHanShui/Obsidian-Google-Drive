@@ -43,7 +43,7 @@ function host(files: Record<string, string> = {}) {
 		emptyFolder: false,
 	};
 	const tree = {
-		items: [] as DriveApiFile[], trash: [] as string[], changes: [] as DriveChangeItem[], deny: '',
+		wait: undefined as Promise<void> | undefined, items: [] as DriveApiFile[], trash: [] as string[], changes: [] as DriveChangeItem[], deny: '',
 	};
 	const settings = {
 		settingsVersion: 2, syncConfigDir: false, clientId: 'demo', clientSecret: 'sample', refreshToken: 'fixture',
@@ -145,6 +145,7 @@ function host(files: Record<string, string> = {}) {
 				if (item && method === 'PATCH' && body === '{"trashed":true}') {
 					if (item.id === tree.deny) return { status: 404, text: 'File not found' };
 					tree.trash.push(item.id);
+					if (tree.wait) await tree.wait;
 					item.trashed = true;
 					return ok(item);
 				}
@@ -210,7 +211,8 @@ function host(files: Record<string, string> = {}) {
 			expect(commands.has(id), id).toBe(true);
 		for (const name of ['file-menu', 'focus', 'visibilitychange', 'create', 'modify', 'delete', 'rename'])
 			expect(listeners.has(name), name).toBe(true);
-		expect(vi.getTimerCount()).toBe(settings.pollIntervalMin ? 1 : 0);
+		const pause = (settings as { automaticPause?: number | 'manual' }).automaticPause;
+		expect(vi.getTimerCount()).toBe(pause === 'manual' ? 0 : pause || settings.pollIntervalMin ? 1 : 0);
 		return () => {
 			plugin.unload();
 			expect([commands.size, listeners.size, vi.getTimerCount()]).toEqual([0, 0, 0]);
@@ -236,7 +238,20 @@ function host(files: Record<string, string> = {}) {
 			item.ontoggle?.();
 		}
 	};
-	return { load, select, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	const menu = async (label: string) => {
+		const actions = new Map<string, () => void>();
+		const item = {
+			title: '', setSection() { return this; }, setIcon() { return this; },
+			setTitle(title: string) { this.title = title; return this; },
+			onClick(fn: () => void) { actions.set(this.title, fn); },
+		};
+		const open = listeners.get('file-menu') as unknown as (menu: object, file: TFile) => void;
+		open({ addItem: (render: (i: typeof item) => void) => render(item) }, Object.assign(new TFile(), { path: 'note.md' }));
+		expect(actions.has(label)).toBe(true);
+		actions.get(label)!();
+		await vi.advanceTimersByTimeAsync(0);
+	};
+	return { load, select, setting, menu, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 it('cancels setup, receives a note and holds automatic sync across reload until explicit approval', async () => {
@@ -338,24 +353,11 @@ it('previews an offline edit after upgrade without merging or advancing the chec
 });
 
 it('keeps a paused path on dismissal and reviews a missing shared version before resuming', async () => {
-	const { load, select, adapter, settings, listeners, messages } = upgrade(true);
+	const { load, select, adapter, settings, menu, messages } = upgrade(true);
 	settings.syncOnStartup = false;
 	const saved = JSON.parse(await adapter.read(statePath)) as { base: object };
 	saved.base = {};
 	await adapter.write(statePath, JSON.stringify(saved));
-	const menu = async (label: string) => {
-		const actions = new Map<string, () => void>();
-		const item = {
-			title: '', setSection() { return this; }, setIcon() { return this; },
-			setTitle(title: string) { this.title = title; return this; },
-			onClick(fn: () => void) { actions.set(this.title, fn); },
-		};
-		const open = listeners.get('file-menu') as unknown as (menu: object, file: TFile) => void;
-		open({ addItem: (render: (i: typeof item) => void) => render(item) }, Object.assign(new TFile(), { path: 'note.md' }));
-		expect(actions.has(label)).toBe(true);
-		actions.get(label)!();
-		await vi.advanceTimersByTimeAsync(0);
-	};
 	const stop = await load();
 	await menu('Pause Drive sync for this path');
 	expect(messages.join(' ')).toMatch(/renam/i);
@@ -847,5 +849,188 @@ it('keeps the parent and an excluded child when a directory disappears locally',
 	expect(messages).toContain('Trash on Drive · 1 file, 0 folders');
 	await select('Sync now');
 	expect(tree.trash).toEqual(['id0']);
+	unload();
+});
+
+it('keeps an indefinite automatic pause on one device after reload and preserves trigger preferences', async () => {
+	const { load, select, listeners, settings, messages, cursors, adapter } = upgrade(true);
+	const stop = await load();
+	listeners.get('click')!();
+	await select('Pause until resumed manually');
+	expect(messages.join(' ')).toMatch(/paused until you resume/i);
+	stop();
+	const unload = await load();
+	await adapter.write('note.md', 'local changes');
+	listeners.get('modify')!({ path: 'note.md' });
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(7200000);
+	expect(cursors).toEqual(['current']);
+	expect(settings).toMatchObject({ syncOnStartup: true, syncOnFocus: true, autoSync: true, pollIntervalMin: 3 });
+	await select('preview-sync');
+	expect(messages.join(' ')).toMatch(/update on drive/i);
+	await select('Close preview');
+	unload();
+	const second = upgrade(true);
+	const unloadSecond = await second.load();
+	expect(second.cursors).toEqual(['current']);
+	unloadSecond();
+});
+
+it('offers a 15 minute automatic pause from review, holds one deletion on cancel and resumes only after approval', async () => {
+	const { stop, select, messages, tree, listeners, cursors } = await removedFiles(1);
+	await select('preview-sync');
+	await select('Pause automatic sync');
+	await select('Pause for 15 minutes');
+	expect(messages.join(' ')).toMatch(/paused.*15 min/i);
+	const before = cursors.length;
+	await vi.advanceTimersByTimeAsync(899999);
+	expect(cursors).toHaveLength(before);
+	messages.length = 0;
+	await vi.advanceTimersByTimeAsync(1);
+	expect(messages.join(' ')).toMatch(/trash on drive/i);
+	await select('Close preview');
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(tree.trash).toEqual([]);
+	listeners.get('click')!();
+	await select('Review and resume');
+	await select('Sync and resume');
+	expect(tree.trash).toEqual(['id0']);
+	const resumed = cursors.length;
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(cursors).toHaveLength(resumed + 1);
+	stop();
+});
+
+it('restores triggers after an overdue one hour automatic pause without transferring a paused path', async () => {
+	const { load, settings, setting, select, messages, requests, cursors, adapter, listeners } = upgrade(true);
+	Object.assign(settings, { pausedPaths: ['note.md'] });
+	const stop = await load();
+	await setting('Automatic sync', 'Pause automatic sync');
+	await select('Pause for 1 hour');
+	await adapter.write('note.md', 'paused draft');
+	await vi.advanceTimersByTimeAsync(3540000);
+	expect(cursors).toHaveLength(1);
+	expect(messages.at(-1)).toMatch(/1 min until review/i);
+	stop();
+	await vi.advanceTimersByTimeAsync(61000);
+	messages.length = 0;
+	const unload = await load();
+	expect(messages).toContain('Automatic sync resumed.');
+	expect(messages).not.toContain('Preview sync');
+	expect(cursors).toHaveLength(2);
+	expect(settings).toMatchObject({ pausedPaths: ['note.md'] });
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(cursors).toHaveLength(3);
+	expect(requests.filter(url => /upload|media/.test(url))).toHaveLength(0);
+	expect(await adapter.read('note.md')).toBe('paused draft');
+	unload();
+});
+
+it('reviews manual writes during an automatic pause and rechecks concurrent edits without releasing the pause', async () => {
+	const { load, select, listeners, adapter, messages, drive, uploads, cursors } = upgrade(true);
+	drive.allowUpload = true;
+	const stop = await load();
+	listeners.get('click')!();
+	await select('Pause until resumed manually');
+	await adapter.write('note.md', 'my first draft');
+	listeners.get('modify')!({ path: 'note.md' });
+	await select('sync-now');
+	expect(uploads).toEqual([]);
+	expect(messages.join(' ')).toMatch(/syncing once keeps automatic sync paused/i);
+	await adapter.write('note.md', 'another edit');
+	listeners.get('modify')!({ path: 'note.md' });
+	await select('Sync now');
+	expect(uploads).toEqual([]);
+	expect(messages.join(' ')).toMatch(/changes detected during review/i);
+	await select('Sync now');
+	expect(uploads).toEqual(['another edit']);
+	const after = cursors.length;
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(cursors).toHaveLength(after);
+	stop();
+});
+
+it('keeps the automatic pause when expiry meets receive-only mode, without requesting a merge', async () => {
+	const { load, select, listeners, adapter, messages, requests, cursors } = host();
+	const stop = await load();
+	await select('sync-now');
+	await select('Receive only');
+	await select('Confirm downloads');
+	const saved = await adapter.read(statePath);
+	listeners.get('click')!();
+	await select('Pause for 15 minutes');
+	messages.length = 0;
+	const before = requests.length;
+	await vi.advanceTimersByTimeAsync(900000);
+	expect(messages.join(' ')).toMatch(/receive.only/i);
+	expect(requests).toHaveLength(before);
+	expect(await adapter.read(statePath)).toBe(saved);
+	expect(cursors).toEqual([]);
+	stop();
+});
+
+it('finishes only in-flight operations on automatic pause, saving progress for a reviewed resume', async () => {
+	const { select, stop, listeners, messages, tree, load, cursors } = await removedFiles(7);
+	let finish!: () => void;
+	tree.wait = new Promise<void>(resolve => { finish = resolve; });
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(0);
+	const started = tree.trash.slice();
+	expect(started.length).toBeGreaterThan(0);
+	expect(started.length).toBeLessThan(7);
+	listeners.get('click')!();
+	await select('Pause until resumed manually');
+	finish();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(tree.trash).toEqual(started);
+	expect(messages.join(' ')).toMatch(/finishing.*progress/i);
+	stop();
+	const unload = await load();
+	listeners.get('click')!();
+	await select('Review and resume');
+	expect(cursors).toEqual(['initial', 'initial']);
+	expect(messages.join(' ')).toContain((7 - started.length) + ' deletions');
+	await select('Sync and resume');
+	expect(tree.trash).toEqual(['id0', 'id1', 'id2', 'id3', 'id4', 'id5', 'id6']);
+	unload();
+});
+
+it('requires approval for a recovery write during an automatic pause while leaving read-only checks available', async () => {
+	const { load, select, menu, listeners, requests, messages, folders } = upgrade(true);
+	const stop = await load();
+	listeners.get('click')!();
+	await select('Pause until resumed manually');
+	await select('check-sync-health');
+	expect(messages).toContain('Sync health');
+	await menu('Save Drive copy in GDrive recovery');
+	expect(folders.has('GDrive recovery')).toBe(false);
+	await select('Cancel');
+	expect(requests.filter(url => url.endsWith('alt=media'))).toHaveLength(0);
+	await menu('Save Drive copy in GDrive recovery');
+	await select('Save local copy');
+	expect(folders.has('GDrive recovery')).toBe(true);
+	expect(requests.filter(url => url.endsWith('alt=media'))).toHaveLength(1);
+	stop();
+});
+
+it('keeps an automatic pause visible after the account binding becomes invalid', async () => {
+	const { load, select, listeners, messages, requests, account } = upgrade(true);
+	const stop = await load();
+	listeners.get('click')!();
+	await select('Pause for 15 minutes');
+	stop();
+	account.permissionId = 'other-account';
+	await vi.advanceTimersByTimeAsync(900000);
+	messages.length = 0;
+	const unload = await load();
+	expect(messages.join(' ')).toMatch(/check your account and folder/i);
+	expect(messages.some(message => /paused.*error|error.*paused/i.test(message))).toBe(true);
+	const before = requests.length;
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(360000);
+	expect(requests).toHaveLength(before);
 	unload();
 });

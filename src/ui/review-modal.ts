@@ -1,4 +1,6 @@
-import { Modal, Setting, type App } from 'obsidian';
+import type GDriveVaultSyncPlugin from '../main';
+import { pauseChoices, pauseLabel } from './pause-modal';
+import { Modal, Setting } from 'obsidian';
 import type { Decision, ReviewData } from '../sync/prepare';
 import type { PluginSettings, SyncAction, SyncPlan } from '../types';
 import { affectedItems } from '../sync/effects';
@@ -108,8 +110,9 @@ function scheduleNotice(settings: PluginSettings, deletions: number) {
 }
 
 class ReviewModal extends Modal {
-	constructor(app: App, private data: ReviewData, private settings: PluginSettings, private done: (d: Decision) => void) {
-		super(app);
+	constructor(private plugin: GDriveVaultSyncPlugin, private data: ReviewData, private settings: PluginSettings,
+		private resumeAutomatic: boolean, private done: (d: Decision) => void) {
+		super(plugin.app);
 	}
 
 	onOpen() {
@@ -147,6 +150,17 @@ class ReviewModal extends Modal {
 		note('Arrows count file transfers. Drive may use several API requests per transfer.');
 		const buttons = () => {
 			const row = new Setting(el).addButton(b => b.setButtonText(initial ? 'Cancel' : 'Close preview').onClick(() => choose(false)));
+			if (!initial && !this.settings.automaticPause) {
+				row.addButton(b => b.setButtonText('Pause automatic sync').onClick(() => {
+					el.empty();
+					this.setTitle('Pause automatic sync');
+					pauseChoices(el, minutes => {
+						void this.plugin.pauseAutomatic(minutes, true);
+						choose(false);
+					});
+					new Setting(el).addButton(back => back.setButtonText('Back').onClick(() => this.render(mode)));
+				}));
+			}
 			if (mode) row.addButton(b => b.setButtonText('Back').onClick(() => this.render()));
 			return row;
 		};
@@ -169,8 +183,10 @@ class ReviewModal extends Modal {
 			(summary.localDeletes + summary.remoteDeletes) + ' deletions');
 		showEffects(el, plan);
 		note('Closing this preview applies no changes.');
-		if (!initial && !pendingMerge) note(scheduleNotice(this.settings, summary.localDeletes + summary.remoteDeletes));
-		const label = data.resumePath ? 'Resume and sync' : !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Confirm merge' : 'Sync now';
+		if (this.settings.automaticPause) note(pauseLabel(this.settings.automaticPause) +
+			(this.resumeAutomatic ? '. Closing keeps automatic sync paused.' : '. Syncing once keeps automatic sync paused.'));
+		else if (!initial && !pendingMerge) note(scheduleNotice(this.settings, summary.localDeletes + summary.remoteDeletes));
+		const label = this.resumeAutomatic ? 'Sync and resume' : data.resumePath ? 'Resume and sync' : !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Confirm merge' : 'Sync now';
 		buttons().addButton(b => {
 			b.setButtonText(label).onClick(() => choose(root ? 'sync' : 'create'));
 			if (summary.localDeletes + summary.remoteDeletes) b.setClass('mod-warning');
@@ -181,10 +197,10 @@ class ReviewModal extends Modal {
 	onClose() { this.done(false); }
 }
 
-export function reviewSync(app: App, data: ReviewData, signal: AbortSignal, settings: PluginSettings): Promise<Decision> {
+export function reviewSync(plugin: GDriveVaultSyncPlugin, data: ReviewData, signal: AbortSignal, settings: PluginSettings, resumeAutomatic = false): Promise<Decision> {
 	return new Promise(resolve => {
 		const close = () => modal.close();
-		const modal = new ReviewModal(app, data, settings, decision => {
+		const modal = new ReviewModal(plugin, data, settings, resumeAutomatic, decision => {
 			signal.removeEventListener('abort', close);
 			resolve(decision);
 		});

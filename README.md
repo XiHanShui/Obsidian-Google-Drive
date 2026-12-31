@@ -59,6 +59,14 @@ Automatic sync is off by default. Run the first sync manually on each device, th
 | **Auto sync after local edits** | After you stop editing for 15 seconds by default. You can set the delay to 3–300 seconds. |
 | **Background poll interval (minutes)** | Every 1–120 minutes. Set this to `0` to turn polling off. Timers may pause while the operating system suspends Obsidian. |
 
+### Pause automatic sync
+
+Select the desktop status bar, or choose **Pause automatic sync** in settings or a preview. Pause for 15 minutes, one hour or until you resume manually. The pause stays on this device for this vault across restarts. It blocks startup, focus, edit and poll triggers without changing your preferences. Active operations finish and save their progress before stopping.
+
+While paused, you can check health and preview changes. Manual sync and saving a local Drive copy require confirmation and keep automation paused. Closing a normal preview keeps the existing schedule, which can still apply deletions.
+
+When time runs out, or you choose **Review and resume**, the plugin checks for pending changes. Select **Sync and resume** to approve them. Closing keeps sync paused until you resume manually. With no changes, the original triggers resume immediately. A missing or invalid connection, **Receive only** or an individually paused path still needs separate attention.
+
 ### Preview, inspect and recover
 
 - **Preview sync** in settings or the command palette shows transfers, moves, conflicts and proposed deletions on each side. Expand a group for paths. Cancelling leaves files and the sync checkpoint unchanged. Confirmation runs another check and presents a changed plan again. Previously enabled timers continue after closing the preview.

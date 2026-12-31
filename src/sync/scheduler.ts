@@ -10,6 +10,7 @@ export class SyncScheduler {
 	private editDeadline?: number;
 	private inFlightDeadline?: number;
 	private pollTimer?: number;
+	private pauseTimer?: number;
 	private pending = new Set<string>();
 	private overflow = false;
 	private inFlight?: Set<string> | null;
@@ -27,7 +28,7 @@ export class SyncScheduler {
 			if (!plugin.settings.autoSync || !plugin.auth.hasCredentials() || !this.filter(path, kind)) return;
 			this.track(normalizeVaultPath(path));
 			this.editDeadline = Date.now() + Math.max(3, plugin.settings.autoSyncDelaySec) * 1000;
-			if (!plugin.isBusy) this.schedule(this.editDeadline);
+			if (!plugin.isBusy && !plugin.settings.automaticPause) this.schedule(this.editDeadline);
 		};
 		plugin.registerEvent(vault.on('create', (f) => edited(f.path, 'children' in f ? 'folder' : 'file')));
 		plugin.registerEvent(vault.on('modify', (f) => edited(f.path, 'file')));
@@ -41,6 +42,7 @@ export class SyncScheduler {
 		);
 		const focus = () => {
 			if (
+				plugin.settings.automaticPause ||
 				!plugin.settings.syncOnFocus ||
 				document.visibilityState !== 'visible' ||
 				Date.now() - this.lastFocus < 30000
@@ -58,13 +60,29 @@ export class SyncScheduler {
 		const { settings, app, manifest } = this.plugin;
 		this.filter = syncFilter(app.vault.configDir, manifest.id, settings);
 		window.clearInterval(this.pollTimer);
-		if (settings.pollIntervalMin > 0) {
+		window.clearTimeout(this.pauseTimer);
+		if (settings.automaticPause) {
+			window.clearTimeout(this.editTimer);
+			this.updatePause();
+		} else if (settings.pollIntervalMin > 0) {
 			this.pollTimer = window.setInterval(
 				() => this.run(),
 				Math.max(1, settings.pollIntervalMin) * 60000,
 			);
 		}
 		if (!settings.autoSync) this.clearEdits();
+	}
+
+	private updatePause() {
+		const until = this.plugin.settings.automaticPause;
+		if (typeof until !== 'number') return;
+		const remaining = until - Date.now();
+		if (remaining <= 0 && !this.plugin.isBusy) {
+			void this.plugin.triggerSync({ manual: true, resumeAutomatic: true });
+			return;
+		}
+		this.plugin.updateConnectionStatus();
+		this.pauseTimer = window.setTimeout(() => this.updatePause(), remaining <= 0 ? 1000 : Math.min(remaining, 60000));
 	}
 
 	begin() {
@@ -115,7 +133,7 @@ export class SyncScheduler {
 		if (this.inFlight === null) this.overflow = true;
 		for (const path of this.inFlight ?? []) this.track(path);
 		this.inFlight = undefined;
-		if (schedule && this.editDeadline !== undefined && (this.pending.size || this.overflow))
+		if (schedule && !this.plugin.settings.automaticPause && this.editDeadline !== undefined && (this.pending.size || this.overflow))
 			this.schedule(this.editDeadline);
 		else this.editDeadline = undefined;
 	}
@@ -136,6 +154,7 @@ export class SyncScheduler {
 
 	stop() {
 		this.clearEdits();
+		window.clearTimeout(this.pauseTimer);
 		window.clearInterval(this.pollTimer);
 	}
 
@@ -150,7 +169,7 @@ export class SyncScheduler {
 	}
 
 	private run() {
-		if (this.plugin.auth.hasCredentials() && !this.plugin.isBusy)
+		if (!this.plugin.settings.automaticPause && this.plugin.auth.hasCredentials() && !this.plugin.isBusy)
 			void this.plugin.triggerSync({ manual: false });
 	}
 }
