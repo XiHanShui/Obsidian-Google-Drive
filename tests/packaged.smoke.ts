@@ -293,6 +293,25 @@ async function editPreview(initialEdit = true) {
 	return { ...fixture, edit, stop };
 }
 
+it('keeps polling on time when the focus trigger changes and applies the saved choice after reload', async () => {
+	const { setting, load, listeners, cursors } = upgrade(true);
+	const stop = await load();
+	await vi.advanceTimersByTimeAsync(179000);
+	await setting('Startup, focus, edits and polling', 'Automatic triggers');
+	await setting('Sync on window focus', 'Toggle');
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(999);
+	expect(cursors).toHaveLength(1);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(cursors).toHaveLength(2);
+	stop();
+	const unload = await load();
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(cursors).toHaveLength(4);
+	unload();
+});
+
 it('keeps the original edit deadline when a preview closes at second four', async () => {
 	const { select, uploads, messages, cursors, stop } = await editPreview();
 	expect(messages.join(' ')).toMatch(/closing.*applies no changes/i);
@@ -1280,6 +1299,40 @@ it('never applies a draft bookmark upload after switching to receive only', asyn
 	expect(writes.size).toBe(0);
 	expect(messages.at(-1)).toMatch(/Automatic sync paused/);
 	unload();
+});
+
+it.each(['completion', 'failed settings save'])('keeps an unrelated deadline through diagnostics and file sync until %s', async outcome => {
+	const { load, select, panel, settings, tree, drive, listeners, adapter, uploads, cursors, saveData, setting, messages } = upgrade(true);
+	Object.assign(settings, { syncOnStartup: false, pollIntervalMin: 0 });
+	drive.allowUpload = true;
+	const stop = await load();
+	await adapter.write('pending.md', 'other edit');
+	listeners.get('create')!({ path: 'pending.md' });
+	await vi.advanceTimersByTimeAsync(6000);
+	await select('check-sync-health');
+	await select('deep-verify-sync');
+	const checked = cursors.length;
+	await adapter.write('note.md', 'one');
+	let finish!: () => void;
+	tree.wait = new Promise<void>(resolve => { finish = resolve; });
+	await panel();
+	await select('Sync this file with Drive');
+	expect(uploads).toEqual(['one']);
+	await adapter.write('note.md', 'two');
+	listeners.get('modify')!({ path: 'note.md' });
+	if (outcome === 'failed settings save') {
+		saveData.mockRejectedValueOnce(new Error('disk full'));
+		await setting('Startup, focus, edits and polling', 'Automatic triggers');
+		await setting('Auto sync after local edits', 'Toggle');
+		expect(messages.join(' ')).toMatch(/could not save settings/i);
+	}
+	await vi.advanceTimersByTimeAsync(7000);
+	expect(cursors).toHaveLength(checked);
+	finish();
+	await vi.advanceTimersByTimeAsync(1);
+	expect(uploads).toContain('other edit');
+	expect(cursors).toHaveLength(checked + 1);
+	stop();
 });
 
 it('syncs a selected note past unrelated Drive duplicates without consuming the next edit or a stale account', async () => {

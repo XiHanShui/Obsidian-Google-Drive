@@ -84,13 +84,14 @@ function host(files: Record<string, string> = {}) {
 		createDiv() { return new Element(); }
 	}
 
+	const saveData = vi.fn(async (data: object) => { Object.assign(settings, data); });
 	const obsidian = {
 		TFile, TFolder, Platform: { isDesktopApp: true },
 		Plugin: class {
 			cleanup: (() => void)[] = [];
 			constructor(public app: App, public manifest: PluginManifest) {}
 			loadData() { return structuredClone(settings); }
-			saveData(data: object) { Object.assign(settings, data); }
+			saveData = saveData;
 			register(clean: () => void) { this.cleanup.push(clean); }
 			registerEvent(clean: () => void) { this.register(clean); }
 			registerDomEvent(_el: unknown, name: string, fn: () => void) { this.register(on(name, fn)); }
@@ -140,6 +141,10 @@ function host(files: Record<string, string> = {}) {
 			descEl = new Element();
 			setDesc(text: string) { messages.push(text); return this; }
 			label = '';
+			addToggle(render: (toggle: this) => void) { render(this); return this; }
+			value = false;
+			setValue(value: boolean) { this.value = value; return this; }
+			onChange(fn: (value: boolean) => void) { buttons.set('Toggle', () => fn(!this.value)); return this; }
 			addButton(render: (button: this) => void) { render(this); return this; }
 			setButtonText(label: string) { this.label = label; return this; }
 			setDisabled() { return this; }
@@ -314,7 +319,7 @@ function host(files: Record<string, string> = {}) {
 		await flush();
 		return [...buttons.keys()];
 	}
-	return { buttons, platform: obsidian.Platform, overview, progress, active, driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	return { saveData, buttons, platform: obsidian.Platform, overview, progress, active, driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 export { host, statePath, cursorPath, note };
