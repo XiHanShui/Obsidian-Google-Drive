@@ -10,13 +10,24 @@ import {
 	type SyncResult,
 } from './types';
 import type { ExportedCredentials } from './drive/credentials';
-import { SyncLogModal } from './ui/modals';
+import { SyncLogModal, confirmReset } from './ui/modals';
 import { DriveSetupModal } from './ui/setup-modal';
 import { GDriveSettingTab } from './ui/settings-tab';
 import { reviewSync } from './ui/review-modal';
 import { registerTools, showTool, type Tool } from './ui/file-tools';
 import { normalizeVaultPath, RECOVERY_DIR } from './utils/path';
 import { SyncScheduler } from './sync/scheduler';
+
+function receipt(result: SyncResult) {
+	const { uploads, downloads, folderCreates, folderRemovals, deletes, movedItems } = result;
+	let text = `↑${uploads} ↓${downloads}`;
+	if (movedItems) text += ` · ${movedItems} item${movedItems === 1 ? '' : 's'} moved`;
+	if (folderCreates) text += ` · ${folderCreates} folder${folderCreates === 1 ? '' : 's'} created`;
+	const files = deletes - folderRemovals;
+	if (files) text += ` · ${files} file${files === 1 ? '' : 's'} trashed`;
+	if (folderRemovals) text += ` · ${folderRemovals} folder${folderRemovals === 1 ? '' : 's'} removed`;
+	return text;
+}
 
 export default class GDriveVaultSyncPlugin extends Plugin {
 	settings: PluginSettings = { ...DEFAULT_SETTINGS };
@@ -28,13 +39,12 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	private ribbonEl: HTMLElement | null = null;
 	private statusBarEl: HTMLElement | null = null;
 	private active?: AbortController;
-	private resetting = false;
 	private savingConnection = false;
 	private disposed = false;
 	private scheduler?: SyncScheduler;
 
 	get isBusy() {
-		return !!this.active || this.resetting || this.savingConnection;
+		return !!this.active || this.savingConnection;
 	}
 
 	cancelSync() {
@@ -42,13 +52,25 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	}
 
 	async resetIndex() {
-		if (this.isBusy || this.disposed) return false;
-		this.resetting = true;
+		if (this.disposed) return;
+		if (this.isBusy) {
+			new Notice('Wait for sync to finish.');
+			return;
+		}
+		const controller = new AbortController();
+		this.active = controller;
 		try {
+			if (!await confirmReset(this.app, controller.signal) || controller.signal.aborted) return;
 			await this.store.reset();
-			return true;
+			if (this.disposed) return;
+			this.setStatus('Drive: Setup required', 'idle');
+			this.settingsTab.redrawIfOpen();
+			new Notice('Index reset. Start a manual sync to review the target and set up this vault.');
+		} catch {
+			if (!this.disposed) new Notice('Could not reset the index. Check local storage and try again.');
 		} finally {
-			this.resetting = false;
+			this.active = undefined;
+			if (!this.disposed) this.scheduler?.finish();
 		}
 	}
 
@@ -253,6 +275,12 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		};
 
 		try {
+			const loaded = opts.manual ? undefined : await this.store.load();
+			signal.throwIfAborted();
+			if (loaded && !loaded.rootFolderId) {
+				this.setStatus('Drive: Setup required', 'idle');
+				return null;
+			}
 			const accountId = await this.auth.getAccountId();
 			signal.throwIfAborted();
 			const context = {
@@ -269,7 +297,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				return null;
 			}
 			const result = await runSync({
-				...context, dirtyPaths,
+				...context, dirtyPaths, loaded,
 				allowInitial: opts.manual,
 				preview: opts.preview,
 				resumePath: opts.resumePath,
@@ -292,7 +320,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			if (opts.manual) this.settingsTab.redrawIfOpen();
 			if (result.pendingMerge) {
 				this.setStatus('Drive: Review required', 'idle');
-				if (opts.manual) new Notice(`↑${result.uploads} ↓${result.downloads} · ${result.skipped} skipped · ${result.errors.length} failed. ` +
+				if (opts.manual) new Notice(`${receipt(result)} · ${result.skipped} skipped · ${result.errors.length} failed. ` +
 					(result.conflicts.length ? `Open “${RECOVERY_DIR}” in the file explorer to inspect Drive copies. ` : '') +
 					'Automatic sync paused. Select Sync now to review two-way sync before enabling it.', 10000);
 				return result;
@@ -340,7 +368,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		if (result.conflicts.length > 0 && result.status !== 'partial') {
 			this.setStatus(`GDrive: ${result.conflicts.length} conflict(s)`, 'conflict');
 			new Notice(
-				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. ↑${result.uploads} ↓${result.downloads}. Check your vault or sync log.`,
+				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. ${receipt(result)}. Check your vault or sync log.`,
 				8000,
 			);
 			return;
@@ -350,14 +378,14 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			this.setStatus(`GDrive: ${result.errors.length} error(s)`, 'error');
 			if (manual) {
 				new Notice(
-					`↑${result.uploads} ↓${result.downloads} · ${result.errors.length} failed. Checkpoint was kept for safe retry.`,
+					`${receipt(result)} · ${result.errors.length} failed. Checkpoint was kept for safe retry.`,
 					6000,
 				);
 			}
 			return;
 		}
 
-		const totalOps = result.uploads + result.downloads + result.moves + result.deletes;
+		const totalOps = result.uploads + result.downloads + result.moves + result.deletes + result.folderCreates;
 		this.setStatus(`GDrive: Synced ${timeLabel}`, 'idle');
 
 		if (manual) {
@@ -365,7 +393,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				new Notice('Vault is already up to date.');
 			} else {
 				new Notice(
-					`Synced (↑${result.uploads} ↓${result.downloads} ⇄${result.moves} ✕${result.deletes}) in ${(result.durationMs / 1000).toFixed(1)}s.`,
+					`Synced (${receipt(result)}) in ${(result.durationMs / 1000).toFixed(1)}s.`,
 				);
 			}
 		}

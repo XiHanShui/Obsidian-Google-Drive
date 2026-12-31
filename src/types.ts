@@ -164,7 +164,7 @@ export interface RemoteSnapshot {
 }
 
 export type SyncAction =
-	| { kind: 'renameFolder'; fromPath: string; toPath: string; onDrive: boolean }
+	| { kind: 'renameFolder'; fromPath: string; toPath: string; onDrive: boolean; descendants: string[] }
 	| { kind: 'converge'; path: string; local: LocalFileEntry; remote: RemoteFileEntry }
 	| { kind: 'convergeFolder'; path: string; remote: RemoteFolderEntry }
 	| { kind: 'uploadCreate'; path: string; local: LocalFileEntry }
@@ -214,7 +214,10 @@ export interface SyncResult {
 	uploads: number;
 	downloads: number;
 	moves: number;
+	movedItems: number;
 	deletes: number;
+	folderRemovals: number;
+	folderCreates: number;
 	conflicts: string[];
 	errors: string[];
 	durationMs: number;

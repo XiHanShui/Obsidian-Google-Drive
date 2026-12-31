@@ -7,6 +7,7 @@ export function remoteFolders(
 	remoteSnapshot: RemoteSnapshot,
 	drive: GoogleDriveClient,
 	check: () => void,
+	folderCreated: () => void,
 ) {
 	const remoteFolderIdByPath = new Map<string, string>();
 	remoteFolderIdByPath.set('', state.rootFolderId);
@@ -30,6 +31,7 @@ export function remoteFolders(
 			const parentId = await ensureRemoteFolder(parentPathOf(norm));
 			check();
 			const created = await drive.createFolder(baseNameOf(norm), parentId);
+			folderCreated();
 			remoteFolderIdByPath.set(norm, created.id);
 			state.remoteNodes[created.id] = created;
 			state.base[norm] = {

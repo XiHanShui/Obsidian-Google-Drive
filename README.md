@@ -62,7 +62,7 @@ Automatic sync is off by default. Run the first sync manually on each device, th
 ### Preview, inspect and recover
 
 - **Preview sync** in settings or the command palette shows transfers, moves, conflicts and proposed deletions on each side. Expand a group for paths. Cancelling leaves files and the sync checkpoint unchanged. Confirmation runs another check and presents a changed plan again. Previously enabled timers continue after closing the preview.
-- **Check health** validates access, the local index, the visible folder tree and any saved change cursor. It reports conflicts and deletions without syncing or resetting the index. **Full rescan** applies changes.
+- **Check health** validates access, the local index, the visible folder tree and any saved change cursor. It reports conflicts and deletions without syncing or resetting the index. **Maintenance → Full rescan and sync** always asks you to review the plan before it applies changes, even for one deletion.
 - Right-click a file to sync it alone, open it in Drive, view the current Drive version, or save a verified copy. Text previews up to 1 MiB open locally for supported formats. Larger files and other formats open in Drive. Single-file sync skips unrelated changes and refuses moves and deletions.
 - **GDrive recovery/** at the vault root is reserved for local copies and excluded from sync. Move a copy out to sync it. Recovery reads the current Drive version. It cannot retrieve a version already overwritten or trashed.
 - **Pause Drive sync for this path** excludes one exact path on this device. Renaming the file changes its path. Resume from the file menu or settings. Review both versions before resuming.
@@ -94,12 +94,12 @@ Start with **View log** in the plugin settings or **View sync log** in the comma
 | Problem | What to do |
 | --- | --- |
 | The Drive folder is missing or inaccessible | Restore the folder or your access first. Sync can stop if an item was permanently deleted, moved outside the sync folder, or became inaccessible. |
-| The index seems out of date | Select **Full rescan** to refresh Drive metadata and recalculate local checksums while retaining the last shared state. **This runs a sync and can propagate deletions.** |
+| The index seems out of date | Select **Full rescan and sync** to refresh Drive metadata and recalculate local checksums while retaining the last shared state. **Approving the plan can propagate deletions.** |
 | Drive contains duplicate names, or a file and folder share a path | Rename the conflicting items so each path identifies exactly one file or folder, then sync again. |
 | You changed the Google account, OAuth client, access scope, or folder name | Verify the new destination, select **Reset local index**, then select **Sync now**. Changing the scope clears the saved refresh token and requires signing in again. |
 | The local index is unreadable | Sync stops. Check both copies and your backup before deciding whether to reset the index. |
 
-**Reset local index** clears this device's connection to the sync target, the last shared state, and the Drive change cursor. It leaves local and Drive files in place. Review the next manual sync. Merging can bring back previously deleted files.
+After confirmation, **Maintenance → Reset local index** clears this device's connection to the sync target, the last shared state, and the Drive change cursor. It leaves local and Drive files in place. Automatic sync waits until you set up this vault manually. Merging can bring back previously deleted files.
 
 ### Upgrading an existing index
 

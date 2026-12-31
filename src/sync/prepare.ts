@@ -31,6 +31,7 @@ export interface SyncExecutorOptions {
 	pluginId: string;
 	drive: GoogleDriveClient;
 	store: SyncStore;
+	loaded?: SyncState;
 	settings: PluginSettings;
 	accountId: string;
 	allowInitial?: boolean;
@@ -176,8 +177,24 @@ function reviewData(p: Prepared, changed: boolean): ReviewData {
 
 // 异步读盘完成顺序可能不同，比较内容时忽略动作排列顺序。
 function signature(data: Prepared) {
-	const { state, plan } = data;
+	const { state, plan, snapshot } = data;
+	// 合并目录操作后，动作本身不再携带各子项的版本。
+	const versions: string[] = [];
+	const capture = (source: string, local = source) => {
+		const path = source.replace(/\/$/, '');
+		const base = state.base[path];
+		versions.push(JSON.stringify([path, base && state.remoteNodes[base.id], snapshot.files[local]]));
+	};
+	for (const path of [...plan.deletePreview.local, ...plan.deletePreview.remote]) capture(path);
+	for (const action of plan.actions) {
+		if (action.kind !== 'renameFolder') continue;
+		const { fromPath, toPath, onDrive, descendants } = action;
+		for (const path of [fromPath, ...descendants]) {
+			capture(path, onDrive ? toPath + path.slice(fromPath.length) : path);
+		}
+	}
 	return JSON.stringify([
+		versions.sort(),
 		state.rootFolderId, state.revision, state.target, state.pendingMerge, data.checkpoint.folderName,
 		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
 		data.receivePlan?.actions.map(a => JSON.stringify(a)).sort(),
@@ -186,7 +203,7 @@ function signature(data: Prepared) {
 
 export async function approvedSync(options: SyncExecutorOptions) {
 	const { drive, review, signal, settings } = options;
-	const saved = await options.store.load();
+	const saved = options.loaded ?? await options.store.load();
 	if (saved.pendingMerge && !options.allowInitial) return 'paused' as const;
 	const copyDate = new Date();
 	let current = await prepareSync(options, saved, copyDate);
@@ -194,7 +211,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 	const count = local.length + remote.length;
 	const bulk = settings.massDeleteThreshold > 0 && count >= settings.massDeleteThreshold;
 	const directory = local.some(p => p.endsWith('/')) || remote.some(p => p.endsWith('/'));
-	const required = current.returning.length || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
+	const required = current.returning.length || options.forceFullScan || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
 	if (!required) return current;
 	if (!review) return;
 	let changed = false;

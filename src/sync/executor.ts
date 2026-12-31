@@ -24,7 +24,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		skipped: 0,
 		downloads: 0,
 		moves: 0,
+		movedItems: 0,
 		deletes: 0,
+		folderRemovals: 0,
+		folderCreates: 0,
 		conflicts: [],
 		errors: [],
 		durationMs: 0,
@@ -59,8 +62,9 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
-	const local = localFiles(app, snapshot, check);
-	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check);
+	const folderCreated = () => { result.folderCreates++; };
+	const local = localFiles(app, snapshot, check, folderCreated);
+	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
 	const transfer = transfers(state, drive, local, ensureRemote, check);
 	const byKind = <K extends SyncAction['kind']>(kind: K) =>
 		actions.filter((a): a is Extract<SyncAction, { kind: K }> => a.kind === kind);
@@ -85,6 +89,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		await attempt(act, async () => {
 			await renameDirectory(act, app, drive, state, snapshot, local.verify, check);
 			result.moves++;
+			result.movedItems += 1 + act.descendants.length;
 		});
 	}
 	for (const act of byKind('converge')) {
@@ -131,6 +136,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			rememberFile(state, toPath, act.remote, { ...stat, md5: act.remote.md5 });
 			delete state.base[fromPath];
 			result.moves++;
+			result.movedItems++;
 		});
 	}
 	await mapConcurrent(byKind('remoteMove'), 4, (act) =>
@@ -149,6 +155,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			state.remoteNodes[node.id] = node;
 			delete state.base[act.fromPath];
 			result.moves++;
+			result.movedItems++;
 		}),
 	);
 	await mapBySize(
@@ -221,8 +228,9 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		await mapConcurrent(byKind('remoteTrash'), 4, (act) =>
 			attempt(act, async () => {
 				if (await adapter.exists(act.path)) throw new Error('Local path was restored.');
-				await trashRemote(drive, state, act, approved, check);
-				result.deletes++;
+				const removed = await trashRemote(drive, state, act, approved, check);
+				result.deletes += removed.items;
+				result.folderRemovals += removed.folders;
 			}),
 		);
 		for (const act of byKind('localTrash')) {
@@ -236,8 +244,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		for (const act of byKind('localRemoveEmptyDir')) {
 			if (result.errors.length) break;
 			await attempt(act, async () => {
-				if (await local.removeLocalEmptyDir(act.path, act.isConfig)) {
-					delete state.base[act.path];
+				const outcome = await local.removeLocalEmptyDir(act.path, act.isConfig);
+				if (outcome !== 'protected') delete state.base[act.path];
+				if (outcome === 'removed') {
+					result.folderRemovals++;
 					result.deletes++;
 				}
 			});
