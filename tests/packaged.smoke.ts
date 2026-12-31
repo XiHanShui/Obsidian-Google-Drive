@@ -1240,6 +1240,45 @@ it('never applies a draft bookmark upload after switching to receive only', asyn
 	unload();
 });
 
+it.each(['file', 'vault'])('keeps one copy across reloads and repeated original failures starting with %s sync', async start => {
+	const { load, settings, select, panel, tree, adapter, cursors, drive, writes, uploads, remote, requests } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.allowUpload = drive.failUpdate = true;
+	await adapter.write('note.md', 'mine');
+	remote.md5Checksum = createHash('md5').update('def').digest('hex');
+	tree.items.push(remote);
+	tree.media.set('note.md', 'def');
+	tree.changes.push({ fileId: remote.id, file: remote });
+	async function sync(mode: string) {
+		const stop = await load();
+		if (mode === 'file') {
+			const before = cursors.length;
+			await panel();
+			await select('Sync this file with Drive');
+			expect(cursors).toHaveLength(before);
+		} else await select('sync-now');
+		stop();
+	}
+	await sync(start);
+	const [copy] = writes.keys();
+	expect(copy).toMatch(/^note \(conflict .+\)\.md$/);
+	expect(await adapter.read(copy!)).toBe('def');
+	const uploaded = { ...remote, id: 'copy', name: copy! };
+	tree.items.push(uploaded);
+	tree.changes.push({ fileId: uploaded.id, file: uploaded });
+	await sync(start === 'file' ? 'vault' : 'file');
+	expect([...writes]).toEqual([[copy, 'def']]);
+	drive.failUpdate = false;
+	await sync(start);
+	expect([...writes]).toEqual([[copy, 'def'], ['note.md', 'mine']]);
+	expect(uploads).toEqual(['def', 'mine', 'mine', 'mine']);
+	remote.md5Checksum = createHash('md5').update('mine').digest('hex');
+	remote.size = '4';
+	await sync('vault');
+	expect(uploads).toHaveLength(4);
+	expect(requests.filter(path => path.endsWith('?alt=media'))).toHaveLength(1);
+});
+
 it('syncs a selected note past unrelated Drive duplicates without consuming the next edit or a stale account', async () => {
 	const { load, settings, select, panel, tree, messages, adapter, cursors, drive, writes, account, listeners } = upgrade(true);
 	settings.syncOnStartup = false;

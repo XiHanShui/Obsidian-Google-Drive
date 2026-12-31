@@ -111,6 +111,8 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			result.movedItems += 1 + act.descendants.length;
 		});
 	}
+	const sibling = prepared.targetFile?.sibling;
+	if (sibling) rememberFile(state, sibling.path, sibling.remote, sibling.local);
 	for (const act of byKind('converge')) {
 		rememberFile(state, act.path, act.remote, act.local);
 		completed++;
