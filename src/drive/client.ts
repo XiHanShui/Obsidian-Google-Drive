@@ -340,6 +340,16 @@ export class GoogleDriveClient {
 		return data.startPageToken;
 	}
 
+	// 诊断只确认游标可用，不拉取积压变更，也不使用返回的游标。
+	async checkCursor(pageToken: string): Promise<void> {
+		const params = new URLSearchParams({
+			pageToken, pageSize: '1', spaces: 'drive', fields: 'nextPageToken,newStartPageToken',
+		});
+		const response = await this.request('GET', 'drive/v3/changes?' + params.toString());
+		const data = response.json as { nextPageToken?: string; newStartPageToken?: string };
+		if (!data.nextPageToken && !data.newStartPageToken) throw new Error('Missing Drive change cursor.');
+	}
+
 	async listChanges(
 		startPageToken: string,
 	): Promise<{ changes: DriveChangeItem[]; newStartPageToken: string }> {

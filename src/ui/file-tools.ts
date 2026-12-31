@@ -1,13 +1,14 @@
 import { Modal, Notice, TFile, type App, type Menu } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
-import { matchesTarget } from '../sync/remote';
+import { DriveApiError } from '../drive/client';
+import { matchesTarget, SyncCheckError } from '../sync/remote';
 import { checkHealth } from '../sync/health';
 import type { SyncExecutorOptions } from '../sync/prepare';
 import { cloudFile, readCurrentCopy, writeRecoveryCopy } from '../sync/recovery';
 import { normalizeVaultPath, syncFilter } from '../utils/path';
 import { folderLink } from './review-modal';
 
-export type Tool = { kind: 'health' } | { kind: 'view' | 'recover' | 'open'; path: string };
+export type Tool = { kind: 'health'; mode: 'quick' | 'deep' } | { kind: 'view' | 'recover' | 'open'; path: string };
 
 class ReportModal extends Modal {
 	actions = new Map<string, () => void>();
@@ -47,17 +48,20 @@ export async function showTool(options: SyncExecutorOptions, tool: Tool) {
 	const check = () => signal?.throwIfAborted();
 	if (tool.kind === 'health') {
 		try {
-			const { messages, root } = await checkHealth(options);
+			const { messages, root, incomplete } = await checkHealth(options, tool.mode);
 			check();
-			new ReportModal(app, 'Sync health', messages, root).open();
+			new ReportModal(app, incomplete ? 'Check incomplete' : 'Sync health', messages, root).open();
+			return incomplete ? 'incomplete' as const : undefined;
 		} catch (error) {
 			check();
 			new ReportModal(app, 'Check incomplete', [
-				error instanceof Error ? error.message : 'Unable to verify the sync target.',
-				'Check the account, folder and access before resetting anything. No sync was performed.',
+				error instanceof DriveApiError ? 'Drive access failed (HTTP ' + error.status + ').' :
+					error instanceof SyncCheckError ? error.message : 'Unable to verify the sync target and files.',
+				'Conflicts and proposed deletions · Unknown. No changes applied.',
+				'Check the account, folder and access, then retry.',
 			]).open();
+			return 'incomplete' as const;
 		}
-		return;
 	}
 	const remote = await cloudFile(options, tool.path);
 	const url = 'https://drive.google.com/open?id=' + encodeURIComponent(remote.id);
@@ -78,6 +82,7 @@ export async function showTool(options: SyncExecutorOptions, tool: Tool) {
 	}
 	check();
 	new ReportModal(app, 'Current Drive version', [tool.path, remote.modifiedTime], undefined, new TextDecoder().decode(content)).open();
+	return;
 }
 
 async function showActions(plugin: GDriveVaultSyncPlugin, path: string) {
@@ -121,8 +126,12 @@ export function registerTools(plugin: GDriveVaultSyncPlugin) {
 		callback: () => { void plugin.triggerSync({ manual: true, preview: true }); },
 	});
 	plugin.addCommand({
-		id: 'check-sync-health', name: 'Check sync health',
-		callback: () => { void plugin.triggerSync({ manual: true, tool: { kind: 'health' } }); },
+		id: 'check-sync-health', name: 'Quick check',
+		callback: () => { void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'quick' } }); },
+	});
+	plugin.addCommand({
+		id: 'deep-verify-sync', name: 'Deep verification (read all included files)',
+		callback: () => { void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'deep' } }); },
 	});
 	plugin.registerEvent(plugin.app.workspace.on('file-menu', (menu: Menu, file) => {
 		if (!(file instanceof TFile)) return;

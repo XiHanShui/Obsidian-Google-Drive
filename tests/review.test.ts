@@ -34,6 +34,7 @@ function setup(local: Record<string, string> = {}, cloud: Record<string, string>
 		createRootFolder: vi.fn(async () => 'root'),
 		verifyFolderExists: vi.fn(async () => true),
 		getStartPageToken: vi.fn(async () => 'old'),
+		checkCursor: vi.fn(async () => undefined),
 		listChanges: vi.fn(async () => ({ changes: [], newStartPageToken: 'new' })),
 		listChildren: vi.fn(async () => Object.entries(cloud).map(([n, v]) => node(n, v))),
 		listSubtree: vi.fn(async () => Object.fromEntries(Object.entries(cloud).map(([n, v]) => [n, node(n, v)]))),
@@ -98,12 +99,12 @@ it('preview cancellation and health checks cannot advance an idle cursor', async
 		return false;
 	} });
 	expect(result.status).toBe('cancelled');
-	expect((await checkHealth(options)).messages.join(' ')).toContain('cursor accepted');
+	expect((await checkHealth(options, 'deep')).messages.join(' ')).toContain('cursor accepted');
 	expect(adapter.write).not.toHaveBeenCalled();
 	expect(await store.load()).toEqual(saved);
 	drive.listSubtree.mockResolvedValue({ a: node('a', 'x'), b: { ...node('a', 'x'), id: 'b' } });
-	await expect(checkHealth(options)).rejects.toThrow(/duplicate/);
-	await expect(checkHealth({ ...options, accountId: 'other' })).rejects.toThrow(/target changed/);
+	await expect(checkHealth(options, 'deep')).rejects.toThrow(/duplicate/);
+	await expect(checkHealth({ ...options, accountId: 'other' }, 'deep')).rejects.toThrow(/target changed/);
 	expect(await store.load()).toEqual(saved);
 });
 

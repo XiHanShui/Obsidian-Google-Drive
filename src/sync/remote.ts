@@ -8,12 +8,15 @@ import {
 import type { SyncState, SyncTarget, RemoteNode } from '../types';
 import { parentPathOf } from '../utils/path';
 
+// 仅限可直接向用户展示的检查提示，不携带原始响应或异常。
+export class SyncCheckError extends Error {}
+
 export const ROOT_ERROR =
 	'Drive folder unavailable or target changed. Check your account and folder before resetting the index.';
 
 export async function requireRoot(drive: GoogleDriveClient, root: string) {
 	const folder = await drive.verifyFolderExists(root);
-	if (!folder) throw new Error(ROOT_ERROR);
+	if (!folder) throw new SyncCheckError(ROOT_ERROR);
 	return folder.name;
 }
 
@@ -70,7 +73,7 @@ async function verifyMissing(
 				continue;
 			}
 		}
-		throw new Error('Drive item unavailable. Check access and location before syncing: ' + path);
+		throw new SyncCheckError('Drive item unavailable. Check access and location before syncing: ' + path);
 	}
 }
 
@@ -102,7 +105,7 @@ export async function fetchRemote(
 ) {
 	const previous = state.target;
 	if (state.rootFolderId) {
-		if (!matchesTarget(state, target)) throw new Error(ROOT_ERROR);
+		if (!matchesTarget(state, target)) throw new SyncCheckError(ROOT_ERROR);
 	} else {
 		if (!allowInitial) throw new Error('Run sync manually to bind this vault first.');
 		state.rootFolderId = await drive.findRootFolder(target.folderName);
@@ -125,7 +128,7 @@ export async function fetchRemote(
 		const { changes, newStartPageToken } = await drive.listChanges(state.changesPageToken);
 		token = newStartPageToken;
 		if (changes.some((c) => c.fileId === root && (c.removed || !c.file || c.file.trashed)))
-			throw new Error(ROOT_ERROR);
+			throw new SyncCheckError(ROOT_ERROR);
 		const old = state.remoteNodes;
 		let current = old;
 		if (changes.some((change) => affectsVault(change, state))) {
@@ -151,7 +154,7 @@ export function remoteTree(
 ) {
 	const tree = buildRemoteSnapshot(state.rootFolderId, state.remoteNodes, filter);
 	if (tree.duplicatePaths.length)
-		throw new Error(
+		throw new SyncCheckError(
 			'Resolve duplicate names in Drive first: ' + tree.duplicatePaths.slice(0, 5).join(', '),
 		);
 	for (const entry of Object.values(state.base)) {
@@ -160,7 +163,7 @@ export function remoteTree(
 			state.remoteNodes[entry.id] &&
 			!tree.activeNodeIds.has(entry.id)
 		)
-			throw new Error('Drive item moved under an excluded path: ' + entry.path);
+			throw new SyncCheckError('Drive item moved under an excluded path: ' + entry.path);
 	}
 	return tree;
 }
