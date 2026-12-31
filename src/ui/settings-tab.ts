@@ -107,9 +107,14 @@ export class GDriveSettingTab extends PluginSettingTab {
 			const pause = settings.automaticPause;
 			row(text('Automatic sync', '自动同步'), pause ? pauseLabel(pause, zh) : '', s => {
 				this.pauseRow = s;
-				if (!pause) void overview().then(info => s.setDesc(info.schedule)).catch(() => {
-					s.setDesc(text('Check the local index.', '请检查本地索引。'));
-				});
+				if (!pause) {
+					// Setting 自带 then，不能将 setDesc 返回的控件交给 Promise。
+					void overview().then(info => {
+						s.setDesc(info.schedule);
+					}).catch(() => {
+						s.setDesc(text('Check the local index.', '请检查本地索引。'));
+					});
+				}
 				if (connected && (pause || triggers.length)) {
 					const action = pause ? text('Review and resume', '检查并恢复') : text('Pause automatic sync', '暂停自动同步');
 					s.addButton(b => b.setButtonText(action).onClick(() => {

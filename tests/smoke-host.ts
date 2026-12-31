@@ -145,6 +145,14 @@ function host(files: Record<string, string> = {}) {
 			close() { buttons.clear(); this.onClose(); }
 		},
 		Setting: class {
+			// 真机 Setting.then 会回传自身。测试中拦截 Promise 的同化调用，避免卡死进程。
+			then(cb: (setting: this) => void, reject?: (error: Error) => void) {
+				if (reject) {
+					unexpected.push('Setting returned to a promise');
+					reject(new Error('Setting returned to a promise'));
+				} else cb(this);
+				return this;
+			}
 			nameEl = new Element();
 			inputEl = {};
 			addText(render: (input: this) => void) { render(this); return this; }
