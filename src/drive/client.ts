@@ -107,13 +107,15 @@ export class GoogleDriveClient {
 	}
 
 	async getNode(id: string): Promise<RemoteNode> {
-		const response = await this.request('GET', 'drive/v3/files/' + id + '?fields=' + FILE_FIELDS);
-		return toRemoteNode(response.json as DriveApiFile);
+		const response = await this.request('GET', 'drive/v3/files/' + id + '?fields=' + FILE_FIELDS + ',version');
+		const file = response.json as DriveApiFile;
+		return { ...toRemoteNode(file), version: file.version };
 	}
 
 	async requireUnchanged(node: RemoteNode): Promise<void> {
 		const actual = await this.getNode(node.id);
-		if (!sameRemote(node, actual)) throw new Error('Drive item changed during sync: ' + node.name);
+		if (!sameRemote(node, actual) || (node.version !== undefined && node.version !== actual.version))
+			throw new Error('Drive item changed during sync: ' + node.name);
 	}
 
 	private async request(
@@ -254,7 +256,7 @@ export class GoogleDriveClient {
 				trashed?: boolean;
 				mimeType?: string;
 			};
-			return Boolean(data.id && !data.trashed && data.mimeType === DRIVE_FOLDER_MIME);
+			return Boolean(data.id === folderId && !data.trashed && data.mimeType === DRIVE_FOLDER_MIME);
 		} catch (err) {
 			if (err instanceof DriveApiError && err.status === 404) {
 				return false;
@@ -263,14 +265,14 @@ export class GoogleDriveClient {
 		}
 	}
 
-	private async listFilesByQuery(query: string, pageSize = 1000): Promise<DriveApiFile[]> {
+	private async listFilesByQuery(query: string, pageSize = 1000, fields = FILE_FIELDS): Promise<DriveApiFile[]> {
 		const files: DriveApiFile[] = [];
 		let pageToken: string | undefined;
 
 		do {
 			const params = new URLSearchParams({
 				q: query,
-				fields: `nextPageToken,incompleteSearch,files(${FILE_FIELDS})`,
+				fields: `nextPageToken,incompleteSearch,files(${fields})`,
 				pageSize: String(pageSize),
 				spaces: 'drive',
 			});
@@ -290,6 +292,12 @@ export class GoogleDriveClient {
 		} while (pageToken);
 
 		return files;
+	}
+
+	async listChildren(parentId: string): Promise<RemoteNode[]> {
+		const query = `'${escapeDriveQueryValue(parentId)}' in parents and trashed=false`;
+		const files = await this.listFilesByQuery(query, 1000, FILE_FIELDS + ',version');
+		return files.map(file => ({ ...toRemoteNode(file), version: file.version }));
 	}
 
 	/**

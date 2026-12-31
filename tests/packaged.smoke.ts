@@ -3,6 +3,7 @@ import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { afterEach, expect, it, vi } from 'vitest';
 import { TFile, TFolder, type App, type PluginManifest, type RequestUrlParam } from 'obsidian';
+import type { DriveApiFile } from '../src/drive/tree';
 import { createInMemoryEnv } from './vault';
 
 vi.mock('obsidian', () => ({ TFile: class {}, TFolder: class {} }));
@@ -31,10 +32,10 @@ function host(files: Record<string, string> = {}) {
 	const requests: string[] = [];
 	const details: Element[] = [];
 	const writes = new Map<string, string>();
-	const remote = { ...note };
+	const remote = { ...note, version: '1' };
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
-	const drive = { allowUpload: false, failUpload: false, emptyFolder: false };
+	const drive = { onDownload: () => {}, inaccessible: false, extra: [] as DriveApiFile[], allowUpload: false, failUpload: false, emptyFolder: false };
 	const settings = {
 		settingsVersion: 2, syncConfigDir: false, clientId: 'demo', clientSecret: 'sample', refreshToken: 'fixture',
 		remoteFolderName: 'Demo', oauthScope: 'drive.file', ignorePatterns: 'private.md',
@@ -46,7 +47,11 @@ function host(files: Record<string, string> = {}) {
 		return () => listeners.delete(name);
 	}
 	Object.assign(app.vault, { on });
-	Object.assign(app, { workspace: { on, onLayoutReady: (fn: () => void) => fn() } });
+	const opened: [string, string][] = [];
+	function getLeaf(mode: string) {
+		return { openFile: async (file: TFile) => { opened.push([mode, file.path]); } };
+	}
+	Object.assign(app, { workspace: { on, getLeaf, onLayoutReady: (fn: () => void) => fn() } });
 
 	class Element {
 		open = false;
@@ -124,6 +129,10 @@ function host(files: Record<string, string> = {}) {
 					case '/drive/v3/about': return ok({ user: account });
 					case '/drive/v3/files/generateIds': return ok({ ids: ['copy'] });
 					case '/drive/v3/files':
+						if (drive.extra.length) {
+							const query = searchParams.get('q') ?? '';
+							return ok({ files: [remote, ...drive.extra].filter(f => query.includes("'" + f.parents?.[0] + "' in parents")) });
+						}
 						if (drive.emptyFolder && !searchParams.get('q')?.includes('appProperties')) {
 							return ok({ files: searchParams.get('q')?.includes("'empty' in parents") ? [] : [
 								remote, { id: 'empty', name: 'Empty', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' },
@@ -133,13 +142,20 @@ function host(files: Record<string, string> = {}) {
 							: remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents") ? [remote]
 							: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
 					case '/drive/v3/files/folder': return ok({ id: 'folder', mimeType: 'application/vnd.google-apps.folder' });
-					case '/drive/v3/files/note': return searchParams.get('alt') === 'media'
-						? { status: 200, arrayBuffer: new TextEncoder().encode('abc').buffer } : ok(remote);
+					case '/drive/v3/files/note':
+						if (drive.inaccessible) return { status: 403, text: 'token=fixture' };
+						if (searchParams.get('alt') !== 'media') return ok(remote);
+						drive.onDownload();
+						return { status: 200, arrayBuffer: new TextEncoder().encode('abc').buffer };
 					case '/drive/v3/changes/startPageToken': return ok({ startPageToken: 'initial' });
 					case '/drive/v3/changes':
 						cursors.push(searchParams.get('pageToken')!);
-						return ok({ changes: [], newStartPageToken: 'next' });
+						return ok({ changes: drive.extra.map(file => ({ file, fileId: file.id })), newStartPageToken: 'next' });
 				}
+				const extra = drive.extra.find(file => '/drive/v3/files/' + file.id === pathname);
+				if (extra && searchParams.get('alt') === 'media')
+					return { status: 200, arrayBuffer: new TextEncoder().encode(extra.id === 'second' ? 'def' : 'abc').buffer };
+				if (extra) return ok(extra);
 			}
 			if (drive.allowUpload && ((method === 'POST' && pathname === '/upload/drive/v3/files') ||
 				(method === 'PATCH' && pathname === '/upload/drive/v3/files/note'))) {
@@ -196,7 +212,21 @@ function host(files: Record<string, string> = {}) {
 			item.ontoggle?.();
 		}
 	};
-	return { load, select, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	async function panel(path = 'note.md') {
+		const actions = new Map<string, () => void>();
+		const item = {
+			title: '', setSection() { return this; }, setIcon() { return this; },
+			setTitle(title: string) { this.title = title; return this; },
+			onClick(fn: () => void) { actions.set(this.title, fn); },
+		};
+		const open = listeners.get('file-menu') as unknown as (menu: object, file: TFile) => void;
+		open({ addItem: (render: (i: typeof item) => void) => render(item) }, Object.assign(new TFile(), { path }));
+		expect([...actions.keys()]).toEqual(['Drive actions']);
+		actions.get('Drive actions')!();
+		await flush();
+		return [...buttons.keys()];
+	}
+	return { load, select, panel, opened, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 it('cancels setup, receives a note and holds automatic sync across reload until explicit approval', async () => {
@@ -297,34 +327,26 @@ it('previews an offline edit after upgrade without merging or advancing the chec
 });
 
 it('keeps a paused path on dismissal and reviews a missing shared version before resuming', async () => {
-	const { load, select, adapter, settings, listeners, messages } = upgrade(true);
+	const { load, select, adapter, settings, panel, messages } = upgrade(true);
 	settings.syncOnStartup = false;
 	const saved = JSON.parse(await adapter.read(statePath)) as { base: object };
 	saved.base = {};
 	await adapter.write(statePath, JSON.stringify(saved));
-	const menu = async (label: string) => {
-		const actions = new Map<string, () => void>();
-		const item = {
-			title: '', setSection() { return this; }, setIcon() { return this; },
-			setTitle(title: string) { this.title = title; return this; },
-			onClick(fn: () => void) { actions.set(this.title, fn); },
-		};
-		const open = listeners.get('file-menu') as unknown as (menu: object, file: TFile) => void;
-		open({ addItem: (render: (i: typeof item) => void) => render(item) }, Object.assign(new TFile(), { path: 'note.md' }));
-		expect(actions.has(label)).toBe(true);
-		actions.get(label)!();
-		await vi.advanceTimersByTimeAsync(0);
-	};
 	const stop = await load();
-	await menu('Pause Drive sync for this path');
+	expect(await panel()).toContain('Sync this file with Drive');
+	await select('Pause Drive sync for this path');
 	expect(messages.join(' ')).toMatch(/renam/i);
-	await menu('Resume Drive sync for this path');
+	const actions = await panel();
+	expect(actions).not.toContain('Sync this file with Drive');
+	expect(actions).toContain('Save Drive copy');
+	await select('Resume Drive sync for this path');
 	expect(messages.join(' ')).toMatch(/no shared version/i);
 	expect(settings).toMatchObject({ pausedPaths: ['note.md'] });
 	await select('Close preview');
 	stop();
 	const unload = await load();
-	await menu('Resume Drive sync for this path');
+	await panel();
+	await select('Resume Drive sync for this path');
 	await select('Resume and sync');
 	expect(settings).toMatchObject({ pausedPaths: [] });
 	expect(await adapter.read('note.md')).toBe('abc');
@@ -581,5 +603,106 @@ it('loads folder move descendants only on expansion and shows the next page on r
 	expect(visible()).toHaveLength(101);
 	expect(visible().at(-1)).toBe('old/file100.md → new/file100.md');
 	await select('Close preview');
+	stop();
+});
+
+it.each(['disconnected', 'unbound', 'receive only'])('limits Drive actions when %s', async state => {
+	const { settings, panel, adapter, load, requests } = host({ 'note.md': 'draft' });
+	settings.syncOnStartup = false;
+	if (state === 'disconnected') settings.refreshToken = '';
+	if (state === 'receive only') {
+		const target = { accountId: 'account', clientId: 'demo', scope: 'drive.file', vaultName: 'TestVault', folderName: 'Demo' };
+		await adapter.write(statePath, JSON.stringify({ version: 2, base: {}, remoteNodes: {}, rootFolderId: 'folder',
+			changesPageToken: 'old', pendingMerge: true, target }));
+	}
+	const stop = await load();
+	const actions = await panel();
+	if (state === 'receive only') {
+		expect(actions).toContain('Save Drive copy');
+		expect(actions).toContain('Review vault setup');
+		expect(actions).not.toContain('Sync this file with Drive');
+	} else expect(actions).toEqual([state === 'disconnected' ? 'Connect Google Drive' : 'Review vault setup']);
+	expect(requests).toEqual([]);
+	stop();
+});
+
+
+it('previews a paused file despite unrelated duplicates without changing the vault or its cursor', async () => {
+	const { settings, adapter, drive, panel, select, requests, messages, load, snapshot, cursor } = upgrade(true);
+	Object.assign(settings, { pausedPaths: ['note.md'], syncOnStartup: false });
+	await adapter.write('note.md', 'unsynced');
+	drive.extra.push(...['one', 'two'].map(id => ({ ...note, id, name: 'other.md' })));
+	const stop = await load();
+	await panel();
+	await select('View Drive version');
+	expect(messages).toContain('abc');
+	expect(messages.join(' ')).toMatch(/current accessible Drive version/i);
+	expect(requests.filter(url => url.includes('media'))).toEqual(['/drive/v3/files/note?alt=media']);
+	expect(await adapter.read('note.md')).toBe('unsynced');
+	expect(await adapter.read(statePath)).toBe(snapshot);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	stop();
+});
+
+it.each(['duplicate', 'replaced', 'inaccessible', 'account changed', 'wrong checksum', 'new revision', 'new duplicate', 'version only'])(
+	'stops recovery with no writes or exposed credentials when target is %s', async reason => {
+		const { settings, adapter, drive, panel, select, messages, load, remote, account, snapshot, cursor, requests } = upgrade(true);
+		settings.syncOnStartup = false;
+		const stop = await load();
+		if (reason === 'account changed') {
+			await panel();
+			await select('View Drive version');
+			account.permissionId = 'other';
+		}
+		if (reason === 'replaced') remote.parents = ['outside'];
+		if (reason === 'duplicate' || reason === 'replaced') drive.extra.push({ ...note, id: 'replacement' });
+		if (reason === 'inaccessible') drive.inaccessible = true;
+		if (reason === 'wrong checksum') remote.md5Checksum = 'd41d8cd98f00b204e9800998ecf8427e';
+		if (reason === 'version only') drive.onDownload = () => { remote.version = '2'; };
+		if (reason === 'new revision') drive.onDownload = () => { remote.modifiedTime = '2026-05-01T00:00:00Z'; };
+		if (reason === 'new duplicate') drive.onDownload = () => { drive.extra.push({ ...note, id: 'extra' }); };
+		requests.length = 0;
+		await panel();
+		await select('Save Drive copy');
+		expect(messages.join(' ')).not.toContain('fixture');
+		expect(messages.at(-1)).toMatch(/review|preview/i);
+		expect(await adapter.exists('GDrive recovery')).toBe(false);
+		expect(await adapter.read('note.md')).toBe('abc');
+		expect(await adapter.read(statePath)).toBe(snapshot);
+		expect(await adapter.read(cursorPath)).toBe(cursor);
+		if (!['wrong checksum', 'new revision', 'new duplicate', 'version only'].includes(reason))
+			expect(requests.filter(r => r.includes('media'))).toEqual([]);
+		stop();
+	},
+);
+
+it('opens and compares distinct recovery copies for same-named notes while preserving both originals', async () => {
+	const { settings, adapter, drive, panel, opened, select, load, snapshot, cursor } = upgrade(true);
+	settings.syncOnStartup = false;
+	for (const name of ['A', 'B']) {
+		await adapter.write(name + '/note.md', 'draft in ' + name);
+		drive.extra.push({ id: name, name, parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' });
+	}
+	drive.extra.push({ ...note, id: 'first', parents: ['A'] },
+		{ ...note, id: 'second', parents: ['B'], md5Checksum: '4ed9407630eb1000c0f6b63842defa7d' });
+	const stop = await load();
+	await panel('A/note.md');
+	await select('Save Drive copy');
+	await select('Open copy');
+	const [first] = (await adapter.list('GDrive recovery')).files;
+	expect(await adapter.read(first!)).toBe('abc');
+	expect(opened).toEqual([['tab', first]]);
+	await panel('B/note.md');
+	await select('Save Drive copy');
+	await select('Compare with original');
+	const copies = (await adapter.list('GDrive recovery')).files;
+	expect(copies).toHaveLength(2);
+	const second = copies.find(path => path !== first)!;
+	expect(await adapter.read(first!)).toBe('abc');
+	expect(await adapter.read(second)).toBe('def');
+	expect(opened.slice(1)).toEqual([['tab', 'B/note.md'], ['split', second]]);
+	for (const name of ['A', 'B']) expect(await adapter.read(name + '/note.md')).toBe('draft in ' + name);
+	expect(await adapter.read(statePath)).toBe(snapshot);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
 	stop();
 });

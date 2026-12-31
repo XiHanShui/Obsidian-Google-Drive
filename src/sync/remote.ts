@@ -83,6 +83,13 @@ function affectsVault(change: DriveChangeItem, state: SyncState) {
 	return actual.size !== node.size || !sameRemote(node, actual);
 }
 
+export function matchesTarget(state: SyncState, target: SyncTarget) {
+	const previous = state.target;
+	return Boolean(state.rootFolderId && previous && previous.accountId && previous.accountId === target.accountId &&
+		previous.vaultName === target.vaultName && previous.folderName === target.folderName &&
+		previous.clientId === target.clientId && previous.scope === target.scope);
+}
+
 export async function fetchRemote(
 	state: SyncState,
 	drive: GoogleDriveClient,
@@ -93,15 +100,7 @@ export async function fetchRemote(
 ) {
 	const previous = state.target;
 	if (state.rootFolderId) {
-		if (
-			!previous ||
-			previous.accountId !== target.accountId ||
-			previous.vaultName !== target.vaultName ||
-			previous.folderName !== target.folderName ||
-			previous.clientId !== target.clientId ||
-			previous.scope !== target.scope
-		)
-			throw new Error(ROOT_ERROR);
+		if (!matchesTarget(state, target)) throw new Error(ROOT_ERROR);
 	} else {
 		if (!allowInitial) throw new Error('Run sync manually to bind this vault first.');
 		state.rootFolderId = await drive.findRootFolder(target.folderName);
