@@ -9,6 +9,7 @@ import { remoteFolders } from './folders';
 import { localFiles } from './local';
 import { requireRoot } from './remote';
 import { rememberFile, transfers } from './transfers';
+import { saveRecoveryCopy } from './recovery';
 import { checkpointCopies, syncConflict } from './conflict-copies';
 
 export async function runSync(options: SyncExecutorOptions): Promise<SyncResult> {
@@ -194,7 +195,8 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		// 不同目录的同名文件可能同时恢复到同一个本地目录。
 		state.pendingMerge ? 1 : 2,
 		(act) => attempt(act, () => syncConflict(act, {
-			app, drive, state, local, transfer, check, verifyTarget: prepared.targetFile?.verifyTarget, result,
+			drive, state, local, transfer, verifyTarget: prepared.targetFile?.verifyTarget, result,
+			saveRecovery: (file, path) => saveRecoveryCopy(app, drive, file, check, path),
 		})),
 	);
 	await mapBySize(

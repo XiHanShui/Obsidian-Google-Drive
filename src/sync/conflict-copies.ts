@@ -1,10 +1,9 @@
-import type { App, Vault } from 'obsidian';
+import type { Vault } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
 import type { RemoteSnapshot, SyncAction, SyncPlan, SyncResult, SyncState } from '../types';
 import { md5 } from '../utils/md5';
 import { baseNameOf, numberedRecoveryPath, parentPathOf, recoveryPath, RECOVERY_DIR } from '../utils/path';
 import type { localFiles } from './local';
-import { saveRecoveryCopy } from './recovery';
 import type { transfers } from './transfers';
 
 type Conflict = Extract<SyncAction, { kind: 'conflict' }>;
@@ -120,22 +119,21 @@ export async function checkpointCopies(state: SyncState, actions: SyncAction[], 
 }
 
 interface CopyContext {
-	app: App;
 	drive: GoogleDriveClient;
 	state: SyncState;
 	local: ReturnType<typeof localFiles>;
 	transfer: ReturnType<typeof transfers>;
-	check: () => void;
+	saveRecovery: (remote: Conflict['remote'], path: string) => Promise<string>;
 	verifyTarget?: (path?: string) => Promise<void>;
 	result: SyncResult;
 }
 
 export async function syncConflict(action: Conflict, context: CopyContext) {
-	const { app, drive, state, local, transfer, check, verifyTarget, result } = context;
+	const { drive, state, local, transfer, saveRecovery, verifyTarget, result } = context;
 	const { local: file, remote } = action;
 	const effect = conflictEffect(action);
 	if (effect.mode === 'receive') {
-		const path = await saveRecoveryCopy(app, drive, remote, check, effect.path);
+		const path = await saveRecovery(remote, effect.path);
 		result.downloads++;
 		result.conflicts.push(path);
 		return;
