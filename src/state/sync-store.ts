@@ -146,6 +146,12 @@ export class SyncStore {
 	async reset(): Promise<SyncState> {
 		const empty = createEmptySyncState();
 		await this.save(empty);
+		// 新快照已经使旧游标失效，清理失败也不能把重置报告为未执行。
+		try {
+			if (await this.adapter.exists(this.cursorPath)) await this.adapter.remove(this.cursorPath);
+		} catch {
+			this.log('warn', 'Index reset. Could not remove the obsolete cursor file.');
+		}
 		return empty;
 	}
 

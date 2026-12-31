@@ -10,7 +10,7 @@ import {
 	type SyncResult,
 } from './types';
 import type { DesktopClient, ExportedCredentials } from './drive/credentials';
-import { CredentialTransferModal, SyncLogModal } from './ui/modals';
+import { CredentialTransferModal, SyncLogModal, confirmReset } from './ui/modals';
 import { DriveSetupModal } from './ui/setup-modal';
 import { GDriveSettingTab } from './ui/settings-tab';
 import { reviewSync } from './ui/review-modal';
@@ -28,12 +28,11 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	private ribbonEl: HTMLElement | null = null;
 	private statusBarEl: HTMLElement | null = null;
 	private active?: AbortController;
-	private resetting = false;
 	private disposed = false;
 	private scheduler?: SyncScheduler;
 
 	get isBusy() {
-		return !!this.active || this.resetting;
+		return !!this.active;
 	}
 
 	cancelSync() {
@@ -41,13 +40,25 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	}
 
 	async resetIndex() {
-		if (this.isBusy || this.disposed) return false;
-		this.resetting = true;
+		if (this.disposed) return;
+		if (this.isBusy) {
+			new Notice('Wait for sync to finish.');
+			return;
+		}
+		const controller = new AbortController();
+		this.active = controller;
 		try {
+			if (!await confirmReset(this.app, controller.signal) || controller.signal.aborted) return;
 			await this.store.reset();
-			return true;
+			if (this.disposed) return;
+			this.setStatus('Drive: Setup required', 'idle');
+			this.settingsTab.redrawIfOpen();
+			new Notice('Index reset. Start a manual sync to review the target and set up this vault.');
+		} catch {
+			if (!this.disposed) new Notice('Could not reset the index. Check local storage and try again.');
 		} finally {
-			this.resetting = false;
+			this.active = undefined;
+			if (!this.disposed) this.scheduler?.finish();
 		}
 	}
 
@@ -272,6 +283,12 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		};
 
 		try {
+			const loaded = opts.manual ? undefined : await this.store.load();
+			signal.throwIfAborted();
+			if (loaded && !loaded.rootFolderId) {
+				this.setStatus('Drive: Setup required', 'idle');
+				return null;
+			}
 			const accountId = await this.auth.getAccountId();
 			signal.throwIfAborted();
 			const context = {
@@ -288,7 +305,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				return null;
 			}
 			const result = await runSync({
-				...context, dirtyPaths,
+				...context, dirtyPaths, loaded,
 				allowInitial: opts.manual,
 				preview: opts.preview,
 				resumePath: opts.resumePath,

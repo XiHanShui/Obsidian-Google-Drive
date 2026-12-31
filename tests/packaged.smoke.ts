@@ -4,6 +4,7 @@ import { runInNewContext } from 'node:vm';
 import { afterEach, expect, it, vi } from 'vitest';
 import { TFile, TFolder, type App, type PluginManifest, type RequestUrlParam } from 'obsidian';
 import { createInMemoryEnv } from './vault';
+import type { DriveApiFile, DriveChangeItem } from '../src/drive/tree';
 
 vi.mock('obsidian', () => ({ TFile: class {}, TFolder: class {} }));
 
@@ -24,6 +25,8 @@ function host(files: Record<string, string> = {}) {
 	const commands = new Map<string, () => void>();
 	const listeners = new Map<string, (event?: { path: string }) => void>();
 	const buttons = new Map<string, () => void>();
+	let settingsTab: import('../src/ui/settings-tab').GDriveSettingTab;
+	const commandNames = new Map<string, string>();
 	let dismiss: () => void;
 	const messages: string[] = [];
 	const cursors: string[] = [];
@@ -35,6 +38,9 @@ function host(files: Record<string, string> = {}) {
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
 	const drive = { allowUpload: false, failUpload: false };
+	const tree = {
+		items: [] as DriveApiFile[], trash: [] as string[], changes: [] as DriveChangeItem[], deny: '',
+	};
 	const settings = {
 		settingsVersion: 2, syncConfigDir: false, clientId: 'demo', clientSecret: 'sample', refreshToken: 'fixture',
 		remoteFolderName: 'Demo', oauthScope: 'drive.file', ignorePatterns: 'private.md',
@@ -74,14 +80,15 @@ function host(files: Record<string, string> = {}) {
 			register(clean: () => void) { this.cleanup.push(clean); }
 			registerEvent(clean: () => void) { this.register(clean); }
 			registerDomEvent(_el: unknown, name: string, fn: () => void) { this.register(on(name, fn)); }
-			addCommand({ id, callback }: { id: string; callback: () => void }) {
+			addCommand({ id, name, callback }: { id: string; name: string; callback: () => void }) {
+				commandNames.set(id, name);
 				expect(commands.has(id), id).toBe(false);
 				commands.set(id, callback);
 				this.register(() => commands.delete(id));
 			}
 			addRibbonIcon() { return new Element(); }
 			addStatusBarItem() { return new Element(); }
-			addSettingTab() {}
+			addSettingTab(tab: typeof settingsTab) { settingsTab = tab; }
 			onunload() {}
 			unload() { this.onunload(); this.cleanup.forEach(clean => clean()); }
 		},
@@ -116,6 +123,19 @@ function host(files: Record<string, string> = {}) {
 				if (params.get('client_id') === 'demo' && params.get('client_secret') === 'sample' &&
 					params.get('refresh_token') === 'fixture') return ok({ access_token: 'sample', expires_in: 3600 });
 			}
+			if (tree.items.length && pathname.startsWith('/drive/v3/files')) {
+				const query = searchParams.get('q') ?? '';
+				if (query.includes('in parents') && !query.includes('appProperties'))
+					return ok({ files: tree.items.filter(f => !f.trashed && query.includes("'" + f.parents![0] + "' in parents")) });
+				const item = tree.items.find(f => pathname === '/drive/v3/files/' + f.id);
+				if (item && method === 'GET') return ok(item);
+				if (item && method === 'PATCH' && body === '{"trashed":true}') {
+					if (item.id === tree.deny) return { status: 404, text: 'File not found' };
+					tree.trash.push(item.id);
+					item.trashed = true;
+					return ok(item);
+				}
+			}
 			if (method === 'GET') {
 				switch (pathname) {
 					case '/drive/v3/about': return ok({ user: account });
@@ -130,7 +150,7 @@ function host(files: Record<string, string> = {}) {
 					case '/drive/v3/changes/startPageToken': return ok({ startPageToken: 'initial' });
 					case '/drive/v3/changes':
 						cursors.push(searchParams.get('pageToken')!);
-						return ok({ changes: [], newStartPageToken: 'next' });
+						return ok({ changes: tree.changes, newStartPageToken: 'next' });
 				}
 			}
 			if (drive.allowUpload && ((method === 'POST' && pathname === '/upload/drive/v3/files') ||
@@ -182,13 +202,20 @@ function host(files: Record<string, string> = {}) {
 		action!();
 		await flush();
 	}
+	async function setting(rowName: string, label: string) {
+		const row = settingsTab.getSettingDefinitions().find(row => row.name === rowName);
+		expect(row, rowName).toBeDefined();
+		buttons.clear();
+		row!.render(new obsidian.Setting() as never);
+		await select(label);
+	}
 	const expand = () => {
 		for (const item of details) {
 			item.open = true;
 			item.ontoggle?.();
 		}
 	};
-	return { load, select, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	return { load, select, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 it('cancels setup, receives a note and holds automatic sync across reload until explicit approval', async () => {
@@ -528,4 +555,175 @@ it('preserves the edit deadline across focus review without reopening after the 
 	await vi.advanceTimersByTimeAsync(90000);
 	expect(cursors).toHaveLength(2);
 	stop();
+});
+
+it('reviews even a single deletion on full rescan and leaves files and checkpoints intact on cancel', async () => {
+	const { load, settings, select, messages, adapter, snapshot, cursor } = upgrade(true);
+	settings.syncOnStartup = false;
+	await adapter.remove('note.md');
+	const stop = await load();
+	await select('full-rescan-sync');
+	expect(messages).toContain('Trash on Drive · 1');
+	await select('Close preview');
+	expect(adapter.write).not.toHaveBeenCalled();
+	expect(await adapter.read(statePath)).toBe(snapshot);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	expect(await adapter.exists('note.md')).toBe(false);
+	stop();
+});
+
+it('labels full rescan consistently and requires review from settings too', async () => {
+	const { load, settings, setting, commandNames, select, adapter, messages } = upgrade(true);
+	settings.syncOnStartup = false;
+	await adapter.write('note.md', 'changed');
+	const stop = await load();
+	expect(commandNames.get('full-rescan-sync')).toBe('Full rescan and sync');
+	await setting('Maintenance', 'Full rescan and sync');
+	expect(messages).toContain('Update on Drive · 1');
+	await select('Close preview');
+	expect(await adapter.read('note.md')).toBe('changed');
+	stop();
+});
+
+it('explains the consequences of resetting and keeps the original binding and cursor on cancellation', async () => {
+	const { load, settings, setting, select, adapter, messages, snapshot, cursor, cursors } = upgrade(true);
+	settings.syncOnStartup = false;
+	const stop = await load();
+	await setting('Maintenance', 'Reset local index');
+	expect(messages.join(' ')).toMatch(/binding.*baseline.*cursor.*keep.*files.*merge.*restore.*manual/i);
+	await select('Cancel');
+	expect(adapter.write).not.toHaveBeenCalled();
+	expect(await adapter.read(statePath)).toBe(snapshot);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	await select('sync-now');
+	expect(cursors).toEqual(['current']);
+	stop();
+});
+
+it('keeps all files after a confirmed reset and blocks background requests until manual setup across reload', async () => {
+	const { load, settings, setting, select, adapter, listeners, messages, requests } = upgrade(true);
+	const stop = await load();
+	await setting('Maintenance', 'Reset local index');
+	await select('Reset local index');
+	expect(messages.at(-1)).toMatch(/index reset/i);
+	expect(await adapter.exists(cursorPath)).toBe(false);
+	expect(await adapter.read('note.md')).toBe('abc');
+	expect(await adapter.read('private.md')).toBe('local');
+	requests.length = 0;
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(180000);
+	stop();
+	const unload = await load();
+	listeners.get('modify')!({ path: 'note.md' });
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(requests).toEqual([]);
+	expect(settings.syncOnStartup).toBe(true);
+	await select('sync-now');
+	expect(messages).toContain('Set up this vault');
+	await select('Merge both sides');
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(requests).toContain('/drive/v3/changes');
+	unload();
+});
+
+async function removedFiles(count: number, folder = false, threshold?: number) {
+	const fixture = host();
+	const { load, settings, tree, select, adapter, folders } = fixture;
+	settings.syncOnStartup = false;
+	if (threshold !== undefined) Object.assign(settings, { massDeleteThreshold: threshold });
+	if (folder) {
+		folders.add('Box');
+		tree.items.push({ id: 'box', name: 'Box', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' });
+	}
+	const paths: string[] = [];
+	for (let i = 0; i < count; i++) {
+		const name = i + '.md';
+		const path = (folder ? 'Box/' : '') + name;
+		paths.push(path);
+		await adapter.write(path, 'abc');
+		tree.items.push({ ...note, name, id: 'id' + i, parents: [folder ? 'box' : 'folder'] });
+	}
+	const stop = await load();
+	await select('sync-now');
+	await select('Merge both sides');
+	for (const path of paths) await adapter.remove(path);
+	folders.delete('Box');
+	return { ...fixture, stop };
+}
+
+it('retains the previous checkpoint when a trash request loses access and retries only the remaining file', async () => {
+	const { select, stop, messages, tree, cursors } = await removedFiles(2);
+	tree.deny = 'id1';
+	await select('sync-now');
+	expect(messages.at(-1)).toMatch(/1 failed/);
+	expect(tree.trash).toEqual(['id0']);
+	tree.deny = '';
+	await select('sync-now');
+	expect(cursors).toEqual(['initial', 'initial']);
+	expect(tree.trash).toEqual(['id0', 'id1']);
+	stop();
+});
+
+it('requires another review when a descendant revision changed inside a collapsed folder deletion', async () => {
+	const { select, stop, messages, tree } = await removedFiles(1, true);
+	await select('sync-now');
+	expect(messages).toContain('Trash on Drive · 2');
+	const child = tree.items[1]!;
+	child.modifiedTime = '2026-02-01T00:00:00Z';
+	tree.changes.push({ fileId: child.id, file: child });
+	await select('Sync now');
+	expect(tree.trash).toEqual([]);
+	expect(messages.join(' ')).toMatch(/changes detected during review/i);
+	await select('Sync now');
+	expect(tree.trash).toEqual(['box']);
+	stop();
+});
+
+it.each([
+	[19, undefined, false], [20, undefined, true], [20, 0, false],
+] as const)('checks %i ordinary deletions at threshold %s', async (count, threshold, review) => {
+	const { select, stop, tree, messages } = await removedFiles(count, false, threshold);
+	await select('sync-now');
+	if (review) {
+		expect(messages).toContain('Trash on Drive · 20');
+		await select('Close preview');
+	}
+	expect(tree.trash).toHaveLength(review ? 0 : count);
+	stop();
+});
+
+it('protects an unlisted new child on the final subtree check even when the count limit is off', async () => {
+	const { select, stop, tree, messages } = await removedFiles(1, true, 0);
+	await select('sync-now');
+	expect(messages).toContain('Trash on Drive · 2');
+	tree.items.push({ ...note, name: 'new.md', parents: ['box'] });
+	await select('Sync now');
+	expect(messages.at(-1)).toMatch(/1 failed/);
+	expect(tree.trash).toEqual([]);
+	stop();
+});
+
+it('sends a reviewed Drive deletion through the vault trash preference', async () => {
+	const { load, settings, tree, fileManager, select, adapter, messages } = upgrade(true);
+	settings.syncOnStartup = false;
+	tree.changes.push({ fileId: note.id, file: { ...note, trashed: true } });
+	const stop = await load();
+	await select('preview-sync');
+	expect(messages).toContain('Trash on this device · 1');
+	await select('Sync now');
+	expect(fileManager.trashFile).toHaveBeenCalledWith(expect.objectContaining({ path: 'note.md' }));
+	expect(await adapter.exists('note.md')).toBe(false);
+	stop();
+});
+
+it('keeps the parent and an excluded child when a directory disappears locally', async () => {
+	const { select, stop, tree, settings, load, messages } = await removedFiles(2, true, 0);
+	stop();
+	settings.ignorePatterns = 'Box/1.md';
+	const unload = await load();
+	await select('preview-sync');
+	expect(messages).toContain('Trash on Drive · 1');
+	await select('Sync now');
+	expect(tree.trash).toEqual(['id0']);
+	unload();
 });

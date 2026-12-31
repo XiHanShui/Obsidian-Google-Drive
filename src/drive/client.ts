@@ -519,18 +519,12 @@ export class GoogleDriveClient {
 
 	/** 移入 Drive 回收站（比永久 DELETE 更安全，且文件夹会自动级联子树） */
 	async trashFile(fileId: string): Promise<void> {
-		try {
-			await this.request('PATCH', `drive/v3/files/${fileId}?fields=id,trashed`, {
-				contentType: 'application/json',
-				body: JSON.stringify({ trashed: true }),
-			});
-		} catch (err) {
-			// 若远端本来就不存在，视为已删除（幂等）
-			if (err instanceof DriveApiError && err.status === 404) {
-				return;
-			}
-			throw err;
-		}
+		const response = await this.request('PATCH', `drive/v3/files/${fileId}?fields=id,trashed`, {
+			contentType: 'application/json',
+			body: JSON.stringify({ trashed: true }),
+		});
+		const result = response.json as DriveApiFile;
+		if (result.id !== fileId || !result.trashed) throw new Error('Drive did not confirm moving the item to trash.');
 	}
 
 	async downloadFile(fileId: string): Promise<ArrayBuffer> {
