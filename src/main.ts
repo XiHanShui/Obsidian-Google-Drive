@@ -16,6 +16,7 @@ import { GDriveSettingTab } from './ui/settings-tab';
 import { reviewSync } from './ui/review-modal';
 import { registerTools, showTool, type Tool } from './ui/file-tools';
 import { normalizeVaultPath, RECOVERY_DIR } from './utils/path';
+import { AutomaticSyncModal, confirmRecovery, pauseLabel } from './ui/pause-modal';
 import { SyncScheduler } from './sync/scheduler';
 
 function receipt(result: SyncResult) {
@@ -34,6 +35,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	auth!: GoogleAuthManager;
 	store!: SyncStore;
 
+	private pauseModal?: AutomaticSyncModal;
 	private setup?: DriveSetupModal;
 	private settingsTab!: GDriveSettingTab;
 	private ribbonEl: HTMLElement | null = null;
@@ -101,7 +103,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			this.statusBarEl.addClass('gdrive-status-bar');
 			this.updateConnectionStatus();
 			this.registerDomEvent(this.statusBarEl, 'click', () => {
-				void this.triggerSync({ manual: true });
+				if (this.auth.hasCredentials()) this.openAutomaticSync();
+				else this.openSetup();
 			});
 		}
 
@@ -143,6 +146,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	onunload(): void {
 		this.disposed = true;
 		this.setup?.close();
+		this.pauseModal?.close();
 		this.cancelSync();
 		this.scheduler?.stop();
 	}
@@ -196,7 +200,31 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.settingsTab.redrawIfOpen();
 	}
 
+	openAutomaticSync() {
+		this.pauseModal = new AutomaticSyncModal(this);
+		this.pauseModal.open();
+	}
+
+	async pauseAutomatic(minutes?: number, reviewing = false) {
+		if (this.disposed) return;
+		if (this.active && !reviewing) new Notice('Finishing active operations and saving progress before stopping.');
+		this.settings.automaticPause = minutes ? Date.now() + minutes * 60000 : 'manual';
+		this.scheduler?.refresh();
+		this.updateConnectionStatus();
+		try {
+			await this.saveData({ ...this.settings, settingsVersion: 2 });
+			this.settingsTab.redrawIfOpen();
+			new Notice(pauseLabel(this.settings.automaticPause));
+		} catch {
+			new Notice('Paused for this session. Could not save the pause. Check local storage.');
+		}
+	}
+
 	updateConnectionStatus() {
+		if (this.settings.automaticPause) {
+			this.statusBarEl?.setText('Drive: ' + pauseLabel(this.settings.automaticPause));
+			return;
+		}
 		this.statusBarEl?.setText(this.auth.hasCredentials() ? 'Drive: Idle' : 'Connect Google Drive');
 	}
 
@@ -212,7 +240,9 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			this.ribbonEl.toggleClass('gdrive-sync-spin', state === 'syncing');
 		}
 		if (!this.statusBarEl) return;
-		this.statusBarEl.setText(text);
+		if (this.settings.automaticPause && state === 'idle') this.updateConnectionStatus();
+		else this.statusBarEl.setText(this.settings.automaticPause && state !== 'syncing'
+			? text + ' · ' + pauseLabel(this.settings.automaticPause) : text);
 		this.statusBarEl.toggleClass('is-error', state === 'error');
 		this.statusBarEl.toggleClass('is-conflict', state === 'conflict');
 	}
@@ -242,9 +272,10 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	}
 
 	async triggerSync(opts: {
-		manual: boolean; forceFullScan?: boolean; preview?: boolean; resumePath?: string; onlyFile?: string; tool?: Tool;
+		manual: boolean; resumeAutomatic?: boolean; forceFullScan?: boolean; preview?: boolean; resumePath?: string; onlyFile?: string; tool?: Tool;
 	}): Promise<SyncResult | null> {
-		if (this.disposed) return null;
+		if (this.disposed || (this.settings.automaticPause && !opts.manual) ||
+			(opts.resumeAutomatic && !this.settings.automaticPause)) return null;
 		if (!this.auth.hasCredentials()) {
 			if (opts.manual) this.openSetup();
 			return null;
@@ -258,7 +289,9 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.active = controller;
 		const { signal } = controller;
 		const dirtyPaths = opts.tool || opts.onlyFile ? undefined : this.scheduler?.begin();
-		const inspecting = opts.tool || opts.preview;
+		const paused = !!this.settings.automaticPause;
+		const preview = opts.preview || paused;
+		const inspecting = opts.tool || preview;
 		const fileTool = opts.tool && opts.tool.kind !== 'health';
 		let closedPreview = false;
 		this.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
@@ -276,13 +309,25 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		};
 
 		try {
-			const loaded = opts.manual ? undefined : await this.store.load();
+			if (opts.resumeAutomatic && typeof this.settings.automaticPause === 'number') {
+				// 先把到期转为手动暂停，关闭预览或重启都不再触发。
+				this.settings.automaticPause = 'manual';
+				this.scheduler?.refresh();
+				await this.saveData({ ...this.settings, settingsVersion: 2 });
+			}
+			const loaded = opts.manual && !opts.resumeAutomatic ? undefined : await this.store.load();
 			signal.throwIfAborted();
+			if (loaded?.pendingMerge && opts.resumeAutomatic) {
+				this.setStatus('Drive: Review required', 'idle');
+				new Notice('Receive only is still active. Review two-way sync first.');
+				return null;
+			}
 			if (loaded && !loaded.rootFolderId) {
+				if (opts.resumeAutomatic) new Notice('Run a manual sync to finish setup before resuming.');
 				this.setStatus('Drive: Setup required', 'idle');
 				return null;
 			}
-			const accountId = await this.auth.getAccountId(fileTool);
+			const accountId = await this.auth.getAccountId(fileTool || opts.resumeAutomatic);
 			signal.throwIfAborted();
 			const context = {
 				accountId, signal, app: this.app, pluginId: this.manifest.id,
@@ -292,6 +337,12 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			if (opts.resumePath)
 				context.settings.pausedPaths = context.settings.pausedPaths.filter(path => path !== opts.resumePath);
 			if (opts.tool) {
+				if (this.settings.automaticPause && opts.tool.kind === 'recover') {
+					this.setStatus('Drive: Review', 'idle');
+					if (!await confirmRecovery(this.app, opts.tool.path, signal)) return null;
+					signal.throwIfAborted();
+					if (await this.auth.getAccountId(true) !== accountId) throw new Error('Google account changed. Review again.');
+				}
 				await showTool(context, opts.tool);
 				signal.throwIfAborted();
 				this.setStatus('Drive: Idle', 'idle');
@@ -299,8 +350,10 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			}
 			const result = await runSync({
 				...context, dirtyPaths, loaded,
-				allowInitial: opts.manual,
-				preview: opts.preview,
+				allowInitial: opts.manual && !opts.resumeAutomatic,
+				resumeAutomatic: opts.resumeAutomatic,
+				pauseRequested: () => !paused && !!this.settings.automaticPause,
+				preview,
 				resumePath: opts.resumePath,
 				onlyFile: opts.onlyFile,
 				onCommitted: (base) => this.scheduler?.reconcile(base),
@@ -309,7 +362,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				review: async (data) => {
 					progressNotice?.hide();
 					this.setStatus('Drive: Review', 'idle');
-					const decision = await reviewSync(this.app, data, signal, context.settings);
+					const decision = await reviewSync(this, data, signal, context.settings, opts.resumeAutomatic);
 					closedPreview = !decision;
 					if (decision && await this.auth.getAccountId(true) !== accountId)
 						throw new Error('Google account changed. Preview again.');
@@ -318,6 +371,13 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			});
 
 			signal.throwIfAborted();
+			if (opts.resumeAutomatic && result.status === 'ok' && !result.pendingMerge) {
+				await this.saveData({ ...this.settings, automaticPause: null, settingsVersion: 2 });
+				signal.throwIfAborted();
+				this.settings.automaticPause = null;
+				this.scheduler?.refresh();
+				new Notice('Automatic sync resumed.');
+			}
 			if (opts.manual) this.settingsTab.redrawIfOpen();
 			if (result.pendingMerge) {
 				this.setStatus('Drive: Review required', 'idle');
@@ -361,6 +421,12 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			hour: '2-digit',
 			minute: '2-digit',
 		});
+
+		if (result.status === 'paused') {
+			this.setStatus('Drive: Paused', 'idle');
+			new Notice(receipt(result) + ' · Progress saved. Review remaining changes before resuming.');
+			return;
+		}
 
 		if (result.status === 'cancelled') {
 			this.setStatus('Drive: Preview closed', 'idle');

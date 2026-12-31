@@ -35,6 +35,8 @@ export interface SyncExecutorOptions {
 	settings: PluginSettings;
 	accountId: string;
 	allowInitial?: boolean;
+	resumeAutomatic?: boolean;
+	pauseRequested?: () => boolean;
 	preview?: boolean;
 	resumePath?: string;
 	onlyFile?: string;
@@ -208,11 +210,20 @@ export async function approvedSync(options: SyncExecutorOptions) {
 	if (saved.pendingMerge && !options.allowInitial) return 'paused' as const;
 	const copyDate = new Date();
 	let current = await prepareSync(options, saved, copyDate);
+	if (options.pauseRequested?.()) return;
+	if (options.resumeAutomatic) {
+		if (!current.checkpoint.verified) {
+			await requireRoot(drive, current.state.rootFolderId);
+			current.checkpoint.verified = true;
+		}
+		if (!current.returning.length && current.plan.actions.every(a =>
+			a.kind === 'converge' || a.kind === 'convergeFolder' || a.kind === 'pruneBase')) return current;
+	}
 	const { local, remote } = current.plan.deletePreview;
 	const count = local.length + remote.length;
 	const bulk = settings.massDeleteThreshold > 0 && count >= settings.massDeleteThreshold;
 	const directory = local.some(p => p.endsWith('/')) || remote.some(p => p.endsWith('/'));
-	const required = current.returning.length || options.forceFullScan || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
+	const required = options.resumeAutomatic || current.returning.length || options.forceFullScan || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
 	if (!required) return current;
 	if (!review) return;
 	let changed = false;
@@ -224,6 +235,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 		const before = signature(current);
 		current = await prepareSync({ ...options, dirtyPaths: null }, undefined, copyDate);
 		signal?.throwIfAborted();
+		if (options.pauseRequested?.()) return;
 		if (before !== signature(current)) {
 			changed = true;
 			continue;
