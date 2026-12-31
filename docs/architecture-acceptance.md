@@ -1,22 +1,22 @@
 # Sync architecture verification · 2026-12-31
 
-**Automated scenarios passed. Architecture sign-off remains open.** Receipt setup still depends on the order of two executor calls. Physical acceptance is also pending. This report follows the [architecture specification](https://github.com/XiHanShui/Obsidian-Google-Drive/issues/21) and [verification task](https://github.com/XiHanShui/Obsidian-Google-Drive/issues/32). The [earlier workflow results](acceptance.md) cover a different build.
+**Automated checks passed after review fixes. Physical acceptance remains open.** This report follows the [architecture specification](https://github.com/XiHanShui/Obsidian-Google-Drive/issues/21) and [verification task](https://github.com/XiHanShui/Obsidian-Google-Drive/issues/32). The [earlier workflow results](acceptance.md) cover a different build.
 
 ## Reproduce the checks
 
-Use separate clean checkouts of `a230ea555e1906bcd264b5630d35025681703e0b` and `7321acbb903c7b3a919cae28447347d8c8407cdd`. Use the same lockfile dependencies (Node 26.8.1, npm 11.19.0, Vitest 4.1.12). Run `npm test`, `npm run lint`, `npm run build` and `npm run smoke`. Smoke repeats the TypeScript check and production build, then loads the resulting main.js. Use `shasum -a 256 main.js manifest.json styles.css` to identify the build. Both manifests say 0.2.0.
+Use separate clean checkouts of `a230ea555e1906bcd264b5630d35025681703e0b` and `72f27129d17ab537c267c052b8e6cfceb445906b`. Use the same lockfile dependencies (Node 26.8.1, npm 11.19.0, Vitest 4.1.12). Run `npm test`, `npm run lint`, `npm run build` and `npm run smoke`. Smoke repeats the TypeScript check and production build, then loads the resulting main.js. Use `shasum -a 256 main.js manifest.json styles.css` to identify the build. Both manifests say 0.2.0.
 
 | Check | Reviewed baseline | Integrated build |
 | --- | --- | --- |
-| Regular tests | 201 passed | 222 passed in 15 files |
+| Regular tests | 201 passed | 231 passed in 15 files |
 | Packaged scenarios | 94 passed | 116 passed |
 | ESLint | Prior workflow record | Passed without diagnostics |
 | TypeScript and production build | Passed | Passed |
-| main.js SHA-256 | `7297ebe8c976c9040bb512d3b44e15a715734690cf872a3b18467a29e55875d9` | `595b1b9d4f2df5efb36dcffe1f223f317ed3483bd76ed9ce9fadb88d74a1daa0` |
+| main.js SHA-256 | `7297ebe8c976c9040bb512d3b44e15a715734690cf872a3b18467a29e55875d9` | `d07a87813c9b423ec03873286f12dc87815108d40541ccc8813bbd8f701f2ff5` |
 
 Unchanged assets have SHA-256 `bccc18d719f42c5104db7767e17ae7f1aca27564136d8309b570345f760faf72` (manifest.json) and `9637803fe339a7271765941569bb74046877a8c5bfa5260c451b5642fd53d068` (styles.css).
 
-Comparing Vitest JSON reports showed three renamed or replaced baseline cases. The single-file lost response case now covers file → file, file → vault and vault → file. The lifecycle case retains opt-in, coalescing and unload checks. Packaged tests now verify reconciliation by observing uploads after same-stat edits and manual retry after rejection. The interrupted receipt case adds a second store, Drive renames, deleted parents and copy counts. The checks below reuse these scenarios without adding duplicate tests.
+The initial comparison of Vitest JSON reports found three renamed or replaced baseline cases. The single-file lost response case now covers file → file, file → vault and vault → file. The lifecycle case retains opt-in, coalescing and unload checks. Packaged tests now verify reconciliation by observing uploads after same-stat edits and manual retry after rejection. The interrupted receipt case adds a second store, Drive renames, deleted parents and copy counts. The final review added nine regular cases, including a renamed-path variant of the unacknowledged write test. The Drive doubles now expose uploaded copies in parent listings immediately.
 
 ## Ownership review
 
@@ -24,12 +24,16 @@ The comparison uses the source diff and call sites. Graph traces alone missed ad
 
 | Decision | Change from the baseline |
 | --- | --- |
-| Receipt | [Receive only](../src/sync/receive-only.ts) selects outstanding paths, remembers drafts, wraps a local creation with intent and completion, and validates replay against the revision and path. The local writer no longer pairs separate callbacks. [SyncStore](../src/state/sync-store.ts) retains serialized append and staged replacement. The remaining ordering dependency is described below. |
+| Receipt | [Receive only](../src/sync/receive-only.ts) selects outstanding paths, remembers drafts, wraps a local creation with intent and completion, and validates replay against the revision and path. The local writer no longer pairs separate callbacks. [SyncStore](../src/state/sync-store.ts) retains serialized append and staged replacement. The executor calls `prepareLocalWrites` once for each batch. |
 | Conflict copies | [Conflict copies](../src/sync/conflict-copies.ts) reserves paths, matches evidence, calculates effects, checks writes and retires the reservation after the original succeeds. Vault preparation supplies its snapshot. [Single-file preparation](../src/sync/single-file.ts) supplies scoped sibling evidence. The executor records the verified sibling directly without inventing a convergence action. |
 | Approval | [Approval](../src/sync/approval.ts) selects review triggers, validates account and target, binds compared choices and descendants to the rebuilt effects and supplies deletion checks. The workflow presents decisions. Transfer and directory code still verify actual destinations, versions and subtrees at write time. |
 | Scheduling | [Scheduler](../src/sync/scheduler.ts) owns serialization, tracking, deadlines, pause expiry, reconciliation and cleanup. The plugin supplies persistence. Workflow and settings callers run operations without choosing queue completion flags or sequencing timer resets. |
 
-**Open finding at 7321acb.** [Executor lines 73–74](../src/sync/executor.ts#L73-L74) call `checkpointCopies` before `receiptWriter`. Even with zero conflicts the former saves a pending receipt snapshot. The latter begins a log tied to its revision. Reversing these calls could leave the log tied to an older snapshot. Give receipt setup control of this prerequisite, preserve a single checkpoint for mixed batches, then rerun the interruption cases before closing the architecture review.
+### Review fixes
+
+- **Receipt setup.** The [executor](../src/sync/executor.ts) no longer sequences copy reservation and receipt logging. Receipt setup saves the checkpoint even with zero conflicts and reuses the same save for a mixed batch. An interrupted save prevents logging and creation. The existing `mid-transfer`, `parallel download` and `interrupted retry` cases exercise replay. The new `unacknowledged local write` variant also keeps a deleted item missing after a Drive rename and another retry. The prior node identity links the protected paths without creating a shared baseline.
+- **Conflict copies.** Both entry points reject a newly ambiguous sibling before updating the original. A change to the original Drive version alone invalidates a reservation. An edit during the destination check leaves the recovery file excluded with zero moves or uploads. Unloading immediately before or after a move allows a restart with zero further downloads. If a move did not complete, cancellation can save its source back to the matching checkpoint. This extra save is limited to interrupted moves.
+- **Directory rename.** The outbound rename checks the Drive subtree and root again after reading local contents. Both a local edit during Drive verification and a Drive addition during local verification stopped the rename.
 
 The diff preserves command registrations, manifest, settings and index formats, authentication storage, exclusion rules, lockfile and worker limits. Ordinary small transfers use up to four workers, conflicts two or one during receipt. Attachments of at least 5 MiB run individually. There is no new background trigger. Packaged `0.1.0 target`, `unverified binding`, `private partial receipt`, `authorization responses` and the [setup suite](../tests/setup.test.ts) exercise upgrade, credentials, bindings, exclusions, cursor, saved preferences, redaction and retry. Desktop and mobile flags exercise entry points. The synthetic stores keep device state separate.
 
@@ -67,19 +71,29 @@ For `trackedNotes()`, establish the 337 matching notes first. Run idle sync, qui
 | First confirmation after reload | 337 | 3 | 0 | 164 | ↑0 ↓0 |
 | Deep verification | 337 | 5 | 0 | 59,619 | ↑0 ↓0 |
 
-`tracking was offline` and `tracking limit` detected changes after a gap and queue overflow. Deep verification found an equal-size edit at the original timestamp. Safety `183-file` verified all 193 remapped identities across ten folders, exactly one Drive rename, zero uploads, downloads and trash calls.
+`tracking was offline` and `tracking limit` detected changes after a gap and queue overflow. Deep verification found an equal-size edit at the original timestamp.
+
+The `183-file` safety fixture verified all 193 remapped identities across ten folders, exactly one Drive rename and zero uploads, downloads or trash calls on both revisions. The fixture runs without preview at a deletion threshold of one. The second local read checks for same-stat edits. The final Drive pass protects children added during local verification. These adapter counts exclude HTTP pagination and payload measurements.
+
+| Directory operation | Reviewed baseline | Integrated build |
+| --- | ---: | ---: |
+| Vault body reads across 183 paths | 183 | 366 |
+| Local directory listings | 10 | 10 |
+| Drive subtree listings | 1 | 2 |
+| Drive checks of the renamed folder metadata | 1 | 2 |
+| Drive renames | 1 | 1 |
 
 For writes, measure only the named action using the corresponding packaged scenario setup. Each pair reads baseline → integrated. Multipart boundary lengths vary, so upload payload sizes are sample observations.
 
 | Action | Body reads | Drive requests | Sent bytes | Received bytes | Transfers |
 | --- | ---: | ---: | ---: | ---: | --- |
-| First ribbon upload in `sends a ribbon edit` | 2 → 2 | 5 → 6 | 255 → 255 | 544 → 579 | ↑1 ↓0 |
-| Confirm merge in `two-way conflict transfers` | 2 → 4 | 11 → 14 | 619 → 619 | 1,012 → 1,637 | ↑2 ↓1 |
+| First ribbon upload in `sends a ribbon edit` | 2 → 2 | 5 → 6 | 258 → 255 | 544 → 579 | ↑1 ↓0 |
+| Confirm merge in `two-way conflict transfers` | 2 → 4 | 11 → 15 | 619 → 619 | 1,012 → 2,061 | ↑2 ↓1 |
 | Confirm `reviewed Drive deletion` on device | 2 → 2 | 4 → 5 | 0 → 0 | 482 → 687 | ↑0 ↓0 |
 | Confirm Drive folder trash with `removedFiles(1, true, 0)` and no late child | 0 → 0 | 7 → 7 | 16 → 16 | 636 → 636 | ↑0 ↓0 |
 
-The direct upload rechecked account identity. The new conflict checked sibling names before local creation and again before upload, then fetched copy metadata and checked local contents before replacing the original. Larger folders can require more listing pages. Local trash rechecked the Drive item. Remote trash checked for local restoration without another Drive call.
+The direct upload rechecked account identity. The conflict checked sibling names before local creation and again before upload. It fetched copy metadata, confirmed that the uploaded copy was the sole matching sibling and checked local contents before replacing the original. Larger folders can require more listing pages. Local trash rechecked the Drive item. Remote trash checked for local restoration without another Drive call.
 
 ## Remaining evidence
 
-Keep [physical acceptance](https://github.com/XiHanShui/Obsidian-Google-Drive/issues/19) open. Rerun affected flows on the final bundle using two disposable vaults and a dedicated Drive folder. No live OAuth, Drive, installed Obsidian UI, personal vault or physical crash was exercised. Adapter faults cannot establish filesystem crash durability. Concurrent changes between a last check and a write remain possible.
+Keep [physical acceptance](https://github.com/XiHanShui/Obsidian-Google-Drive/issues/19) open. Rerun affected flows on the final bundle using two disposable vaults and a dedicated Drive folder. No live OAuth, Drive, installed Obsidian UI, personal vault or physical crash was exercised. An abrupt process exit can prevent the interrupted-move checkpoint repair. Adapter faults cannot establish filesystem crash durability. Concurrent changes between a last check and a write remain possible.
