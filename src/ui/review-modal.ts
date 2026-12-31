@@ -7,9 +7,9 @@ import type { PluginSettings, SyncAction, SyncPlan } from '../types';
 import { affectedItems, conflictEffect } from '../sync/effects';
 import { RECOVERY_DIR } from '../utils/path';
 
-export function folderLink(el: HTMLElement, root: string) {
+export function folderLink(el: HTMLElement, root: string, text = 'Open folder in Google Drive') {
 	el.createEl('a', {
-		text: 'Open folder in Google Drive',
+		text,
 		href: 'https://drive.google.com/drive/folders/' + encodeURIComponent(root),
 		attr: { target: '_blank', rel: 'noopener noreferrer' },
 	});
@@ -99,15 +99,23 @@ function showEffects(el: HTMLElement, plan: SyncPlan, signal: AbortSignal) {
 	} else el.createEl('p', { text: 'No file changes.' });
 }
 
-export function scheduleSummary(settings: PluginSettings, previewDeletions?: number) {
+export function triggerLabels(settings: PluginSettings, zh: boolean) {
 	const triggers: string[] = [];
-	if (settings.autoSync) triggers.push(Math.max(3, settings.autoSyncDelaySec) + ' seconds after edits');
-	if (settings.syncOnFocus) triggers.push('on window focus');
+	if (settings.autoSync) {
+		const delay = Math.max(3, settings.autoSyncDelaySec);
+		triggers.push(zh ? `编辑后 ${delay} 秒` : delay + ' seconds after edits');
+	}
+	if (settings.syncOnFocus) triggers.push(zh ? '切回窗口' : 'on window focus');
 	if (settings.pollIntervalMin > 0) {
 		const minutes = Math.max(1, settings.pollIntervalMin);
-		triggers.push('every ' + minutes + (minutes === 1 ? ' minute' : ' minutes'));
+		triggers.push(zh ? `每 ${minutes} 分钟` : 'every ' + minutes + (minutes === 1 ? ' minute' : ' minutes'));
 	}
-	if (settings.syncOnStartup) triggers.push('on startup');
+	if (settings.syncOnStartup) triggers.push(zh ? '启动时' : 'on startup');
+	return triggers;
+}
+
+export function scheduleSummary(settings: PluginSettings, previewDeletions?: number) {
+	const triggers = triggerLabels(settings, false);
 	if (!triggers.length) return 'Automatic sync is off.';
 	const summary = 'Automatic sync can run ' + triggers.join(', ') + '.';
 	if (previewDeletions === undefined) return summary;

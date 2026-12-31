@@ -324,7 +324,7 @@ it('keeps polling on time when the focus trigger changes and applies the saved c
 	const { setting, load, listeners, cursors } = upgrade(true);
 	const stop = await load();
 	await vi.advanceTimersByTimeAsync(179000);
-	await setting('Startup, focus, edits and polling', 'Automatic triggers');
+	await setting('Automatic sync', 'Automatic triggers');
 	await setting('Sync on window focus', 'Toggle');
 	listeners.get('focus')!();
 	await vi.advanceTimersByTimeAsync(999);
@@ -623,7 +623,7 @@ it('labels full rescan consistently and requires review from settings too', asyn
 	await adapter.write('note.md', 'changed');
 	const stop = await load();
 	expect(commandNames.get('full-rescan-sync')).toBe('Full rescan and sync');
-	await setting('Diagnostics, log and safeguards', 'Maintenance');
+	await setting('Troubleshooting', 'Maintenance');
 	await setting('Index and rescan', 'Full rescan and sync');
 	expect(messages).toContain('Update on Drive · 1');
 	await select('Close preview');
@@ -635,8 +635,8 @@ it('explains the consequences of resetting and keeps the original binding and cu
 	const { load, settings, setting, select, adapter, messages, snapshot, cursor, cursors } = upgrade(true);
 	settings.syncOnStartup = false;
 	const stop = await load();
-	await setting('Diagnostics, log and safeguards', 'Maintenance');
-	await setting('Index and rescan', 'Reset local index');
+	await setting('Troubleshooting', 'Maintenance');
+	await setting('Reset local index', 'Reset local index');
 	expect(messages.join(' ')).toMatch(/binding.*baseline.*cursor.*keep.*files.*merge.*restore.*manual/i);
 	await select('Cancel');
 	expect(adapter.write).not.toHaveBeenCalled();
@@ -650,8 +650,8 @@ it('explains the consequences of resetting and keeps the original binding and cu
 it('keeps all files after a confirmed reset and blocks background requests until manual setup across reload', async () => {
 	const { load, settings, setting, select, adapter, listeners, messages, requests } = upgrade(true);
 	const stop = await load();
-	await setting('Diagnostics, log and safeguards', 'Maintenance');
-	await setting('Index and rescan', 'Reset local index');
+	await setting('Troubleshooting', 'Maintenance');
+	await setting('Reset local index', 'Reset local index');
 	await select('Reset local index');
 	expect(messages.at(-1)).toMatch(/index reset/i);
 	expect(await adapter.exists(cursorPath)).toBe(false);
@@ -1056,7 +1056,7 @@ it('deep verification reads included notes and finds an equal-size edit with the
 	expect(await adapter.stat('1.md')).toEqual(stat);
 	await adapter.remove('2.md');
 	messages.length = 0;
-	await setting('Diagnostics, log and safeguards', 'Maintenance');
+	await setting('Troubleshooting', 'Maintenance');
 	await setting('Diagnostics', 'Deep verification');
 	expect(messages.join(' ')).toMatch(/uploads · 1.*conflicts · 0.*deletions.*device · 0.*Drive · 1.*preview sync/i);
 	expect(await adapter.read('1.md')).toBe('xyz');
@@ -1071,7 +1071,7 @@ it.each(['quick', 'deep'])('reports missing bindings without picking a Drive fol
 	const { load, select, setting, adapter, requests, messages, driveIO } = host();
 	const stop = await load();
 	if (mode === 'quick') {
-		await setting('Diagnostics, log and safeguards', 'Maintenance');
+		await setting('Troubleshooting', 'Maintenance');
 		await setting('Diagnostics', 'Quick check');
 	}
 	else await select('deep-verify-sync');
@@ -1383,7 +1383,7 @@ it.each(['completion', 'failed settings save'])('keeps an unrelated deadline thr
 	listeners.get('modify')!({ path: 'note.md' });
 	if (outcome === 'failed settings save') {
 		saveData.mockRejectedValueOnce(new Error('disk full'));
-		await setting('Startup, focus, edits and polling', 'Automatic triggers');
+		await setting('Automatic sync', 'Automatic triggers');
 		await setting('Auto sync after local edits', 'Toggle');
 		expect(messages.join(' ')).toMatch(/could not save settings/i);
 	}
@@ -1529,7 +1529,7 @@ it('keeps authorization responses out of failed checks, notices and the saved lo
 	messages.length = 0;
 	const unload = await load();
 	const page = await overview();
-	expect(page).toMatch(/last failure.*sync failed.*preview sync/i);
+	expect(page).toMatch(/review needed.*last failure.*sync failed.*preview sync/i);
 	expect(page).not.toMatch(/fixture|raw response/i);
 	messages.length = 0;
 	await select('open-sync-log');
@@ -1710,7 +1710,7 @@ it.each([true, false])('shows the saved binding and active triggers without fetc
 	const stop = await load();
 	const page = await overview();
 	expect(page).toMatch(/Connected.*TestVault.*Demo.*Two-way/i);
-	expect(page).toContain('Last success · ' + new Date(2000).toLocaleString());
+	expect(page).toContain('Last success · ' + new Date(2000).toLocaleString(undefined, { dateStyle: 'medium', timeStyle: 'short' }));
 	expect(page).toContain('Open folder in Google Drive');
 	expect(page).toMatch(/window focus.*every 3 minutes/);
 	expect(page).toMatch(/Sync now.*Preview sync/);
@@ -1859,7 +1859,7 @@ it.each(['export', 'report', 'log'])('closes the %s panel on unload', async pane
 	settings.syncOnStartup = false;
 	const stop = await load();
 	if (panel === 'export') {
-		await setting('Account, folder and credentials', 'Connection');
+		await setting('Account and folder', 'Connection');
 		await setting('Import or export credentials', 'Export JSON');
 		expect(buttons.has('Copy to clipboard')).toBe(true);
 	} else if (panel === 'report') {
@@ -1980,5 +1980,64 @@ it('blocks a late Drive collision at the reviewed conflict destination before wr
 	expect(writes.size).toBe(0);
 	expect(await adapter.exists(copy)).toBe(false);
 	expect(await adapter.read('note.md')).toBe('mine');
+	stop();
+});
+
+it('shows the local sync summary in Chinese and keeps sensitive or destructive actions in subpages', async () => {
+	const { getLanguage, settings, load, requests, overview, select, saveData, adapter } = upgrade(true);
+	getLanguage.mockReturnValue('zh');
+	settings.syncOnStartup = false;
+	const stop = await load();
+	const reads = vi.spyOn(adapter, 'read');
+	const home = await overview();
+	expect(reads.mock.calls.filter(([path]) => path === statePath)).toHaveLength(1);
+	expect(home).toMatch(/已连接.*TestVault.*Demo.*双向同步/);
+	expect(home).toMatch(/上次成功同步.*已索引 1 项/);
+	expect(home).toMatch(/切回窗口.*每 3 分钟/);
+	expect(home).toMatch(/立即同步.*预览同步/);
+	expect(home).not.toMatch(/重置本地索引|导出 JSON|fixture|sample|启动时/);
+	await select('触发条件');
+	expect(await overview()).toMatch(/启动时同步.*编辑后同步.*定时同步/);
+	await select('返回概览');
+	await overview();
+	await select('选择内容');
+	expect(await overview()).toMatch(/同步 Markdown 笔记.*同步附件.*额外忽略规则/);
+	await select('返回概览');
+	await overview();
+	await select('暂停列表');
+	expect(await overview()).toContain('没有暂停的路径');
+	await select('返回概览');
+	await overview();
+	await select('连接设置');
+	expect(await overview()).toContain('导出 JSON');
+	await select('返回概览');
+	await overview();
+	await select('维护工具');
+	expect(await overview()).toMatch(/查看日志.*快速检查.*重置本地索引/);
+	expect(requests).toEqual([]);
+	expect(saveData).not.toHaveBeenCalled();
+	stop();
+});
+
+it('does not show the old folder link, counts or active schedule when the target changes', async () => {
+	const { settings, load, requests, overview } = upgrade(true);
+	settings.syncOnStartup = false;
+	settings.remoteFolderName = 'Other';
+	const stop = await load();
+	const home = await overview();
+	expect(home).toMatch(/check your account and folder/i);
+	expect(home).not.toMatch(/open folder in Google Drive|indexed|every 3 minutes|two-way sync enabled/i);
+	expect(requests).toEqual([]);
+	stop();
+});
+
+it('keeps automatic settings accessible without offering to pause an inactive schedule', async () => {
+	const { settings, load, overview, requests } = upgrade(true);
+	Object.assign(settings, { syncOnStartup: false, syncOnFocus: false, autoSync: false, pollIntervalMin: 0 });
+	const stop = await load();
+	const home = await overview();
+	expect(home).toMatch(/Manual sync only.*Automatic triggers/);
+	expect(home).not.toContain('Pause automatic sync');
+	expect(requests).toEqual([]);
 	stop();
 });

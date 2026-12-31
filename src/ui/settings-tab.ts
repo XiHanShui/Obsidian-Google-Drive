@@ -1,4 +1,4 @@
-import { preference } from '../sync/config-conflicts';
+import { usesChinese } from './language';
 import {
 	requireApiVersion,
 	App,
@@ -9,8 +9,8 @@ import {
 import type GDriveVaultSyncPlugin from '../main';
 import type { ConfigGroup } from '../types';
 import { pauseLabel } from './pause-modal';
-import { matchesTarget, syncTarget } from '../sync/remote';
-import { folderLink, scheduleSummary } from './review-modal';
+import { readOverview } from './sync-overview';
+import { triggerLabels } from './review-modal';
 import { CredentialTransferModal } from './modals';
 
 type Page = 'Automatic triggers' | 'Sync content' | 'Paused paths' | 'Connection' | 'Maintenance';
@@ -51,7 +51,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 	}
 
 	updatePauseLabel(label: string) {
-		this.pauseRow?.setDesc(label);
+		this.pauseRow?.setDesc(usesChinese() ? pauseLabel(this.plugin.settings.automaticPause, true) : label);
 	}
 
 	private navigate(page?: Page) {
@@ -71,79 +71,111 @@ export class GDriveSettingTab extends PluginSettingTab {
 		const settings = plugin.settings;
 		const rows: (SettingDefinitionRender & { render: (row: Setting) => void })[] = [];
 		const row = (name: string, desc: string, render: (setting: Setting) => void) => {
-			rows.push({ name, desc, render });
+			rows.push({ name, desc, render: setting => {
+				setting.setClass('gdrive-setting');
+				render(setting);
+			} });
 		};
+		const zh = usesChinese();
+		const text = (en: string, cn: string) => zh ? cn : en;
+		const labels: Record<Page, string> = {
+			'Automatic triggers': '触发条件', 'Sync content': '选择内容', 'Paused paths': '暂停列表',
+			Connection: '连接设置', Maintenance: '维护工具',
+		};
+		const label = (page: Page) => zh ? labels[page] : page;
 		const connected = plugin.auth.hasCredentials();
 		if (!this.page) {
-			row('Sync status', '', s => {
-				if (!connected) s.addButton(b => b.setButtonText('Connect Google Drive').setCta().onClick(() => plugin.openSetup()));
-				void this.diagnostics(s).catch(() => s.setDesc('Cannot read the index. Review the target before resetting.'));
-			});
-			if (connected) {
-				row('Sync actions', 'Two-way sync sends included files and paths to Google Drive and applies deletions on both sides.', s => {
-					s.addButton(b => b.setButtonText('Sync now').setCta().onClick(() => {
+			// 两行共用本次渲染的本地快照，不因构建设置搜索索引而读盘。
+			const triggers = triggerLabels(settings, zh);
+			let snapshot: ReturnType<typeof readOverview> | undefined;
+			const overview = () => snapshot ??= readOverview(plugin, zh, triggers);
+			row('Google Drive', '', s => {
+				s.setClass('gdrive-overview');
+				if (!connected) {
+					s.addButton(b => b.setButtonText(text('Connect Google Drive', '连接 Google Drive')).setCta().onClick(() => plugin.openSetup()));
+				} else {
+					s.addButton(b => b.setButtonText(text('Sync now', '立即同步')).setCta().onClick(() => {
 						void plugin.triggerSync({ manual: true });
-					})).addButton(b => b.setButtonText('Preview sync').onClick(() => {
+					})).addButton(b => b.setButtonText(text('Preview sync', '预览同步')).onClick(() => {
 						void plugin.triggerSync({ manual: true, preview: true });
 					}));
+				}
+				void overview().then(info => info.render(s)).catch(() => {
+					s.setDesc(text('Cannot read the index. Review the target before resetting.', '无法读取本地索引。请先核对同步目标，再考虑重置。'));
 				});
-				const pause = settings.automaticPause;
-				row('Automatic sync', pause ? pauseLabel(pause) : 'Pause on this device without changing triggers.', s => {
-					this.pauseRow = s;
-					s.addButton(b => b.setButtonText(pause ? 'Review and resume' : 'Pause automatic sync').onClick(() => {
+			});
+			const pause = settings.automaticPause;
+			row(text('Automatic sync', '自动同步'), pause ? pauseLabel(pause, zh) : '', s => {
+				this.pauseRow = s;
+				if (!pause) void overview().then(info => s.setDesc(info.schedule)).catch(() => {
+					s.setDesc(text('Check the local index.', '请检查本地索引。'));
+				});
+				if (connected && (pause || triggers.length)) {
+					const action = pause ? text('Review and resume', '检查并恢复') : text('Pause automatic sync', '暂停自动同步');
+					s.addButton(b => b.setButtonText(action).onClick(() => {
 						if (pause) void plugin.triggerSync({ manual: true, kind: 'resume' });
 						else plugin.openAutomaticSync();
 					}));
-				});
-			}
-			const section = (name: string, page: Page) => row(name, '', s => {
-				s.addButton(b => b.setButtonText(page).onClick(() => this.navigate(page)));
+				}
+				s.addButton(b => b.setButtonText(label('Automatic triggers')).onClick(() => this.navigate('Automatic triggers')));
 			});
-			section('Startup, focus, edits and polling', 'Automatic triggers');
-			section('Notes, attachments and preferences', 'Sync content');
-			section(settings.pausedPaths.length + ' paused on this device', 'Paused paths');
-			section('Account, folder and credentials', 'Connection');
-			section('Diagnostics, log and safeguards', 'Maintenance');
+			const section = (name: string, desc: string, page: Page) => row(name, desc, s => {
+				s.setClass('gdrive-section');
+				s.addButton(b => b.setButtonText(label(page)).onClick(() => this.navigate(page)));
+			});
+			const content = [
+				settings.syncNotes && text('Markdown notes', '笔记'),
+				settings.syncAttachments && text('Attachments and other files', '附件及其他文件'),
+				settings.syncConfigDir && settings.configGroups.length > 0 && text('Selected preferences', '所选偏好设置'),
+			].filter(Boolean);
+			section(text('Included files', '同步范围'), content.join(' · ') || text('Nothing selected', '尚未选择同步内容'), 'Sync content');
+			const count = settings.pausedPaths.length;
+			section(text('Local exceptions', '暂停同步的路径'), count ? text(count + ' paused on this device', `本设备已暂停 ${count} 项`) : text('No paused paths', '暂无暂停项'), 'Paused paths');
+			section(text('Account and folder', '账号与文件夹'), text('Drive folder, device label and credentials', '云端文件夹、设备名称与授权凭据'), 'Connection');
+			section(text('Troubleshooting', '诊断与维护'), text('Log, health checks, deletion guard and index', '同步日志、健康检查、删除保护与本地索引'), 'Maintenance');
 			return rows;
 		}
-		row(this.page, '', s => {
-			s.addButton(b => b.setButtonText('Back to overview').onClick(() => this.navigate()));
+		const description = this.page === 'Automatic triggers'
+			? text('Each trigger syncs changes and deletions both ways.', '每条规则都会双向同步更改和删除。')
+			: '';
+		row(label(this.page), description, s => {
+			s.addButton(b => b.setButtonText(text('Back to overview', '返回概览')).onClick(() => this.navigate()));
 		});
 		if (this.page === 'Paused paths') {
-			if (!settings.pausedPaths.length) row('No paused paths', 'Pause a file from its Drive actions menu.', () => {});
+			if (!settings.pausedPaths.length) row(text('No paused paths', '没有暂停的路径'), text('Pause a file from its Drive actions menu.', '在文件右键菜单的 Drive actions 中暂停同步。'), () => {});
 			for (const path of settings.pausedPaths) {
-				row('Paused on this device', path + ' · Renaming allows the new path to sync.', s => {
-					s.addButton(b => b.setButtonText('Resume').onClick(() => plugin.togglePaused(path)));
+				row(text('Paused on this device', '已在本设备暂停'), path + text(' · Renaming allows the new path to sync.', ' · 重命名后，新路径会参与同步。'), s => {
+					s.addButton(b => b.setButtonText(text('Resume', '恢复同步')).onClick(() => plugin.togglePaused(path)));
 				});
 			}
 			return rows;
 		}
 		if (this.page === 'Connection') {
-			row('Google Drive', 'Verify the account and permissions before saving changes.', s => {
-				s.addButton(b => b.setButtonText(connected ? 'Reconnect Google Drive' : 'Connect Google Drive').onClick(() => plugin.openSetup()));
+			row('Google Drive', text('Verify the account and permissions before saving changes.', '保存前请核对 Google 账号和授权范围。'), s => {
+				s.addButton(b => b.setButtonText(connected ? text('Reconnect Google Drive', '重新连接 Google Drive') : text('Connect Google Drive', '连接 Google Drive')).onClick(() => plugin.openSetup()));
 			});
 			row(
-				'Import or export credentials',
-				'Exported JSON contains the client secret and refresh token. Keep it private and outside your vault.',
+				text('Import or export credentials', '导入或导出凭据'),
+				text('Exported JSON contains the client secret and refresh token. Keep it private and outside your vault.', '导出的 JSON 含有客户端密钥和刷新令牌。请在笔记库外妥善保管。'),
 				(s) => {
 					s.addButton((b) =>
 						b
-							.setButtonText('Export JSON')
+							.setButtonText(text('Export JSON', '导出 JSON'))
 							.setDisabled(!plugin.auth.hasCredentials())
 							.onClick(() => {
 								if (plugin.auth.hasCredentials())
 									new CredentialTransferModal(this.app, settings).openUntil(plugin.unloadSignal);
 							}),
 					).addButton((b) =>
-						b.setButtonText('Import JSON').onClick(() => {
+						b.setButtonText(text('Import JSON', '导入 JSON')).onClick(() => {
 							plugin.openSetup(true);
 						}),
 					);
 				},
 			);
 			row(
-				'Remote folder name',
-				'Defaults to this vault name. After switching targets, reset the local index and sync manually.',
+				text('Remote folder name', '云端文件夹名称'),
+				text('Defaults to this vault name. After switching targets, reset the local index and sync manually.', '留空使用笔记库名称。切换目标后，请重置本地索引并手动同步。'),
 				(s) => {
 					s.addText((t) =>
 						t
@@ -156,12 +188,12 @@ export class GDriveSettingTab extends PluginSettingTab {
 				},
 			);
 			row(
-				'Device label',
-				'Optional label for conflict copies.',
+				text('Device label', '设备名称'),
+				text('Optional label for conflict copies.', '可选，用于区分不同设备保存的冲突副本。'),
 				(s) =>
 					void s.addText((t) =>
 						t
-							.setPlaceholder('Laptop')
+							.setPlaceholder(text('Laptop', '笔记本电脑'))
 							.setValue(settings.deviceName)
 							.onChange(async (value) => {
 								await plugin.saveSettings(() => ({ deviceName: value.trim() }));
@@ -173,7 +205,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 		const toggle = (
 			name: string,
 			key: 'autoSync' | 'syncOnFocus' | 'syncOnStartup' | 'syncConfigDir' | 'syncNotes' | 'syncAttachments',
-			desc = 'Automatically upload, download and propagate deletions on both sides.',
+			desc: string,
 		) => {
 			row(
 				name,
@@ -212,19 +244,19 @@ export class GDriveSettingTab extends PluginSettingTab {
 			);
 		};
 		if (this.page === 'Automatic triggers') {
-			toggle('Sync on startup', 'syncOnStartup');
-			toggle('Sync on window focus', 'syncOnFocus');
-			toggle('Auto sync after local edits', 'autoSync');
+			toggle(text('Sync on startup', '启动时同步'), 'syncOnStartup', text('Sync when you open this vault.', '打开此笔记库时同步。'));
+			toggle(text('Sync on window focus', '切回窗口时同步'), 'syncOnFocus', text('Sync when you return to Obsidian.', '回到 Obsidian 时检查两端的更改。'));
+			toggle(text('Auto sync after local edits', '编辑后同步'), 'autoSync', text('Wait until you stop editing before syncing.', '停止编辑一段时间后再同步。'));
 			number(
-				'Auto sync delay (seconds)',
-				'Wait 3 to 300 seconds after editing.',
+				text('Auto sync delay (seconds)', '编辑后等待时间（秒）'),
+				text('Wait 3 to 300 seconds after editing.', '可设为 3 至 300 秒。'),
 				'autoSyncDelaySec',
 				3,
 				300,
 			);
 			number(
-				'Background poll interval (minutes)',
-				'Sync changes and deletions both ways every 1 to 120 minutes. Set 0 to disable.',
+				text('Background poll interval (minutes)', '定时同步（分钟）'),
+				text('Sync changes and deletions both ways every 1 to 120 minutes. Set 0 to disable.', '每隔 1 至 120 分钟自动同步一次，填 0 关闭。'),
 				'pollIntervalMin',
 				0,
 				120,
@@ -232,18 +264,18 @@ export class GDriveSettingTab extends PluginSettingTab {
 			return rows;
 		}
 		if (this.page === 'Sync content') {
-			toggle('Sync Markdown notes', 'syncNotes', 'Include .md files on this device.');
-			toggle('Sync attachments and other files', 'syncAttachments', 'Include images, PDFs, canvases and other non-Markdown files.');
+			toggle(text('Sync Markdown notes', '同步 Markdown 笔记'), 'syncNotes', text('Include .md files on this device.', '包含本设备的 .md 文件。'));
+			toggle(text('Sync attachments and other files', '同步附件及其他文件'), 'syncAttachments', text('Include images, PDFs, canvases and other non-Markdown files.', '包含图片、PDF、白板等非 Markdown 文件。'));
 			toggle(
-				'Sync Obsidian configuration directory',
+				text('Sync Obsidian configuration directory', '同步 Obsidian 设置'),
 				'syncConfigDir',
-				'Include selected settings, themes and snippets. Excludes all community plugin folders, credentials of this plugin and workspace files.',
+				text('Include selected settings, themes and snippets. Excludes all community plugin folders, credentials of this plugin and workspace files.', '选择要同步的设置、主题和样式片段。始终排除社区插件目录、本插件凭据和工作区文件。'),
 			);
 			if (settings.syncConfigDir) {
 				const groups: Record<ConfigGroup, string> = {
-					bookmarks: 'Bookmarks and starred items', hotkeys: 'Hotkeys',
-					appearance: 'Appearance settings', themes: 'Themes', snippets: 'CSS snippets',
-					preferences: 'App and core plugin preferences',
+					bookmarks: text('Bookmarks and starred items', '书签与星标'), hotkeys: text('Hotkeys', '快捷键'),
+					appearance: text('Appearance settings', '外观设置'), themes: text('Themes', '主题'), snippets: text('CSS snippets', 'CSS 代码片段'),
+					preferences: text('App and core plugin preferences', '应用与核心插件偏好设置'),
 				};
 				for (const key of Object.keys(groups) as ConfigGroup[]) {
 					row(groups[key], '', s => {
@@ -258,8 +290,8 @@ export class GDriveSettingTab extends PluginSettingTab {
 				}
 			}
 			row(
-				'Additional ignore patterns',
-				'Enter one vault-relative path or glob per line.',
+				text('Additional ignore patterns', '额外忽略规则'),
+				text('Enter one vault-relative path or glob per line.', '每行输入一个相对于笔记库的路径或通配符规则。'),
 				(s) =>
 					void s.addTextArea((t) => {
 						t.inputEl.rows = 4;
@@ -272,64 +304,37 @@ export class GDriveSettingTab extends PluginSettingTab {
 			);
 			return rows;
 		}
-		row('Sync log', 'Review recent operations.', s => {
-			s.addButton(b => b.setButtonText('View log').onClick(() => plugin.openLog()));
+		row(text('Sync log', '同步日志'), text('Review recent operations.', '查看最近的操作和失败记录。'), s => {
+			s.addButton(b => b.setButtonText(text('View log', '查看日志')).onClick(() => plugin.openLog()));
 		});
-		row('Diagnostics', 'Read only. Quick check skips file contents. Deep verification reads all included files and lists the Drive tree.', s => {
-			s.addButton(b => b.setButtonText('Quick check').onClick(() => {
+		row(text('Diagnostics', '健康检查'), text('Read only. Quick check skips file contents. Deep verification reads all included files and lists the Drive tree.', '检查不会修改文件。快速检查跳过正文，深度检查会读取同步范围内的所有文件并列出云端目录。'), s => {
+			s.addButton(b => b.setButtonText(text('Quick check', '快速检查')).onClick(() => {
 				void plugin.triggerSync({ manual: true, kind: 'tool', tool: { kind: 'health', mode: 'quick' } });
-			})).addButton(b => b.setButtonText('Deep verification').onClick(() => {
+			})).addButton(b => b.setButtonText(text('Deep verification', '深度检查')).onClick(() => {
 				void plugin.triggerSync({ manual: true, kind: 'tool', tool: { kind: 'health', mode: 'deep' } });
 			}));
 		});
 		number(
-			'Bulk deletion guard threshold',
-			'Confirm before deleting this many files and folders, including descendants. Set 0 to disable the count limit. Folder deletions always require confirmation.',
+			text('Bulk deletion guard threshold', '批量删除确认阈值'),
+			text('Confirm before deleting this many files and folders, including descendants. Set 0 to disable the count limit. Folder deletions always require confirmation.', '删除数量达到该值时要求确认，包含子文件和子文件夹。填 0 关闭数量限制。删除文件夹始终需要确认。'),
 			'massDeleteThreshold',
 			0,
 			10000,
 		);
 		row(
-			'Index and rescan',
-			'Review a full sync, including deletions, or reset the index to set up this vault again.',
+			text('Index and rescan', '全量扫描'),
+			text('Review all changes and deletions before syncing.', '重新扫描两端，确认变更和删除后再同步。'),
 			(s) => {
-				s.addButton(b => b.setButtonText('Full rescan and sync').onClick(() => {
+				s.addButton(b => b.setButtonText(text('Full rescan and sync', '全量扫描并同步')).onClick(() => {
 					void plugin.triggerSync({ manual: true, forceFullScan: true });
 				}));
-				s.addButton(b => b.setButtonText('Reset local index').setClass('mod-warning').onClick(() => plugin.resetIndex()));
 			},
 		);
+		const reset = text('Reset local index', '重置本地索引');
+		row(reset, text('Forget the folder and sync history on this device. Files stay in place. Set up sync again before resuming.',
+			'清除此设备上的文件夹绑定和同步记录，保留两端文件。之后需重新设置同步。'), s => {
+			s.addButton(b => b.setButtonText(reset).setClass('mod-warning').onClick(() => plugin.resetIndex()));
+		});
 		return rows;
-	}
-
-	private async diagnostics(s: Setting) {
-		const state = await this.plugin.store.load();
-		const last = state.lastSyncAt ? new Date(state.lastSyncAt).toLocaleString() : 'Never';
-		const { settings, auth } = this.plugin;
-		const vaultName = this.app.vault.getName();
-		const bound = state.target && matchesTarget(state, syncTarget(settings, vaultName, state.target.accountId));
-		const connected = auth.hasCredentials();
-		const status = [connected ? 'Connected' : 'Disconnected'];
-		if (!connected) status.push('Connect Google Drive to set up sync.');
-		else if (!bound) status.push(state.rootFolderId
-			? 'Check your account and folder in Connection before syncing.'
-			: 'Select Preview sync to verify the folder and set up this vault.');
-		else {
-			status.push('Saved binding · ' + vaultName + ' → ' + state.target!.folderName);
-			if (state.pendingMerge) status.push('Receive only. Automatic sync paused. Select Sync now to retry downloads or review two-way sync.');
-			else {
-				status.push('Two-way sync');
-				if (!settings.automaticPause) status.push(scheduleSummary(settings));
-			}
-		}
-		status.push('Last success · ' + last);
-		for (const path of state.configConflicts ?? []) status.push('Preview sync to review ' + preference(path));
-		const failure = this.plugin.store.getLastFailure();
-		if (failure) status.push('Last failure · ' + failure);
-		s.setDesc(status.join(' · '));
-		if (bound && connected) {
-			s.descEl.createEl('br');
-			folderLink(s.descEl, state.rootFolderId);
-		}
 	}
 }

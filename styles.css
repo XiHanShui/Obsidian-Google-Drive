@@ -71,3 +71,105 @@
 	display: grid;
 	gap: var(--size-4-2);
 }
+
+.setting-item.gdrive-setting {
+	flex-wrap: wrap;
+	gap: var(--size-4-2);
+}
+
+.gdrive-setting .setting-item-info {
+	flex: 1 1 240px;
+	min-width: 0;
+	overflow-wrap: anywhere;
+}
+
+.gdrive-section .setting-item-info {
+	flex-basis: 165px;
+}
+
+.gdrive-setting .setting-item-control {
+	justify-content: flex-start;
+	flex: 0 1 auto;
+	flex-wrap: wrap;
+	max-width: 100%;
+}
+
+.gdrive-setting .setting-item-control :is(input, textarea, button) {
+	max-width: 100%;
+}
+
+.setting-item.gdrive-overview {
+	padding: var(--size-4-4);
+	margin-bottom: var(--size-4-3);
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-m);
+	background: var(--background-secondary);
+}
+
+.gdrive-overview .setting-item-name {
+	display: flex;
+	align-items: center;
+	flex-wrap: wrap;
+	gap: var(--size-4-2);
+	font-size: var(--font-ui-medium);
+	font-weight: var(--font-semibold);
+}
+
+.gdrive-overview .setting-item-description {
+	display: grid;
+	gap: var(--size-4-1);
+	margin-top: var(--size-4-2);
+	line-height: 1.45;
+}
+
+.gdrive-overview .setting-item-description a {
+	justify-self: start;
+}
+
+.gdrive-badge {
+	color: var(--text-muted);
+	font-size: var(--font-ui-smaller);
+	font-weight: var(--font-medium);
+}
+
+.gdrive-badge.is-connected::before {
+	content: "";
+	display: inline-block;
+	vertical-align: middle;
+	width: 6px;
+	height: 6px;
+	margin-inline-end: 5px;
+	background: var(--color-green);
+	border-radius: 50%;
+}
+
+.gdrive-badge.is-warning,
+.gdrive-overview .gdrive-warning {
+	color: var(--text-warning);
+}
+
+.gdrive-overview .gdrive-failure {
+	color: var(--text-error);
+}
+
+.gdrive-destination {
+	color: var(--text-normal);
+	font-weight: var(--font-medium);
+}
+
+.gdrive-destination span {
+	margin-inline-start: var(--size-4-2);
+	color: var(--text-muted);
+	white-space: nowrap;
+}
+
+.gdrive-metadata {
+	display: flex;
+	flex-wrap: wrap;
+	column-gap: var(--size-4-3);
+}
+
+.gdrive-disclosure {
+	margin-top: var(--size-4-1);
+	font-size: var(--font-ui-smaller);
+}

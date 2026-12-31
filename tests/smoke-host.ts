@@ -81,7 +81,12 @@ function host(files: Record<string, string> = {}) {
 			if (_tag === 'button' && options?.text) buttons.set(options.text, () => child.dispatchEvent(new Event('click')));
 			return child;
 		}
-		createDiv() { return new Element(); }
+		createDiv(options?: { text?: string }) {
+			const child = new Element();
+			if (options?.text) child.setText(options.text);
+			return child;
+		}
+		createSpan(options?: { text?: string }) { return this.createDiv(options); }
 	}
 
 	const saveData = vi.fn(async (data: object) => { Object.assign(settings, data); });
@@ -140,6 +145,11 @@ function host(files: Record<string, string> = {}) {
 			close() { buttons.clear(); this.onClose(); }
 		},
 		Setting: class {
+			nameEl = new Element();
+			inputEl = {};
+			addText(render: (input: this) => void) { render(this); return this; }
+			addTextArea(render: (input: this) => void) { render(this); return this; }
+			setPlaceholder() { return this; }
 			descEl = new Element();
 			setDesc(text: string) { messages.push(text); return this; }
 			label = '';
@@ -299,6 +309,7 @@ function host(files: Record<string, string> = {}) {
 		const start = messages.length;
 		buttons.clear();
 		for (const row of settingsTab.getSettingDefinitions()) {
+			messages.push(row.name);
 			if (typeof row.desc === 'string') messages.push(row.desc);
 			row.render(new obsidian.Setting() as never);
 		}

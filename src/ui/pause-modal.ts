@@ -4,9 +4,10 @@ import { Setting, type App } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
 import type { PluginSettings } from '../types';
 
-export function pauseLabel(pause: PluginSettings['automaticPause']) {
-	if (typeof pause !== 'number') return 'Paused until you resume';
+export function pauseLabel(pause: PluginSettings['automaticPause'], zh = false) {
+	if (typeof pause !== 'number') return zh ? '已暂停，等待手动恢复' : 'Paused until you resume';
 	const remaining = Math.ceil((pause - Date.now()) / 60000);
+	if (zh) return remaining > 0 ? `已暂停，${remaining} 分钟后检查待同步的更改` : '已暂停，请检查待同步的更改';
 	return remaining > 0 ? 'Paused · ' + remaining + ' min until review' : 'Paused · Review due';
 }
 

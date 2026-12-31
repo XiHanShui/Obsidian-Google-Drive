@@ -1,4 +1,5 @@
-import { getLanguage, Notice, requireApiVersion } from 'obsidian';
+import { Notice } from 'obsidian';
+import { usesChinese } from './language';
 import type GDriveVaultSyncPlugin from '../main';
 import { preference } from '../sync/config-conflicts';
 import { ROOT_ERROR } from '../sync/remote';
@@ -94,8 +95,7 @@ export function showSyncResult(plugin: GDriveVaultSyncPlugin, result: SyncResult
 
 	if (!manual) return;
 
-	let chinese = false;
-	if (requireApiVersion('1.8.7')) chinese = /^zh(?:-CN|-Hans)?$/i.test(getLanguage());
+	const chinese = usesChinese();
 	if (totalOps === 0) {
 		new Notice(chinese ? '已是最新，无需同步。' : 'Vault is already up to date.');
 	} else {

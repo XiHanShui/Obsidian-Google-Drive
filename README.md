@@ -54,7 +54,7 @@ Choose **Receive only → Confirm downloads** to download missing files without 
 
 ## Everyday use
 
-On desktop or mobile, open **Settings → GDrive Vault Sync**. The overview shows the saved Drive binding, last successful sync, current mode, active triggers and any action needed. Use **Preview sync** to verify the current destination and review changes, or **Sync now** for routine sync. Choose **Back to overview** from any group.
+On desktop or mobile, open **Settings → GDrive Vault Sync**. The overview shows the saved Drive folder, last successful sync, indexed item count, current mode, active triggers and any action needed. It reads local records without contacting Google Drive. Use **Preview sync** to verify the current destination and review changes, or **Sync now** for routine sync. Choose **Back to overview** from any group.
 
 - **Connection** manages the folder, device label and private imports or exports. Select **Reconnect Google Drive** to change accounts or permissions. Your current connection stays active until you save the replacement.
 - **Sync content** controls Markdown, other files, selected preferences and ignore patterns on this device. **Paused paths** lists individual exceptions separately. If saved exclusions are damaged, automatic sync pauses. Check both groups and restore missing exclusions before choosing **Review and resume**. A failed settings save leaves the previous rules active.
