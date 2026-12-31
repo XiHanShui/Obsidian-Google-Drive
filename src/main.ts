@@ -322,7 +322,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				this.setStatus('Drive: Review required', 'idle');
 				if (opts.manual) new Notice(`${receipt(result)} · ${result.skipped} skipped · ${result.errors.length} failed. ` +
 					(result.conflicts.length ? `Open “${RECOVERY_DIR}” in the file explorer to inspect Drive copies. ` : '') +
-					'Automatic sync paused. Select Sync now to review two-way sync before enabling it.', 10000);
+					'Automatic sync paused. Select Sync now to retry downloads, view copies or review two-way sync.', 10000);
 				return result;
 			}
 			if (opts.onlyFile && result.status === 'ok' && !result.conflicts.length) {

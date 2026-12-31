@@ -109,11 +109,21 @@ export function createInMemoryEnv(initialFiles: Record<string, string>, initialF
 			const f = files.get(p);
 			return f ? makeTFile(p, f.mtime, f.content.byteLength) : null;
 		}),
-		getFolderByPath: vi.fn((p: string) => (folders.has(p) ? makeTFolder(p) : null)),
+		getFolderByPath: vi.fn((p: string) => {
+			if (!folders.has(p)) return null;
+			const folder = makeTFolder(p);
+			folder.children = getAllLoadedFiles().filter(f => f.path.startsWith(p + '/') && !f.path.slice(p.length + 1).includes('/'));
+			return folder;
+		}),
 		readBinary: vi.fn(async (file: TFile) => {
 			const entry = files.get(file.path);
 			if (!entry) throw new Error(`Missing ${file.path}`);
 			return entry.content;
+		}),
+		rename: vi.fn(async (file: TFile, to: string) => {
+			if (files.has(to) || folders.has(to)) throw new Error('Destination exists.');
+			await adapter.rename(file.path, to);
+			file.path = to;
 		}),
 		createBinary: vi.fn(async (p: string, data: ArrayBuffer, opts?: { mtime?: number }) => {
 			const mtime = opts?.mtime ?? Date.now();

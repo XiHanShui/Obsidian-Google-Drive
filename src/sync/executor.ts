@@ -62,6 +62,16 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
+	if (state.pendingMerge) {
+		// 先落盘暂停标记和预留路径。即使下载期间卸载，下次也只复用内容校验通过的副本。
+		for (const act of actions) {
+			if (act.kind !== 'conflict' || !act.receive || !act.copyPath) continue;
+			const { id, md5, modifiedTime } = act.remote;
+			(state.recoveryCopies ??= {})[id] = { path: act.copyPath, md5, modifiedTime };
+		}
+		await store.save(state, check);
+		check();
+	}
 	const folderCreated = () => { result.folderCreates++; };
 	const local = localFiles(app, snapshot, check, folderCreated);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
@@ -168,8 +178,11 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				result.downloads++;
 			}),
 	);
+	const conflicts = byKind('conflict');
+	// 后续恢复副本串行下载可能耗时较长，先保留已接收的原件，游标仍留在原处。
+	if (state.pendingMerge && conflicts.length && (result.downloads || result.folderCreates)) await store.save(state, check);
 	await mapBySize(
-		byKind('conflict'),
+		conflicts,
 		(a) => Math.max(a.local.size, a.remote.size),
 		// 不同目录的同名文件可能同时恢复到同一个本地目录。
 		state.pendingMerge ? 1 : 2,
@@ -177,8 +190,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			attempt(act, async () => {
 				if (act.receive) {
 					const path = await saveRecoveryCopy(app, drive, act.remote, check, act.copyPath);
-					const { id, md5, modifiedTime } = act.remote;
-					(state.recoveryCopies ??= {})[id] = { path, md5, modifiedTime };
 					result.downloads++;
 					result.conflicts.push(path);
 					return;

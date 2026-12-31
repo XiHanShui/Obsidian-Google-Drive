@@ -1,7 +1,7 @@
 import type { Vault } from 'obsidian';
-import type { RemoteSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
+import type { LocalSnapshot, RemoteSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
 import { md5 } from '../utils/md5';
-import { baseNameOf, recoveryPath, RECOVERY_DIR } from '../utils/path';
+import { ancestorDirsOf, baseNameOf, recoveryPath, RECOVERY_DIR } from '../utils/path';
 
 export function affectedItems(plan: SyncPlan) {
 	let count = plan.deletePreview.local.length + plan.deletePreview.remote.length;
@@ -32,6 +32,7 @@ export function summarize(actions: SyncAction[], deletions: SyncPlan['deletePrev
 				summary.conflicts++;
 				if (a.copyPath) {
 					if (!a.reuse) summary.downloads++;
+					else if (a.reuse !== a.copyPath) summary.moves++;
 					if (!a.receive) summary.uploads += a.copyId ? 1 : 2;
 				}
 				break;
@@ -59,7 +60,6 @@ export async function reserveCopies(plan: SyncPlan, vault: Vault, state: SyncSta
 	const reserved = new Set<string>();
 	const conflicts = sortedConflicts(plan);
 	for (const action of conflicts) {
-		if (!action.copyPath) continue;
 		const version = action.remote;
 		const saved = state.recoveryCopies?.[version.id];
 		if (saved && version.md5 && saved.md5 === version.md5 && saved.modifiedTime === version.modifiedTime) {
@@ -71,7 +71,7 @@ export async function reserveCopies(plan: SyncPlan, vault: Vault, state: SyncSta
 			if ((onBoth || recovery || pending) && await vault.adapter.exists(saved.path) &&
 				md5(await vault.adapter.readBinary(saved.path)) === version.md5) {
 				action.reuse = saved.path;
-				if (onBoth || pending) {
+				if (action.copyPath && (onBoth || pending)) {
 					if (pending) reused.add(pending);
 					action.copyPath = saved.path;
 					action.copyId = onBoth ? saved.copyId : undefined;
@@ -79,6 +79,7 @@ export async function reserveCopies(plan: SyncPlan, vault: Vault, state: SyncSta
 				}
 			}
 		}
+		if (!action.copyPath) continue;
 		const preferred = action.copyPath;
 		const name = baseNameOf(preferred);
 		let path = preferred;
@@ -92,23 +93,33 @@ export async function reserveCopies(plan: SyncPlan, vault: Vault, state: SyncSta
 	plan.summary = summarize(plan.actions, plan.deletePreview);
 }
 
-export async function receiveOnly(plan: SyncPlan, vault: Vault, date: Date): Promise<SyncPlan> {
+export async function receiveOnly(
+	plan: SyncPlan, vault: Vault, date: Date, state: SyncState, local: LocalSnapshot,
+): Promise<SyncPlan> {
+	// 冲突和本地草稿没有共同基线，也要记住它们曾在本机存在。
+	const seen = new Set(state.receiptPaths);
+	const existed = (path: string) => seen.has(path) || !!state.base[path];
+	const missing = (path: string) => !existed(path) &&
+		!ancestorDirsOf(path).some(dir => existed(dir) && !local.folders[dir]);
 	const actions: SyncAction[] = [];
 	const reserved = new Set<string>();
 	const conflicts = sortedConflicts(plan);
 	for (const action of plan.actions) {
 		switch (action.kind) {
 			case 'download':
-				if (!action.local) actions.push(action);
+				if (!action.local && missing(action.path) && !state.recoveryCopies?.[action.remote.id]) actions.push(action);
+				break;
+			case 'localCreateFolder':
+				if (missing(action.path)) actions.push(action);
 				break;
 			case 'converge':
 			case 'convergeFolder':
-			case 'localCreateFolder':
 				actions.push(action);
 				break;
 		}
 	}
 	for (const action of conflicts) {
+		if (action.reuse) continue;
 		const preferred = recoveryPath(action.path, date);
 		let path = preferred;
 		for (let i = 2; reserved.has(path) || await vault.adapter.exists(path); i++) {

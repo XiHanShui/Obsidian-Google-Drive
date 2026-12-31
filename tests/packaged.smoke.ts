@@ -56,7 +56,11 @@ function host(files: Record<string, string> = {}) {
 		return () => listeners.delete(name);
 	}
 	Object.assign(app.vault, { on });
-	Object.assign(app, { workspace: { on, onLayoutReady: (fn: () => void) => fn() } });
+	const opened: string[] = [];
+	Object.assign(app, { workspace: {
+		on, onLayoutReady: (fn: () => void) => fn(),
+		getLeaf: () => ({ openFile: async (file: TFile) => { opened.push(file.path); } }),
+	} });
 
 	class Element {
 		empty() { buttons.clear(); details.length = 0; }
@@ -107,6 +111,7 @@ function host(files: Record<string, string> = {}) {
 			setMessage() {}
 		},
 		Modal: class {
+			constructor(public app: App) {}
 			contentEl = new Element();
 			setTitle(title: string) { messages.push(title); }
 			onOpen() {}
@@ -236,7 +241,7 @@ function host(files: Record<string, string> = {}) {
 			item.ontoggle?.();
 		}
 	};
-	return { load, select, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	return { load, select, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 it('cancels setup, receives a note and holds automatic sync across reload until explicit approval', async () => {
@@ -258,6 +263,7 @@ it('cancels setup, receives a note and holds automatic sync across reload until 
 	expect(cursors).toEqual([]);
 	expect(await adapter.read(statePath)).toBe(held);
 	await select('sync-now');
+	await select('Review two-way sync');
 	await select('Enable two-way sync');
 	const before = cursors.length;
 	await vi.advanceTimersByTimeAsync(180000);
@@ -848,4 +854,41 @@ it('keeps the parent and an excluded child when a directory disappears locally',
 	await select('Sync now');
 	expect(tree.trash).toEqual(['id0']);
 	unload();
+});
+
+it('reviews retries and opens held recovery copies without sharing drafts until two-way approval', async () => {
+	const { load, select, adapter, messages, expand, requests, writes, drive, opened } = host({ 'note.md': 'mine', 'draft.md': 'private' });
+	const unload = await load();
+	await select('sync-now');
+	await select('Receive only');
+	await select('Confirm downloads');
+	const [copy] = (await adapter.list('GDrive recovery')).files;
+	unload();
+	const stop = await load();
+	await select('sync-now');
+	expect(messages.join(' ')).toContain('0 downloads remaining');
+	await select('Retry downloads');
+	await select('Confirm downloads');
+	await select('sync-now');
+	await select('View recovery copies');
+	await select(copy!);
+	expect(opened).toEqual([copy]);
+	await select('sync-now');
+	await select('Review two-way sync');
+	expand();
+	expect(messages).toContain('draft.md');
+	expect(messages.join(' ')).toMatch(/Two-way sync · ↑ 3 +↓ 0.*Move recovery copy/);
+	await select('Close preview');
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(writes.size).toBe(0);
+	drive.allowUpload = true;
+	await select('sync-now');
+	await select('Review two-way sync');
+	await select('Enable two-way sync');
+	expect(writes.get('draft.md')).toBe('private');
+	expect(writes.get('note.md')).toBe('mine');
+	expect([...writes.values()].filter(value => value === 'abc')).toHaveLength(1);
+	expect(await adapter.exists(copy!)).toBe(false);
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
+	stop();
 });

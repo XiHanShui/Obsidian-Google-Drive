@@ -41,7 +41,11 @@
 
 可以在桌面端点击 **Export JSON**，通过私密渠道将凭据传到自己的设备，再点击 **Import JSON**，选择文件或粘贴内容并点击 **Import**。手机端请使用已登录的桌面插件导出的 JSON。点击 **Verify account**，核对权限范围和云端文件夹名称后选 **Save connection → Check folder**，通过 **Open folder in Google Drive** 核对目录。如果已有云端库，却只看到 **Create folder and sync**，请先取消，检查账号、权限范围和目录名。
 
-建议先选 **Receive only** 查看文件数量，核对后选 **Confirm downloads**。插件只下载缺失文件，复用内容相同的文件，不上传也不删除。同名但内容不同的云端版本会存入本地 **GDrive recovery** 目录，可在文件列表中打开检查。自动同步保持暂停，重启或部分下载失败后仍然有效。之后再次点击 **Sync now**，核对本地独有文件，确认后选 **Enable two-way sync**。已设置的自动同步规则随之恢复。
+建议先选 **Receive only → Confirm downloads**。插件只下载缺失文件，复用内容相同的文件，不上传也不删除。同名但内容不同的云端版本会存入不参与同步的本地 **GDrive recovery** 目录。自动同步保持暂停，重启、下载失败或关闭预览都不会解除暂停。再次点击 **Sync now** 可查看剩余下载数量并选择操作。
+
+- **Retry downloads → Confirm downloads** 只重试未完成的下载，保留本地编辑和已记录的删除。已校验的同一版本恢复副本不会重复下载。
+- **View recovery copies** 列出本地恢复副本，点击文件即可查看。
+- **Review two-way sync** 显示本地独有文件、计划写入云端的内容及删除项。普通文件冲突时，插件会把校验通过的恢复副本移到原文件旁并上传，再用本地版本更新云端原文件。编辑过的恢复副本保留在原处。只有选择 **Enable two-way sync** 才会执行计划并解除仅接收限制。
 
 > [!WARNING]
 > 导出的 JSON 包含客户端密钥和刷新令牌。请勿将它放进笔记库、公开仓库、问题反馈或日志中。使用后请清理剪贴板中的凭据。

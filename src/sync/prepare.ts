@@ -157,7 +157,8 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 		plan.deletePreview = { local: [], remote: [] };
 	}
 	await reserveCopies(plan, vault, state, remote.snapshot);
-	const receivePlan = initial && state.rootFolderId ? await receiveOnly(plan, vault, copyDate) : undefined;
+	const receivePlan = (initial || state.pendingMerge) && state.rootFolderId
+		? await receiveOnly(plan, vault, copyDate, state, snapshot) : undefined;
 	return { state, snapshot, checkpoint, plan, receivePlan, remote, initial, returning: [...returning], resumePath };
 }
 
@@ -235,15 +236,20 @@ export async function approvedSync(options: SyncExecutorOptions) {
 			checkpoint.token = await drive.getStartPageToken();
 			if (!checkpoint.token) throw new Error('Missing Drive checkpoint.');
 			checkpoint.verified = true;
-		} else if (decision === 'create' || (decision === 'receive' && !initial)) {
+		} else if (decision === 'create') {
 			throw new Error('The sync target changed. Preview again.');
 		}
 		if (decision === 'receive') {
 			if (!current.receivePlan) throw new Error('Preview downloads again.');
 			state.pendingMerge = true;
+			checkpoint.dirty = true;
+			state.receiptPaths = [...new Set([
+				...(state.receiptPaths ?? []), ...Object.keys(current.snapshot.files), ...Object.keys(current.snapshot.folders),
+			])].filter(path => !state.base[path]);
 			current.plan = current.receivePlan;
 		} else if (state.pendingMerge) {
 			delete state.pendingMerge;
+			delete state.receiptPaths;
 			checkpoint.dirty = true;
 		}
 		return current;
