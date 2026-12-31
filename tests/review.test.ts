@@ -433,3 +433,28 @@ it('keeps unverified downloads outstanding until Drive supplies a matching check
 	expect(files.has('a')).toBe(false);
 	expect(await receive()).toMatchObject({ status: 'ok', downloads: 1, pendingMerge: true });
 });
+
+it('protects completed files when a parallel download is still in flight at unload', async () => {
+	const { run, drive, adapter } = setup({}, { first: 'done', slow: 'later' });
+	const stop = new AbortController();
+	let finish!: () => void;
+	const wait = new Promise<void>(resolve => { finish = resolve; });
+	drive.downloadFile.mockImplementation(async id => {
+		if (id === 'slow') await wait;
+		return bytes(id === 'slow' ? 'later' : 'done');
+	});
+	await expect(run({ signal: stop.signal, review: async () => 'receive', onProgress: p => {
+		if (p.phase === 'executing' && p.detail === 'first') {
+			stop.abort(new Error('unloaded'));
+			finish();
+		}
+	} })).rejects.toThrow('unloaded');
+	expect(await adapter.read('first')).toBe('done');
+	await adapter.remove('first');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	drive.downloadFile.mockClear();
+	expect(await run({ store, review: async () => 'receive' })).toMatchObject({ status: 'ok', downloads: 1 });
+	expect(drive.downloadFile).toHaveBeenCalledExactlyOnceWith('slow');
+	expect(await adapter.exists('first')).toBe(false);
+	expect(await adapter.read('slow')).toBe('later');
+});

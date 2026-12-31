@@ -132,6 +132,7 @@ The plugin connects only to Google OAuth and Google Drive. It sends credentials 
 
 - `local-state.json` stores the account identifier, sync target, paths, file metadata, last shared state, and checkpoint.
 - `local-cursor.json` records where to resume reading Drive changes for a specific index revision.
+- During receipt, `local-receipt.log` temporarily records each completed path, Drive ID and local modification time. The next saved index absorbs these entries without advancing an incomplete sync checkpoint.
 
 ## How sync works
 

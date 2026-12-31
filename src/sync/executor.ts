@@ -1,4 +1,4 @@
-import type { SyncAction, SyncResult } from '../types';
+import type { BaseEntry, SyncAction, SyncResult } from '../types';
 import { approvedSync, type SyncExecutorOptions } from './prepare';
 export type { SyncExecutorOptions } from './prepare';
 import { mapBySize, mapConcurrent } from '../utils/async';
@@ -62,6 +62,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
+	let received: ((entry: BaseEntry) => Promise<void>) | undefined;
 	if (state.pendingMerge) {
 		// 先落盘暂停标记和预留路径。即使下载期间卸载，下次也只复用内容校验通过的副本。
 		for (const act of actions) {
@@ -70,6 +71,8 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			(state.recoveryCopies ??= {})[id] = { path: act.copyPath, md5, modifiedTime };
 		}
 		await store.save(state, check);
+		if (actions.some(a => a.kind === 'download' || a.kind === 'localCreateFolder'))
+			received = await store.beginReceipt(state, check);
 		check();
 	}
 	const folderCreated = () => { result.folderCreates++; };
@@ -126,6 +129,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				md5: '',
 				remoteModifiedTime: modifiedTime,
 			};
+			if (act.kind === 'localCreateFolder') await received?.(state.base[act.path]!);
 		});
 	}
 	await mapConcurrent(byKind('remoteCreateFolder'), 4, (act) =>
@@ -178,13 +182,11 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			attempt(act, async () => {
 				await transfer.download(act.remote, act.isConfig);
 				result.downloads++;
+				await received?.(state.base[act.path]!);
 			}),
 	);
-	const conflicts = byKind('conflict');
-	// 后续恢复副本串行下载可能耗时较长，先保留已接收的原件，游标仍留在原处。
-	if (state.pendingMerge && conflicts.length && (result.downloads || result.folderCreates)) await store.save(state, check);
 	await mapBySize(
-		conflicts,
+		byKind('conflict'),
 		(a) => Math.max(a.local.size, a.remote.size),
 		// 不同目录的同名文件可能同时恢复到同一个本地目录。
 		state.pendingMerge ? 1 : 2,

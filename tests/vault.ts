@@ -41,6 +41,10 @@ export function createInMemoryEnv(initialFiles: Record<string, string>, initialF
 			const buf = new TextEncoder().encode(data).buffer;
 			files.set(p, { content: buf, mtime: Date.now() });
 		}),
+		append: vi.fn(async (p: string, data: string) => {
+			const previous = new TextDecoder().decode(files.get(p)?.content);
+			files.set(p, { content: new TextEncoder().encode(previous + data).buffer, mtime: Date.now() });
+		}),
 		writeBinary: vi.fn(async (p: string, data: ArrayBuffer, opts?: { mtime?: number }) => {
 			files.set(p, { content: data, mtime: opts?.mtime ?? Date.now() });
 		}),
