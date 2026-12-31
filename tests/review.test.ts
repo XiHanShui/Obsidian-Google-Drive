@@ -708,6 +708,72 @@ it('retains the previous checkpoint and completed transfers when saving the inde
 	expect(drive.updateFile).toHaveBeenCalledOnce();
 });
 
+it('keeps a removed folder missing if its creation acknowledgement is lost before a child download', async () => {
+	const { run, adapter, app, folders, drive } = setup({}, { child: 'new' });
+	drive.listSubtree.mockResolvedValue({
+		dir: { ...node('dir', ''), type: 'folder', md5: '' },
+		child: { ...node('child', 'new'), parentId: 'dir' },
+	});
+	const create = app.vault.createFolder.getMockImplementation()!;
+	app.vault.createFolder.mockImplementationOnce(async path => {
+		await create(path);
+		folders.delete(path);
+		throw new Error('write outcome unknown');
+	});
+	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial', pendingMerge: true });
+	expect(folders.has('dir')).toBe(false);
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	drive.downloadFile.mockClear();
+	expect(await run({ store, review: async () => 'receive' })).toMatchObject({ downloads: 0, folderCreates: 0, pendingMerge: true });
+	expect(folders.has('dir')).toBe(false);
+	expect(drive.downloadFile).not.toHaveBeenCalled();
+	expect(drive.uploadFile).not.toHaveBeenCalled();
+});
+
+it('retains confirmed writes when recording the completion fails and Drive renames the file', async () => {
+	const { run, adapter, drive, files } = setup({}, { note: 'new' });
+	const append = adapter.append.getMockImplementation()!;
+	adapter.append.mockImplementation(async (path, data) => {
+		if (files.has('note')) throw new Error('disk full');
+		await append(path, data);
+	});
+	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial', pendingMerge: true });
+	expect(await adapter.read('note')).toBe('new');
+	await adapter.remove('note');
+	adapter.append.mockImplementation(append);
+	drive.listSubtree.mockResolvedValue({ note: { ...node('renamed', 'new'), id: 'note' } });
+	drive.downloadFile.mockClear();
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ store, review: async () => 'receive', forceFullScan: true })).toMatchObject({ downloads: 0, pendingMerge: true });
+	expect(drive.downloadFile).not.toHaveBeenCalled();
+	expect(files.has('renamed')).toBe(false);
+});
+
+it('ignores a damaged completion naming another Drive file while retaining the uncertain path', async () => {
+	const { run, adapter, app, drive } = setup({}, { done: 'new', other: 'retry' });
+	const stop = new AbortController();
+	drive.downloadFile.mockImplementation(async id => {
+		if (id === 'other') throw new Error('offline');
+		return bytes('new');
+	});
+	const create = app.vault.createBinary.getMockImplementation()!;
+	app.vault.createBinary.mockImplementationOnce(async (...args) => {
+		const file = await create(...args);
+		stop.abort(new Error('unloaded'));
+		return file;
+	});
+	const append = adapter.append.getMockImplementation()!;
+	adapter.append.mockImplementation((path, data) => append(path, data.replace('"done","done"', '"done","other"')));
+	await expect(run({ review: async () => 'receive', signal: stop.signal })).rejects.toThrow('unloaded');
+	await adapter.remove('done');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	drive.downloadFile.mockResolvedValue(bytes('retry')).mockClear();
+	expect(await run({ store, review: async () => 'receive' })).toMatchObject({ downloads: 1, pendingMerge: true });
+	expect(drive.downloadFile).toHaveBeenCalledExactlyOnceWith('other');
+	expect(await adapter.exists('done')).toBe(false);
+	expect(await adapter.read('other')).toBe('retry');
+});
+
 it.each(['returned', 'lost response'])('preserves a deliberate deletion after unload as createBinary finishes (%s)', async outcome => {
 	const { run, adapter, app } = setup({}, { 'note.md': 'new' });
 	const stop = new AbortController();
@@ -727,9 +793,15 @@ it.each(['returned', 'lost response'])('preserves a deliberate deletion after un
 });
 
 it.each(['write', 'replace'])('keeps the receive-only checkpoint across interrupted retry %s', async stage => {
-	const { run, adapter, drive } = setup({ draft: 'mine' }, { b: 'theirs' });
-	drive.downloadFile.mockRejectedValueOnce(new Error('outage'));
-	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial', pendingMerge: true });
+	const { run, adapter, drive } = setup({ draft: 'mine' }, { b: 'theirs', saved: 'done' });
+	drive.downloadFile.mockImplementation(async id => {
+		if (id === 'b') throw new Error('outage');
+		return bytes('done');
+	});
+	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial', pendingMerge: true, downloads: 1 });
+	expect(await adapter.read('saved')).toBe('done');
+	await adapter.remove('saved');
+	drive.downloadFile.mockResolvedValue(bytes('theirs')).mockClear();
 	if (stage === 'write') {
 		const write = adapter.write.getMockImplementation()!;
 		adapter.write.mockImplementationOnce(async (path, text) => {
@@ -744,6 +816,8 @@ it.each(['write', 'replace'])('keeps the receive-only checkpoint across interrup
 	const store = new SyncStore(adapter as never, '.obsidian', 'test');
 	expect(await run({ store, allowInitial: false })).toMatchObject({ status: 'cancelled', pendingMerge: true });
 	expect(await run({ store, review: async () => 'receive' })).toMatchObject({ downloads: 1, pendingMerge: true });
+	expect(drive.downloadFile).toHaveBeenCalledExactlyOnceWith('b');
+	expect(await adapter.exists('saved')).toBe(false);
 	expect(drive.uploadFile).not.toHaveBeenCalled();
 });
 

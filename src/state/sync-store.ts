@@ -1,5 +1,6 @@
 import type { DataAdapter } from 'obsidian';
 import { createEmptySyncState, type BaseEntry, type SyncLogEntry, type SyncState } from '../types';
+import { replayReceipt, type ReceiptRecord } from '../sync/receive-only';
 import { normalizeVaultPath } from '../utils/path';
 
 const MAX_LOGS = 200;
@@ -45,23 +46,11 @@ function decode(state: DiskState, receipt?: string): SyncState {
 		(!state.rootFolderId && Object.keys(state.base).length)
 	)
 		throw new Error('Invalid sync index. Review the target before resetting it.');
-	if (receipt && state.revision) {
+	if (receipt) {
 		Object.setPrototypeOf(state.base, null);
-		const lines = receipt.split('\n');
-		// 只重放本次接收已写完的行，保留原游标。最后一行可能因进程退出而截断。
-		if (lines[0] === state.revision) {
-			for (const line of lines.slice(1, -1)) {
-				const record = JSON.parse(line) as [string] | [string, string, number];
-				const [path, id, mtime] = record;
-				// 仅写入了意向时，不能判断文件是否已创建后又被用户删除。留待双向预览处理。
-				if (record.length === 1 && typeof path === 'string') {
-					(state.receiptPaths ??= []).push(path);
-					continue;
-				}
-				if (typeof path !== 'string' || typeof id !== 'string' || typeof mtime !== 'number' || !Number.isFinite(mtime) ||
-					path in state.base) throw new Error('Invalid download record.');
-				state.base[path] = [id, mtime];
-			}
+		for (const [path, id, mtime] of replayReceipt(state, receipt)) {
+			if (path in state.base) throw new Error('Invalid download record.');
+			state.base[path] = [id, mtime];
 		}
 	}
 	for (const path in state.base) {
@@ -166,9 +155,7 @@ export class SyncStore {
 		await this.adapter.write(this.receiptPath, state.revision + '\n');
 		this.hasReceipt = true;
 		let pending = Promise.resolve();
-		return (entry: BaseEntry | string) => {
-			// 卸载时也要写完已完成的回执，避免重试恢复本地已删除的文件。
-			const record = typeof entry === 'string' ? [entry] : [entry.path, entry.id, entry.localMtime];
+		return (record: ReceiptRecord) => {
 			pending = pending.then(() => this.adapter.append(this.receiptPath, JSON.stringify(record) + '\n'));
 			return pending;
 		};

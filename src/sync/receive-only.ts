@@ -1,6 +1,8 @@
 import type { Vault } from 'obsidian';
-import type { LocalSnapshot, SyncPlan, SyncState } from '../types';
+import type { SyncStore } from '../state/sync-store';
+import type { LocalSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
 import { ancestorDirsOf } from '../utils/path';
+import type { LocalWrite } from './local';
 import { reserveRecoveryCopies, summarize } from './effects';
 
 export async function receiveOnly(
@@ -59,4 +61,66 @@ export function applyReceiptChoice(prepared: {
 		delete state.receiptPaths;
 	} else return;
 	checkpoint.dirty = true;
+}
+
+export async function receiptWriter(
+	state: SyncState, actions: SyncAction[], store: SyncStore, check: () => void, errors: string[],
+): Promise<LocalWrite | undefined> {
+	if (!state.pendingMerge) return;
+	const targets = new Map<string, string>();
+	for (const action of actions) {
+		if (action.kind === 'download' || action.kind === 'localCreateFolder') targets.set(action.path, action.remote.id);
+	}
+	if (!targets.size) return;
+	const append = await store.beginReceipt(state, check);
+	check();
+	return async (path, write) => {
+		// 只允许创建一次已批准的路径，子文件不能顺带重建已删除或结果不明的父目录。
+		const id = targets.get(path);
+		if (!id || state.base[path]) throw new Error('Local destination changed. Preview again.');
+		targets.delete(path);
+		check();
+		await append([path]);
+		check();
+		const result = await write().catch((error: unknown) => {
+			// 写入后抛错时，文件可能已被删除。最终快照也要保留这条意向。
+			(state.receiptPaths ??= []).push(path);
+			throw error;
+		});
+		// 卸载时也要写完回执。日志失败仍保留已确认的结果，但本轮不能推进游标。
+		await append([path, id, result?.mtime ?? 0]).catch(() => errors.push(path));
+		return result;
+	};
+}
+
+export type ReceiptRecord = [string] | [string, string, number];
+type ReceiptCheckpoint = Pick<SyncState, 'revision' | 'rootFolderId' | 'remoteNodes' | 'receiptPaths'>;
+
+function matchesPath(state: ReceiptCheckpoint, path: string, id: string) {
+	for (const part of path.split('/').reverse()) {
+		const node = state.remoteNodes[id];
+		if (!node || node.id !== id || node.trashed || node.name.normalize('NFC') !== part) return false;
+		id = node.parentId;
+	}
+	return id === state.rootFolderId;
+}
+
+export function* replayReceipt(state: ReceiptCheckpoint, receipt: string) {
+	const lines = receipt.split('\n');
+	if (!state.revision || lines[0] !== state.revision) return;
+	const started = new Set<string>();
+	// 尾行可能未落盘。只有意向与本次快照的完整路径都匹配才能建立共同基线。
+	for (const line of lines.slice(1, -1)) {
+		const record = JSON.parse(line) as ReceiptRecord;
+		if (!Array.isArray(record) || typeof record[0] !== 'string' || !record[0])
+			throw new Error('Invalid download record.');
+		const [path, id, mtime] = record;
+		if (record.length === 1) {
+			started.add(path);
+			(state.receiptPaths ??= []).push(path);
+		} else if (record.length === 3 && started.has(path) && typeof id === 'string' &&
+			typeof mtime === 'number' && Number.isFinite(mtime) && matchesPath(state, path, id)) {
+			yield record;
+		}
+	}
 }
