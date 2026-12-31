@@ -641,6 +641,8 @@ it('rechecks both sides after an interrupted conflict upload without creating an
 	expect((await store.load()).changesPageToken).toBe('');
 	const restart = new SyncStore(adapter as never, '.obsidian', 'test');
 	const retry = () => run({ store: restart, preview: true });
+	drive.updateFile.mockRejectedValueOnce(new Error('Still offline'));
+	expect(await retry()).toMatchObject({ status: 'partial', uploads: 0, downloads: 0 });
 	expect(await retry()).toMatchObject({ status: 'ok', uploads: 1, downloads: 0 });
 	expect(await retry()).toMatchObject({ status: 'ok', uploads: 0, downloads: 0 });
 	expect(drive.uploadFile).toHaveBeenCalledOnce();

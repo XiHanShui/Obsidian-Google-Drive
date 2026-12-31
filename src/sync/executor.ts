@@ -74,10 +74,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	// 预留冲突副本路径。写入后丢失响应时，仅复用重新校验过的同一版本。
 	let reserved = false;
 	for (const act of actions) {
-		if (act.kind !== 'conflict' || !act.copyPath || act.copyId) continue;
+		if (act.kind !== 'conflict' || !act.copyPath) continue;
 		const { id, md5, modifiedTime } = act.remote;
-		(state.recoveryCopies ??= {})[id] = { path: act.copyPath, md5, modifiedTime };
-		reserved = true;
+		(state.recoveryCopies ??= {})[id] = { path: act.copyPath, md5, modifiedTime, copyId: act.copyId };
+		if (!act.copyId) reserved = true;
 	}
 	if (reserved || state.pendingMerge) await store.save(state, check);
 	if (state.pendingMerge) {
