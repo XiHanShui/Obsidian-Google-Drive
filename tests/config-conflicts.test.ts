@@ -49,7 +49,7 @@ async function twoDevices() {
 		const { app, adapter } = createInMemoryEnv({ [path]: 'shared' }, ['.obsidian']);
 		const run = (options: Partial<SyncExecutorOptions> = {}) => runSync({
 			app: app as never, store: new SyncStore(adapter as never, '.obsidian', 'test'),
-			pluginId: 'test', drive: drive as never, accountId: 'account', settings: { ...DEFAULT_SETTINGS, syncConfigDir: true },
+			pluginId: 'test', drive: drive as never, auth: { getAccountId: async () => 'account' }, settings: { ...DEFAULT_SETTINGS, syncConfigDir: true },
 			...options,
 		});
 		return { run, adapter };

@@ -142,7 +142,7 @@ describe('runSync executor', () => {
 		const result = await runSync({
 			review: async () => 'sync',
 			app: env.app as never,
-			accountId:'account',
+			auth: { getAccountId: async () => 'account' },
 			pluginId: 'gdrive-vault-sync-xhs',
 			drive,
 			store,
@@ -212,7 +212,7 @@ describe('runSync executor', () => {
 		const confirmMassDelete = vi.fn(async () => false as const);
 		const result = await runSync({
 			app: env.app as never,
-			accountId:'account',
+			auth: { getAccountId: async () => 'account' },
 			pluginId: 'gdrive-vault-sync-xhs',
 			drive,
 			store,
@@ -272,7 +272,7 @@ describe('runSync executor', () => {
 
 		const result = await runSync({
 			app: env.app as never,
-			accountId:'account',
+			auth: { getAccountId: async () => 'account' },
 			pluginId: 'gdrive-vault-sync-xhs',
 			drive,
 			store,
@@ -382,7 +382,7 @@ describe('runSync executor', () => {
 		const result = await runSync({
 			review: async () => 'sync',
 			app: env.app as never,
-			accountId:'account',
+			auth: { getAccountId: async () => 'account' },
 			pluginId: 'gdrive-vault-sync-xhs',
 			drive,
 			store,
@@ -484,7 +484,7 @@ describe('runSync executor', () => {
 
 		const result = await runSync({
 			app: env.app as never,
-			accountId:'account',
+			auth: { getAccountId: async () => 'account' },
 			pluginId: 'gdrive-vault-sync-xhs',
 			drive,
 			store,

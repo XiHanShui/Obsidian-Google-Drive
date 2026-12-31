@@ -36,6 +36,7 @@ function host(files: Record<string, string> = {}) {
 	const driveIO: { method: string; sent: number; received: number }[] = [];
 	const details: Element[] = [];
 	const writes = new Map<string, string>();
+	let uploadedCopy: DriveApiFile | undefined;
 	const remote = { ...note, version: '1' };
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
@@ -206,7 +207,7 @@ function host(files: Record<string, string> = {}) {
 						}
 						return ok({ files: remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents") ? [remote]
 							: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
-					case '/drive/v3/files/copy': return ok({ id: 'copy', name: 'Demo', mimeType: 'application/vnd.google-apps.folder' });
+					case '/drive/v3/files/copy': return ok(uploadedCopy ?? { id: 'copy', name: 'Demo', mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/folder': return ok({ id: 'folder', name: drive.folderName, mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/note':
 						if (drive.inaccessible) return { status: 403, text: 'token=fixture' };
@@ -232,8 +233,10 @@ function host(files: Record<string, string> = {}) {
 				if (drive.failUpload) return { status: 403, text: 'Insufficient permissions' };
 				const name = metadata.name ?? remote.name;
 				writes.set(name, content);
-				return ok({ ...remote, id: metadata.id ?? remote.id, name, size: String(content.length),
-					md5Checksum: createHash('md5').update(content).digest('hex') });
+				const uploaded = { ...remote, id: metadata.id ?? remote.id, name, size: String(content.length),
+					md5Checksum: createHash('md5').update(content).digest('hex') };
+				if (metadata.id === 'copy') uploadedCopy = uploaded;
+				return ok(uploaded);
 			}
 			unexpected.push(method + ' ' + pathname);
 			return { status: 400, json: {} };

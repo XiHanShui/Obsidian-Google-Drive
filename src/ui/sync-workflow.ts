@@ -2,11 +2,12 @@ import { Notice } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
 import { AuthError } from '../drive/auth';
 import { GoogleDriveClient } from '../drive/client';
+import { approvedTool, type Tool } from '../sync/approval';
 import { preference } from '../sync/config-conflicts';
 import { runSync } from '../sync/executor';
 import type { EditTracking, SyncScheduler } from '../sync/scheduler';
 import type { SyncProgress, SyncResult } from '../types';
-import { showTool, type Tool } from './file-tools';
+import { showTool } from './file-tools';
 import { confirmRecovery } from './pause-modal';
 import { failureAdvice, failureSummary, receipt, savedCopies, showSyncResult } from './receipt';
 import { reviewSync } from './review-modal';
@@ -35,8 +36,8 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 	const resumeAutomatic = kind === 'resume';
 	const resumePath = kind === 'resume-path' ? request.path : undefined;
 	const paused = !!plugin.settings.automaticPause;
-	const preview = paused || !!resumePath || (request.kind === undefined && request.manual && request.preview);
-	const inspecting = tool || preview;
+	const preview = request.kind === undefined && request.manual && request.preview;
+	const inspecting = tool || paused || resumePath || preview;
 	const fileTool = !!onlyFile || (tool && tool.kind !== 'health');
 	plugin.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
 
@@ -75,23 +76,20 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 			plugin.setStatus('Drive: Setup required', 'idle');
 			return null;
 		}
-		const accountId = await plugin.auth.getAccountId(!!tool || !!onlyFile || resumeAutomatic);
-		signal.throwIfAborted();
 		const context = {
-			accountId, signal, app: plugin.app, pluginId: plugin.manifest.id,
+			auth: plugin.auth, signal, app: plugin.app, pluginId: plugin.manifest.id,
 			drive: new GoogleDriveClient(plugin.auth, signal),
 			store: plugin.store, settings: { ...plugin.settings },
 		};
 		if (resumePath)
 			context.settings.pausedPaths = context.settings.pausedPaths.filter(path => path !== resumePath);
 		if (tool) {
-			if (plugin.settings.automaticPause && tool.kind === 'recover') {
+			const approved = await approvedTool(context, tool, path => {
 				plugin.setStatus('Drive: Review', 'idle');
-				if (!await confirmRecovery(plugin.app, tool.path, signal)) return null;
-				signal.throwIfAborted();
-				if (await plugin.auth.getAccountId(true) !== accountId) throw new Error('Google account changed. Review again.');
-			}
-			const check = await showTool(context, tool, plugin.unloadSignal);
+				return confirmRecovery(plugin.app, path, signal);
+			});
+			if (!approved) return null;
+			const check = await showTool(approved, tool, plugin.unloadSignal);
 			signal.throwIfAborted();
 			if (check === 'incomplete') plugin.setStatus('Drive: Check incomplete', 'error');
 			else plugin.setStatus('Drive: Idle', 'idle');
@@ -114,8 +112,6 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 				if (!decision || signal.aborted) return false;
 				progressNotice = new Notice('Verifying approved changes…', 0);
 				plugin.setStatus('Drive: Verifying…', 'syncing');
-				if (await plugin.auth.getAccountId(true) !== accountId)
-					throw new Error('Google account changed. Preview again.');
 				return decision;
 			},
 		});

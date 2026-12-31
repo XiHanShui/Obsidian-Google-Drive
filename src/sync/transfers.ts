@@ -1,5 +1,5 @@
 import type { GoogleDriveClient } from '../drive/client';
-import type { LocalFileEntry, RemoteFileEntry, RemoteNode, SyncAction, SyncResult, SyncState } from '../types';
+import type { LocalFileEntry, RemoteFileEntry, RemoteNode, SyncAction, SyncState } from '../types';
 import { md5 } from '../utils/md5';
 import { baseNameOf, inferMimeType, parentPathOf } from '../utils/path';
 import { requireRoot } from './remote';
@@ -73,49 +73,15 @@ export function transfers(
 		state.remoteNodes[node.id] = node;
 	}
 
-	async function conflict(action: Extract<SyncAction, { kind: 'conflict' }>, result: SyncResult) {
-		const { local: file, remote, copyPath: path, reuse, copyId } = action;
-		if (file.isConfig || !path) throw new Error('Configuration conflict. Review both copies before syncing.');
-		const { content, hash, mtime } = reuse
-			? { content: await local.readLocalBinary(reuse, false), hash: remote.md5, mtime: Date.parse(remote.modifiedTime) || Date.now() }
-			: await fetchFile(remote);
-		if (reuse && md5(content) !== hash) throw new Error('Recovery copy changed. Preview again.');
-		if (verifyTarget) {
-			await verifyTarget(copyId ? undefined : path);
-			await local.verify(file.path);
-		}
-		if (copyId) {
-			await drive.requireUnchanged(state.remoteNodes[copyId]!);
-			return;
-		}
-		if (!reuse) result.downloads++;
-		if (state.base[path]) throw new Error('Conflict copy exists: ' + path);
-		const stat = reuse === path
-			? { mtime, size: content.byteLength }
-			: reuse ? await local.moveRecovery(reuse, path)
-				: await local.writeLocalBinary(path, content, mtime, false, true);
-		if (reuse && reuse !== path) {
-			result.moves++;
-			result.movedItems++;
-		}
-		if (reuse !== path) result.conflicts.push(path);
-		(state.recoveryCopies ??= {})[remote.id] = { path, md5: hash, modifiedTime: remote.modifiedTime };
+	async function create(path: string, content: ArrayBuffer, stat: { mtime: number; size: number }, hash: string) {
 		const parent = await ensureFolder(parentPathOf(path));
 		if (verifyTarget) await verifyTarget(path);
 		check();
-		const copy = await drive.uploadFile(
-			baseNameOf(path),
-			parent,
-			content,
-			inferMimeType(path),
-			stat.mtime,
-		);
-		rememberFile(state, path, copy, { ...stat, md5: hash });
-		state.remoteNodes[copy.id] = copy;
-		result.uploads++;
-		// 原件更新失败后，只能复用与该 Drive 版本匹配且两端仍可验证的副本。
-		state.recoveryCopies[remote.id]!.copyId = copy.id;
+		const node = await drive.uploadFile(baseNameOf(path), parent, content, inferMimeType(path), stat.mtime);
+		rememberFile(state, path, node, { ...stat, md5: hash });
+		state.remoteNodes[node.id] = node;
+		return node;
 	}
 
-	return { download, upload, conflict };
+	return { download, upload, fetchFile, create };
 }

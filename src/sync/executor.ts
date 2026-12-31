@@ -1,6 +1,6 @@
 import type { BaseEntry, SyncAction, SyncResult } from '../types';
-import { approvedSync, type SyncExecutorOptions } from './prepare';
-export type { SyncExecutorOptions } from './prepare';
+import { approvedSync, type SyncExecutorOptions } from './approval';
+export type { SyncExecutorOptions } from './approval';
 import { mapBySize, mapConcurrent } from '../utils/async';
 import { baseNameOf, parentPathOf } from '../utils/path';
 import { renameDirectory } from './directory-moves';
@@ -10,6 +10,7 @@ import { localFiles } from './local';
 import { requireRoot } from './remote';
 import { rememberFile, transfers } from './transfers';
 import { saveRecoveryCopy } from './recovery';
+import { checkpointCopies, syncConflict } from './conflict-copies';
 
 export async function runSync(options: SyncExecutorOptions): Promise<SyncResult> {
 	const started = Date.now();
@@ -69,15 +70,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
 	let received: ((entry: BaseEntry | string) => Promise<void>) | undefined;
-	// 预留冲突副本路径。写入后丢失响应时，仅复用重新校验过的同一版本。
-	let reserved = false;
-	for (const act of actions) {
-		if (act.kind !== 'conflict' || !act.copyPath) continue;
-		const { id, md5, modifiedTime } = act.remote;
-		(state.recoveryCopies ??= {})[id] = { path: act.copyPath, md5, modifiedTime, copyId: act.copyId };
-		if (!act.copyId) reserved = true;
-	}
-	if (reserved || state.pendingMerge) await store.save(state, check);
+	await checkpointCopies(state, actions, () => store.save(state, check));
 	if (state.pendingMerge) {
 		if (actions.some(a => a.kind === 'download' || a.kind === 'localCreateFolder'))
 			received = await store.beginReceipt(state, check);
@@ -201,19 +194,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		(a) => Math.max(a.local.size, a.remote.size),
 		// 不同目录的同名文件可能同时恢复到同一个本地目录。
 		state.pendingMerge ? 1 : 2,
-		(act) =>
-			attempt(act, async () => {
-				if (act.receive) {
-					const path = await saveRecoveryCopy(app, drive, act.remote, check, act.copyPath);
-					result.downloads++;
-					result.conflicts.push(path);
-					return;
-				}
-				await transfer.conflict(act, result);
-				await transfer.upload(act.local, act.remote.id);
-				result.uploads++;
-				if (state.recoveryCopies) delete state.recoveryCopies[act.remote.id];
-			}),
+		(act) => attempt(act, () => syncConflict(act, {
+			drive, state, local, transfer, verifyTarget: prepared.targetFile?.verifyTarget, result,
+			saveRecovery: (file, path) => saveRecoveryCopy(app, drive, file, check, path),
+		})),
 	);
 	await mapBySize(
 		[...byKind('uploadCreate'), ...byKind('uploadUpdate')],

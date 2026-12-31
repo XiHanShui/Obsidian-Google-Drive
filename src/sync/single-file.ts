@@ -5,10 +5,10 @@ import { md5 } from '../utils/md5';
 import { baseNameOf, isConfigPath, parentPathOf, syncFilter } from '../utils/path';
 import { reserveCopies } from './effects';
 import { buildSyncPlan } from './planner';
-import type { SyncExecutorOptions } from './prepare';
+import type { SyncContext } from './prepare';
 import { lookupTargetFile } from './target-file';
 
-export async function prepareFile(options: SyncExecutorOptions, state: SyncState, path: string, copyDate: Date) {
+export async function prepareFile(options: SyncContext, state: SyncState, path: string, copyDate: Date) {
 	const { vault } = options.app;
 	const { configDir } = vault;
 	const source = vault.getFileByPath(path);
