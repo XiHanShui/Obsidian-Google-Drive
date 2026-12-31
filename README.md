@@ -1,45 +1,133 @@
 # GDrive Vault Sync
 
-Two-way Google Drive sync for Obsidian notes and attachments. The plugin mirrors files in a dedicated Drive folder. Every sync can upload, download, rename and propagate deletions in both directions. Keep an independent backup.
+通过 Google Drive 在多台设备间双向同步 Obsidian 笔记和附件。云端保留原有的文件名和目录结构，可以直接在 Drive 中浏览。日常同步只传输有变化的文件。
 
-## Install and connect
+> [!IMPORTANT]
+> **删除也会同步到其他设备。** 首次使用前，请独立备份笔记库，并停用同一笔记库的其他同步插件。从其他插件迁移时，请在 Drive 中使用新的专用文件夹。
 
-1. Copy `main.js`, `manifest.json` and `styles.css` into `<Vault>/.obsidian/plugins/obsidian-gdrive-sync/`. Enable the plugin in **Settings → Community plugins**.
-2. In [Google Cloud Console](https://console.cloud.google.com/), enable the Google Drive API, configure the consent screen and create a **Desktop app** OAuth client. Add your test account if required. Google may expire refresh tokens for apps in testing.
-3. In the desktop plugin settings, enter the client ID and secret. Select **Sign in with Google**. The browser returns to a temporary listener on 127.0.0.1. Check the result in Obsidian.
-4. Choose a dedicated **Remote folder name**. The default is the vault name. An existing visible folder with that name at the Drive root may be adopted. Use the same name, Google account and OAuth client across devices.
-5. Back up the vault and run **Sync now** manually on one device. Wait for it to finish before adding another device. An unbound index cannot start automatically. The first sync merges the two file sets. It can reintroduce previously deleted files.
-6. For mobile, transfer **Export JSON** privately to **Import JSON** on your own device. Verify the target, especially if the local vault names differ. Never share the JSON or paste it into logs.
+## 安装插件
 
-Startup, focus, edit and polling triggers are off by default. Enable only the triggers you want. All run the same two-way sync. With edit sync enabled, the plugin compares events received during a run against the committed files. Unconfirmed edits schedule one follow-up check. The queue holds up to 512 paths and falls back to rehashing local files on overflow. Polling runs while the host permits timers.
+需要 Obsidian 1.6.6 或更高版本。建议先在桌面端完成授权和首次同步，再接入手机。
 
-## Upgrading and changing targets
+1. 如果下载的是 GitHub 源码，请先按下方的[源码构建](#源码构建)步骤生成 `main.js`。如果已有插件安装包，直接解压即可。
+2. 在笔记库中创建 `.obsidian/plugins/obsidian-gdrive-sync/` 目录，将以下三个文件直接放入该目录。
+   ```text
+   .obsidian/plugins/obsidian-gdrive-sync/
+   ├── main.js
+   ├── manifest.json
+   └── styles.css
+   ```
+3. 重新打开 Obsidian，进入 **设置 → 第三方插件**，启用 **GDrive Vault Sync**。
 
-- Disable any other sync plugin for this vault before enabling this one. Use a separate folder when migrating from another plugin.
-- The next full index write upgrades a bound v1 index to the compact v2 format. Older builds cannot read v2. Back up your vault and local plugin directory before upgrading. Avoid restoring stale sync state after other devices have made changes.
-- Upgrading from the original unbound index disables automatic triggers. An old index without a verified account binding is blocked. Verify the Google account and folder, select **Reset local index**, then run **Sync now**. Re-enable automatic triggers as desired.
-- If the bound folder is missing, restore it or restore access first. **Full rescan** refreshes Drive metadata and rehashes local files while preserving the baseline. It can propagate deletions.
-- To switch accounts, OAuth clients, scopes or folder names, verify the intended destination before resetting the local index. Changing scope clears the saved refresh token and requires signing in again. Resetting forgets the baseline and cursor. It does not delete vault or Drive files.
-- If the index cannot be read, sync stops. Inspect the local files and backup before resetting. Duplicate Drive names or file/folder path collisions must be resolved before syncing.
+## 连接 Google Drive
 
-## Data and privacy
+### 在第一台设备上授权
 
-- Google OAuth and Drive are the only external services. OAuth credentials are sent directly to Google. The plugin sends file contents, names, folder relationships, timestamps and a root folder marker to Drive. Files remain readable in Drive. There is no additional end-to-end encryption or telemetry.
-- The default `drive.file` scope is for app-managed items. Use a dedicated app-managed folder. Other items can be invisible to the plugin, including children of a folder being trashed. Do not mix unrelated files into that folder. Full `drive` access allows manually added items and can return metadata about unrelated changes. Only the selected subtree is retained in the sync index.
-- Credentials are stored in local plugin settings in plain text. Exported JSON includes the refresh token and client secret. Protect the clipboard, backups and any other tools syncing the vault.
-- `local-state.json` contains the account identifier, target, paths, file metadata, baseline and checkpoint. `local-cursor.json` holds a small checkpoint tied to a specific index revision. Both live in the plugin directory. This plugin excludes all community plugin folders, including itself, and does not transfer plugin code or plugin settings.
-- Configuration sync is optional and off by default. It includes selected Obsidian preferences, themes and snippets. Workspace files and the community plugin list are excluded. Resolve conflicting configuration files manually. Additional ignore rules use vault-relative paths and globs such as `private/**`.
+1. 打开 [Google Cloud 控制台](https://console.cloud.google.com/)，在项目中启用 **Google Drive API**，配置 OAuth 同意屏幕。如果应用处于测试状态，按需添加测试账号。测试状态下的刷新令牌可能过期。
+2. 创建类型为 **桌面应用（Desktop app）** 的 OAuth 客户端，将客户端 ID 和客户端密钥填入桌面端的插件设置。
+3. 在 **Drive access scope** 中选择权限范围。建议使用默认的 `drive.file`，两种权限的区别见[权限与隐私](#权限与隐私)。
+4. 点击 **Sign in with Google**，在浏览器中完成授权。浏览器会回到本机临时地址 `127.0.0.1`，请返回 Obsidian 查看授权结果。
+5. 设置 **Remote folder name**（云端文件夹名称）。留空时使用当前笔记库名称。如果 Drive 根目录下已有可见的同名文件夹，插件可能直接使用它。首次同步前请核对其中的内容。
+6. 手动点击 **Sync now**。首次同步会合并本地和云端的文件，某一端仍然存在的旧文件可能重新出现。等待同步完成后，再添加其他设备。
 
-## Safety and performance
+### 添加手机或另一台电脑
 
-- Local metadata and Drive checksums are compared with the last shared version. Divergent note edits keep the local version and save the remote version as a conflict copy. A change detected during transfer stops the affected operation. Review **View sync log** and retry. Concurrent changes cannot be ruled out between a final check and a write.
-- A missing item or access-loss event alone cannot authorize a local deletion. An explicit Drive trash change can propagate to descendants. Full scans check missing items against Drive. If an item was permanently deleted, moved outside the vault or became inaccessible, sync can stop. Check access and both copies before deciding whether to reset and merge.
-- A complete same-parent folder rename with unambiguous file matches can be applied as a single folder operation. The plugin checks the local directory and verifies the visible Drive subtree before a remote rename. Empty, ambiguous and mixed changes use individual operations. A newly discovered or hidden child can stop the rename. Check the sync log and resolve excluded children before retrying.
-- The default deletion threshold is 20 affected items, counting descendants before combining Drive trash calls. Set 0 to disable. Ignored children, changes to a visible remote subtree or failed preparatory operations block unsafe folder deletion. Local files follow Obsidian trash preferences. Empty directories are checked deepest first.
-- A warm idle poll normally makes one single-page Drive changes request and writes only a small cursor. Authentication, additional pages, full scans and writes require more requests. An idle check still scans local metadata. When the directory structure and cached Drive metadata agree, only changed files need a three-way comparison. Drive echoes matching the saved metadata do not force a full index write. A single note update checks the folder and file in parallel. Folder creation and small transfers share the same limit of four simultaneous tasks in separate phases. Completed operations are saved at the end of a run. Partial runs keep the previous cursor.
-- Large attachments are processed serially. Uploads above 5 MiB use 2 MiB chunks and resume from the last byte confirmed by Drive within the active session. The host still holds an entire file in memory. Interrupted sessions may restart on the next run.
-- Disabling the plugin stops scheduling, closes the sign-in listener and prevents subsequent operations. A request or write already sent to the host may complete.
+在新设备上安装插件，使用相同的 Google 账号、OAuth 客户端和云端文件夹名称。如果两台设备的本地笔记库名称不同，请显式填写相同的 **Remote folder name**。
 
-## Development
+可以在桌面端点击 **Export JSON**，通过私密渠道将凭据传到自己的设备，再点击 **Import JSON** 导入。核对目标文件夹后，在新设备上手动运行一次 **Sync now**。
 
-Use Node.js with npm. Run `npm install`, `npm run test`, `npm run lint` and `npm run build`. Tests use simulated Obsidian and Drive APIs. The 183-file regression in `tests/safety.test.ts` checks a ten-folder rename and all retained IDs. Before using important data, verify sign-in, sync and recovery in two disposable vaults.
+> [!WARNING]
+> 导出的 JSON 包含客户端密钥和刷新令牌。请勿将它放进笔记库、公开仓库、问题反馈或日志中。使用后请清理剪贴板中的凭据。
+
+## 日常使用
+
+所有自动同步选项默认关闭。每台设备都要先手动完成首次同步，之后可以按需开启以下选项。无论由哪种方式触发，同步都会处理两端的变更和删除。
+
+| 插件设置 | 作用 |
+| --- | --- |
+| **Sync on startup** | 启动 Obsidian 时同步 |
+| **Sync on window focus** | 切回 Obsidian 窗口时同步 |
+| **Auto sync after local edits** | 本地编辑停止一段时间后同步，默认等待 15 秒，可设为 3 至 300 秒 |
+| **Background poll interval (minutes)** | 每隔 1 至 120 分钟同步一次，设为 `0` 关闭。应用被系统挂起时，定时任务可能暂停 |
+
+### 选择同步内容
+
+- **笔记和附件**默认参与同步。要排除文件，请在 **Additional ignore patterns** 中每行填写一条相对于笔记库根目录的路径或通配规则。例如，`private/**` 排除该目录下的内容，`*.tmp` 排除根目录下的临时文件。
+- **Obsidian 配置**默认不同步。开启 **Sync Obsidian configuration directory** 后，只同步部分偏好设置、主题和 CSS 代码片段。工作区文件、第三方插件列表和所有第三方插件目录始终排除在外，包括本插件的代码、设置和凭据。
+
+## 冲突与删除保护
+
+| 遇到的情况 | 插件如何处理 |
+| --- | --- |
+| 两台设备都修改了同一篇笔记，内容不同 | 保留本地版本，把云端版本保存为冲突副本。可以设置 **Device label**，方便辨认副本 |
+| 一端删除文件，另一端离线修改了它 | 保留修改过的版本，并同步到另一端 |
+| 配置文件发生冲突 | 暂停处理该文件，等你手动核对两个版本 |
+| 删除整个文件夹 | 检查子项和未同步改动，按从深到浅的顺序清理本地空目录。本地普通文件按 Obsidian 的回收站设置处理 |
+| 云端文件突然不可见 | 仅凭文件缺失或访问权丢失不会删除本地副本。确认文件或其父目录已进入 Drive 回收站后，删除才会向本地传播 |
+
+**批量删除保护**默认在一次同步将删除至少 20 个文件或文件夹时要求确认。即使整个目录只需一次回收站操作，子项也会计入总数。可通过 **Bulk deletion guard threshold** 调整阈值，设为 `0` 会关闭保护。
+
+如果目录中存在被忽略的子项、云端目录在同步期间发生变化，或前置操作失败，插件会阻止有风险的目录删除。传输过程中检测到文件变化时，插件会停止对应操作。最后一次检查和写入之间仍可能发生并发编辑，请保留独立备份。
+
+## 常见问题与迁移
+
+出错时，先在插件设置中点击 **View log**，或从命令面板运行 **View sync log**。核对本地和云端文件后再重试。
+
+| 场景 | 建议操作 |
+| --- | --- |
+| 云端根目录丢失或无权访问 | 先恢复目录或访问权限。文件被永久删除、移出同步目录或无法访问时，同步可能暂停 |
+| 怀疑本地或云端索引过期 | 点击 **Full rescan**。插件会重新读取云端元数据、计算本地文件校验值，并保留上次同步的基线。**此操作会执行同步，也可能传播删除** |
+| Drive 中存在同名项目，或文件与文件夹路径冲突 | 先重命名冲突项，确保每个路径只对应一个文件或文件夹，再同步 |
+| 切换 Google 账号、OAuth 客户端、权限范围或云端文件夹 | 先核对新目标，再点击 **Reset local index**，最后手动执行 **Sync now**。更改权限范围会清除已保存的刷新令牌，需要重新登录 |
+| 本地索引损坏或无法读取 | 插件会停止同步。先检查两端文件和备份，确认目标后再决定是否重置索引 |
+
+**重置本地索引**会清除当前设备的目标绑定、上次同步的基线和增量游标，保留本地与云端文件。下次手动同步会重新合并两端内容，可能恢复之前删除的文件。
+
+### 从旧版本升级
+
+- 升级前备份笔记库和本地插件目录。已绑定账号的 v1 索引会在下次完整写入时自动升级为更紧凑的 v2 格式。旧版插件无法读取 v2 索引。其他设备已有新改动时，请勿恢复过期的同步状态。
+- 如果旧索引尚未绑定经过验证的账号，插件会关闭自动同步并阻止继续使用该索引。确认 Google 账号和文件夹无误后，重置本地索引，手动同步一次，再按需开启自动同步。
+
+## 权限与隐私
+
+| Google Drive 权限 | 适用场景 |
+| --- | --- |
+| `drive.file`（默认） | 适合由插件管理的专用目录。其他应用或用户手动加入的文件可能不可见，包括将被移入回收站的目录中的子项。请勿在该目录中混放其他资料 |
+| `drive` | 适合需要同步手动添加到 Drive 的文件的场景。权限覆盖整个 Drive，插件可能收到其他文件的变更元数据，但本地索引只保留所选目录及其子项 |
+
+插件只连接 Google OAuth 和 Google Drive。授权凭据直接发送给 Google。同步时会向 Drive 发送文件内容、文件名、目录关系、时间戳和根目录标记。文件在 Drive 中保持可读，插件不提供额外的端到端加密，也不收集遥测数据。
+
+凭据以明文保存在本地插件设置中。请妥善保护设备、备份和其他可能同步该目录的工具。以下两个文件仅供当前设备使用，均位于插件目录中。
+
+- `local-state.json` 保存账号标识、同步目标、路径、文件元数据、上次同步的基线和检查点。
+- `local-cursor.json` 保存与特定索引版本关联的增量游标，用于下次继续读取 Drive 变更。
+
+## 同步原理与性能
+
+- **增量检查**。插件比较本地文件、上次同步的共同版本和云端状态。目录结构与缓存的云端元数据一致时，只对变化的文件做三方比较。Drive 返回的变更若与已保存的元数据一致，插件会跳过完整索引写入。
+- **空闲轮询**。索引已建立、授权有效且变更只有一页时，通常只需一次 Drive 变更请求，并写入小型游标文件。本地仍会扫描文件元数据。刷新授权、分页、完整扫描和写入会产生额外请求。
+- **目录改名**。同一父目录下的完整文件夹改名，如果子文件能一一对应，可以合并为一次目录操作。云端改名前会复核本地目录和可见的云端子树。空目录、匹配不明确或同时有其他改动时，会逐项处理。新发现或隐藏的子项可能阻止改名，请查看日志后再试。
+- **并发与重试**。更新单篇笔记时，插件会并行校验根目录和目标文件。创建目录和传输小文件分阶段进行，每个阶段最多并行处理 4 项。每轮结束时记录已完成的操作，部分失败时保留原游标。
+- **同步期间的编辑**。开启编辑后自动同步时，插件会核对本轮收到的文件事件。尚未确认的编辑会触发一次后续检查。队列最多记录 512 条路径，超出后会重新计算本地文件校验值。
+- **大附件**。大文件逐个处理。超过 5 MiB 的文件按 2 MiB 分块上传，在当前会话内可从 Drive 确认的位置继续。应用仍需将整个文件读入内存。会话中断后，下次同步可能从头上传。
+- **停用插件**。插件会停止调度、关闭登录回调监听并阻止后续操作。已经发出的请求或已交给 Obsidian 的写入仍可能完成。
+
+## 源码构建
+
+安装 Node.js 和 npm 后，在项目根目录运行以下命令。
+
+```bash
+npm ci
+npm run build
+```
+
+构建完成后，项目根目录会生成 `main.js`。将它与 `manifest.json`、`styles.css` 一起复制到笔记库的插件目录，按[安装插件](#安装插件)中的步骤启用。
+
+开发时可以运行 `npm run dev` 监听源码变化。提交前可运行以下命令检查代码。
+
+```bash
+npm run test
+npm run lint
+```
+
+测试使用模拟的 Obsidian 和 Drive 接口。[目录改名回归测试](tests/safety.test.ts)覆盖 10 个目录、183 个文件的改名，并检查所有 ID 是否保留。用于重要笔记前，建议先用两个临时笔记库验证登录、双向同步、冲突处理和恢复流程。
