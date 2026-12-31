@@ -14,7 +14,7 @@ const buttons = new Map<string, () => Promise<void>>();
 const fileInput = { files: [] as File[], value: '' };
 const pasteInput = { value: '', type: '' };
 const values = new Map<string, string>();
-const fields = new Map<string, (value: string) => void>();
+const fields = new Map<string, (value: string | boolean) => void>();
 vi.mock('obsidian', () => ({
 	Plugin: class {
 		constructor(public app: App, public manifest: PluginManifest) {}
@@ -28,9 +28,10 @@ vi.mock('obsidian', () => ({
 		addRibbonIcon(_icon: string, _title: string, click: () => void) { ribbon = click; }
 		addSettingTab(tab: GDriveSettingTab) { settingsTab = tab; }
 	},
-	PluginSettingTab: class { constructor(public app: App) {} containerEl = { empty() {} }; },
+	PluginSettingTab: class { constructor(public app: App) {} containerEl = { empty() { buttons.clear(); fields.clear(); } }; },
 	Notice: class { constructor(text: string) { messages.push(text); } hide() {} },
 	Platform: { get isDesktopApp() { return true; } },
+	requireApiVersion: () => false,
 	requestUrl: vi.fn(),
 	Modal: class {
 		constructor(public app: App) {}
@@ -72,7 +73,7 @@ vi.mock('obsidian', () => ({
 		setButtonText(label: string) { return this.setName(label); }
 		setCta() { return this; }
 		setDisabled(value: boolean) { disabled.set(this.label, value); return this; }
-		onChange(handler: (value: string) => void) { fields.set(this.label, handler); }
+		onChange(handler: (value: string | boolean) => void) { fields.set(this.label, handler); }
 		onClick(handler: () => Promise<void>) { buttons.set(this.label, handler); return this; }
 	},
 }));
@@ -198,6 +199,7 @@ it('loads a Google file into the existing form without changing the active accou
 
 it('accepts pasted Google JSON from settings without saving the draft on dismissal', async () => {
 	openSettings();
+	await buttons.get('Connection')!();
 	await buttons.get('Import JSON')!();
 	expect(pasteInput.type).toBe('password');
 	pasteInput.value = desktopJson;
@@ -235,6 +237,7 @@ it('restores a plugin export on mobile but refuses desktop client files', async 
 
 it('ignores the result of a file read after the user cancels', async () => {
 	openSettings();
+	await buttons.get('Connection')!();
 	await buttons.get('Import JSON')!();
 	fileInput.files = [new File([desktopJson], 'credentials.json')];
 	const pending = buttons.get('Import')!();
@@ -249,6 +252,7 @@ it('keeps the signed-in account active while drafting a permission change from s
 	openSettings();
 	expect(fields.has('Refresh token')).toBe(false);
 	expect(fields.has('Client secret')).toBe(false);
+	await buttons.get('Connection')!();
 	await buttons.get('Reconnect Google Drive')!();
 	fields.get('Drive access scope')!('drive');
 	expect(messages.join(' ')).toMatch(/full access.*all files/i);
@@ -264,6 +268,7 @@ it('uses the same setup from the ribbon and settings and exports only complete p
 	plugin.onunload();
 	await plugin.onload();
 	openSettings();
+	await buttons.get('Connection')!();
 	expect(disabled.get('Export JSON')).toBe(true);
 	await buttons.get('Connect Google Drive')!();
 	expect(messages.filter(m => m === 'Connect Google Drive')).toHaveLength(2);
@@ -271,6 +276,7 @@ it('uses the same setup from the ribbon and settings and exports only complete p
 	await plugin.onload();
 	Object.assign(plugin.settings, { clientId: 'current', clientSecret: 'secret', refreshToken: 'saved' });
 	openSettings();
+	await buttons.get('Connection')!();
 	await buttons.get('Export JSON')!();
 	expect(messages.join(' ')).toMatch(/private/i);
 	expect(pasteInput.value).toBe('');
@@ -299,6 +305,7 @@ it('reopens setup on a failed token refresh without logging the authorization re
 it('describes only supported mobile input and never discloses malformed pasted JSON', async () => {
 	vi.spyOn(Platform, 'isDesktopApp', 'get').mockReturnValue(false);
 	openSettings();
+	await buttons.get('Connection')!();
 	await buttons.get('Import JSON')!();
 	for (const json of [desktopJson, 'malformed-private-json', '{}']) {
 		pasteInput.value = json;
@@ -322,6 +329,7 @@ function google(json: object) {
 it('verifies an imported account and only replaces the prior one after confirmation and successful save', async () => {
 	Object.assign(plugin.settings, original);
 	openSettings();
+	await buttons.get('Connection')!();
 	await buttons.get('Import JSON')!();
 	pasteInput.value = JSON.stringify(replacement);
 	await buttons.get('Import')!();
@@ -353,6 +361,7 @@ it('verifies an imported account and only replaces the prior one after confirmat
 it('preserves the old connection when cancelling a verified replacement', async () => {
 	Object.assign(plugin.settings, original);
 	openSettings();
+	await buttons.get('Connection')!();
 	await buttons.get('Import JSON')!();
 	pasteInput.value = JSON.stringify(replacement);
 	await buttons.get('Import')!();
@@ -368,6 +377,7 @@ it('preserves the old connection when cancelling a verified replacement', async 
 it('keeps sync out of a pending account save and blocks a second submission', async () => {
 	Object.assign(plugin.settings, original);
 	openSettings();
+	await buttons.get('Connection')!();
 	await buttons.get('Import JSON')!();
 	pasteInput.value = JSON.stringify(replacement);
 	await buttons.get('Import')!();
@@ -385,4 +395,60 @@ it('keeps sync out of a pending account save and blocks a second submission', as
 	finish();
 	await saving;
 	expect(plugin.settings).toMatchObject(replacement);
+});
+
+it.each([true, false])('keeps setup and grouped navigation compact on desktop = %s', async desktop => {
+	vi.spyOn(Platform, 'isDesktopApp', 'get').mockReturnValue(desktop);
+	const pausedPaths = Array.from({ length: 350 }, (_, n) => 'drafts/' + n + '.md');
+	vi.mocked(plugin.loadData).mockResolvedValue({ settingsVersion: 2, pausedPaths });
+	plugin.onunload();
+	await plugin.onload();
+	openSettings();
+	expect(buttons.has('Connect Google Drive')).toBe(true);
+	expect(buttons.has('Export JSON')).toBe(false);
+	expect(buttons.has('Reset local index')).toBe(false);
+	expect(fields.size).toBe(0);
+	expect(messages.join(' ')).not.toContain('drafts/');
+	await buttons.get('Paused paths')!();
+	expect(messages.join(' ')).toContain('drafts/349.md');
+	await buttons.get('Back to overview')!();
+	await buttons.get('Sync content')!();
+	expect(fields.has('Sync Markdown notes')).toBe(true);
+	expect(fields.has('Sync attachments and other files')).toBe(true);
+	expect(fields.has('Sync Obsidian configuration directory')).toBe(true);
+	await buttons.get('Back to overview')!();
+	await buttons.get('Maintenance')!();
+	expect(buttons.has('Reset local index')).toBe(true);
+	expect(buttons.has('Quick check')).toBe(true);
+	expect(requestUrl).not.toHaveBeenCalled();
+	expect(plugin.saveData).not.toHaveBeenCalled();
+});
+
+it('keeps the edit delay inactive until enabled and preserves independent triggers after reload', async () => {
+	const saved = {
+		settingsVersion: 2, autoSync: false, autoSyncDelaySec: 27, pollIntervalMin: 5, syncOnFocus: false, syncOnStartup: true,
+	};
+	vi.mocked(plugin.loadData).mockImplementation(async () => structuredClone(saved));
+	vi.mocked(plugin.saveData).mockImplementation(async data => { Object.assign(saved, data); });
+	const delay = 'Auto sync delay (seconds)';
+	const reload = async () => {
+		plugin.onunload();
+		await plugin.onload();
+		openSettings();
+		await buttons.get('Automatic triggers')!();
+	};
+	await reload();
+	expect(disabled.get(delay)).toBe(true);
+	expect(values.get(delay)).toBe('27');
+	const edit = 'Auto sync after local edits';
+	await fields.get(edit)!(true);
+	expect(disabled.get(delay)).toBe(false);
+	await fields.get(delay)!('30');
+	await fields.get(edit)!(false);
+	await reload();
+	expect(disabled.get(delay)).toBe(true);
+	expect(values.get(delay)).toBe('30');
+	expect(values.get('Sync on startup')).toBe(true);
+	expect(values.get('Sync on window focus')).toBe(false);
+	expect(values.get('Background poll interval (minutes)')).toBe('5');
 });

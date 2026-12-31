@@ -106,7 +106,8 @@ function host(files: Record<string, string> = {}) {
 			onunload() {}
 			unload() { this.onunload(); this.cleanup.forEach(clean => clean()); }
 		},
-		PluginSettingTab: class {},
+		requireApiVersion: () => true,
+		PluginSettingTab: class { containerEl = {}; update() {} },
 		Notice: class {
 			constructor(text: string) { messages.push(text); }
 			hide() {}
@@ -743,7 +744,8 @@ it('labels full rescan consistently and requires review from settings too', asyn
 	await adapter.write('note.md', 'changed');
 	const stop = await load();
 	expect(commandNames.get('full-rescan-sync')).toBe('Full rescan and sync');
-	await setting('Maintenance', 'Full rescan and sync');
+	await setting('Diagnostics, log and safeguards', 'Maintenance');
+	await setting('Index and rescan', 'Full rescan and sync');
 	expect(messages).toContain('Update on Drive · 1');
 	await select('Close preview');
 	expect(await adapter.read('note.md')).toBe('changed');
@@ -754,7 +756,8 @@ it('explains the consequences of resetting and keeps the original binding and cu
 	const { load, settings, setting, select, adapter, messages, snapshot, cursor, cursors } = upgrade(true);
 	settings.syncOnStartup = false;
 	const stop = await load();
-	await setting('Maintenance', 'Reset local index');
+	await setting('Diagnostics, log and safeguards', 'Maintenance');
+	await setting('Index and rescan', 'Reset local index');
 	expect(messages.join(' ')).toMatch(/binding.*baseline.*cursor.*keep.*files.*merge.*restore.*manual/i);
 	await select('Cancel');
 	expect(adapter.write).not.toHaveBeenCalled();
@@ -768,7 +771,8 @@ it('explains the consequences of resetting and keeps the original binding and cu
 it('keeps all files after a confirmed reset and blocks background requests until manual setup across reload', async () => {
 	const { load, settings, setting, select, adapter, listeners, messages, requests } = upgrade(true);
 	const stop = await load();
-	await setting('Maintenance', 'Reset local index');
+	await setting('Diagnostics, log and safeguards', 'Maintenance');
+	await setting('Index and rescan', 'Reset local index');
 	await select('Reset local index');
 	expect(messages.at(-1)).toMatch(/index reset/i);
 	expect(await adapter.exists(cursorPath)).toBe(false);
@@ -1133,6 +1137,7 @@ it('deep verification reads included notes and finds an equal-size edit with the
 	expect(await adapter.stat('1.md')).toEqual(stat);
 	await adapter.remove('2.md');
 	messages.length = 0;
+	await setting('Diagnostics, log and safeguards', 'Maintenance');
 	await setting('Diagnostics', 'Deep verification');
 	expect(messages.join(' ')).toMatch(/uploads · 1.*conflicts · 0.*deletions.*device · 0.*Drive · 1.*preview sync/i);
 	expect(await adapter.read('1.md')).toBe('xyz');
@@ -1146,7 +1151,10 @@ it('deep verification reads included notes and finds an equal-size edit with the
 it.each(['quick', 'deep'])('reports missing bindings without picking a Drive folder during a %s check', async mode => {
 	const { load, select, setting, adapter, requests, messages, driveIO } = host();
 	const stop = await load();
-	if (mode === 'quick') await setting('Diagnostics', 'Quick check');
+	if (mode === 'quick') {
+		await setting('Diagnostics, log and safeguards', 'Maintenance');
+		await setting('Diagnostics', 'Quick check');
+	}
 	else await select('deep-verify-sync');
 	expect(messages.join(' ')).toMatch(/unbound.*Demo.*preview sync/i);
 	expect(requests.filter(path => path.startsWith('/drive/'))).toEqual(['/drive/v3/about']);

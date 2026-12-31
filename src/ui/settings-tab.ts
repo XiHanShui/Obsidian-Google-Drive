@@ -12,7 +12,16 @@ import { pauseLabel } from './pause-modal';
 import { folderLink } from './review-modal';
 import { CredentialTransferModal, SyncLogModal } from './modals';
 
+type Page = 'Automatic triggers' | 'Sync content' | 'Paused paths' | 'Connection' | 'Maintenance';
+
 export class GDriveSettingTab extends PluginSettingTab {
+	private page?: Page;
+
+	hide() {
+		this.page = undefined;
+		super.hide();
+	}
+
 	constructor(
 		app: App,
 		private readonly plugin: GDriveVaultSyncPlugin,
@@ -38,6 +47,12 @@ export class GDriveSettingTab extends PluginSettingTab {
 		if (this.containerEl?.isConnected) this.redraw();
 	}
 
+	private navigate(page?: Page) {
+		this.page = page;
+		this.redraw();
+		this.containerEl.scrollTop = 0;
+	}
+
 	private redraw() {
 		if (requireApiVersion('1.13.0')) this.update();
 		else this.renderLegacy();
@@ -50,108 +65,104 @@ export class GDriveSettingTab extends PluginSettingTab {
 		const row = (name: string, desc: string, render: (setting: Setting) => void) => {
 			rows.push({ name, desc, render });
 		};
-		row('Sync status', '', (s) => {
-			s.addButton((b) => {
-				if (plugin.auth.hasCredentials()) b.setButtonText('Reconnect Google Drive');
-				else b.setButtonText('Connect Google Drive').setCta();
-				b.onClick(() => plugin.openSetup());
+		const connected = plugin.auth.hasCredentials();
+		if (!this.page) {
+			row('Sync status', '', s => {
+				if (!connected) s.addButton(b => b.setButtonText('Connect Google Drive').setCta().onClick(() => plugin.openSetup()));
+				void this.diagnostics(s).catch(() => s.setDesc('Cannot read the index. Review the target before resetting.'));
 			});
-			void this.diagnostics(s).catch(() =>
-				s.setDesc('Cannot read the index. Review the target before resetting.'),
-			);
-		});
-		if (plugin.auth.hasCredentials()) {
-			const pause = settings.automaticPause;
-			row('Automatic sync', pause ? pauseLabel(pause) : 'Pause on this device without changing triggers.', s => {
-				s.addButton(b => b.setButtonText(pause ? 'Review and resume' : 'Pause automatic sync').onClick(() => {
-					if (pause) void plugin.triggerSync({ manual: true, resumeAutomatic: true });
-					else plugin.openAutomaticSync();
-				}));
+			if (connected) {
+				row('Sync actions', 'Sync sends included files and paths to Google Drive. Edits and deletions apply on both sides.', s => {
+					s.addButton(b => b.setButtonText('Sync now').setCta().onClick(() => {
+						void plugin.triggerSync({ manual: true });
+					})).addButton(b => b.setButtonText('Preview sync').onClick(() => {
+						void plugin.triggerSync({ manual: true, preview: true });
+					}));
+				});
+				const pause = settings.automaticPause;
+				row('Automatic sync', pause ? pauseLabel(pause) : 'Pause on this device without changing triggers.', s => {
+					s.addButton(b => b.setButtonText(pause ? 'Review and resume' : 'Pause automatic sync').onClick(() => {
+						if (pause) void plugin.triggerSync({ manual: true, resumeAutomatic: true });
+						else plugin.openAutomaticSync();
+					}));
+				});
+			}
+			const section = (name: string, page: Page) => row(name, '', s => {
+				s.addButton(b => b.setButtonText(page).onClick(() => this.navigate(page)));
 			});
+			section('Startup, focus, edits and polling', 'Automatic triggers');
+			section('Notes, attachments and preferences', 'Sync content');
+			section(settings.pausedPaths.length + ' paused on this device', 'Paused paths');
+			section('Account, folder and credentials', 'Connection');
+			section('Diagnostics, log and safeguards', 'Maintenance');
+			return rows;
 		}
-		row(
-			'Sync actions',
-			'Sync sends notes, attachments and paths to Google Drive. Changes and deletions apply on both sides. Run the first sync manually.',
-			(s) => {
-				s.addButton((b) =>
-					b
-						.setButtonText('Sync now')
-						.setCta()
-						.onClick(() => {
-							void plugin.triggerSync({ manual: true });
+		row(this.page, '', s => {
+			s.addButton(b => b.setButtonText('Back to overview').onClick(() => this.navigate()));
+		});
+		if (this.page === 'Paused paths') {
+			if (!settings.pausedPaths.length) row('No paused paths', 'Pause a file from its Drive actions menu.', () => {});
+			for (const path of settings.pausedPaths) {
+				row('Paused on this device', path + ' · Renaming allows the new path to sync.', s => {
+					s.addButton(b => b.setButtonText('Resume').onClick(() => plugin.togglePaused(path)));
+				});
+			}
+			return rows;
+		}
+		if (this.page === 'Connection') {
+			row('Google Drive', 'Verify the account and permissions before saving changes.', s => {
+				s.addButton(b => b.setButtonText(connected ? 'Reconnect Google Drive' : 'Connect Google Drive').onClick(() => plugin.openSetup()));
+			});
+			row(
+				'Import or export credentials',
+				'Exported JSON contains the client secret and refresh token. Keep it private and outside your vault.',
+				(s) => {
+					s.addButton((b) =>
+						b
+							.setButtonText('Export JSON')
+							.setDisabled(!plugin.auth.hasCredentials())
+							.onClick(() => {
+								if (plugin.auth.hasCredentials())
+									new CredentialTransferModal(this.app, settings).open();
+							}),
+					).addButton((b) =>
+						b.setButtonText('Import JSON').onClick(() => {
+							plugin.openSetup(true);
 						}),
-				)
-					.addButton((b) =>
-						b.setButtonText('View log').onClick(() =>
-							new SyncLogModal(
-								this.app,
-								() => plugin.store.getLogs(),
-								() => plugin.store.clearLogs(),
-							).open(),
-						),
 					);
-			},
-		);
-		row('Review sync', 'Inspect both sides before making changes.', (s) => {
-			s.addButton(b => b.setButtonText('Preview sync').onClick(() => {
-				void plugin.triggerSync({ manual: true, preview: true });
-			}));
-		});
-		row('Diagnostics', 'Read only. Quick check skips file contents. Deep verification reads all included files and lists the Drive tree.', s => {
-			s.addButton(b => b.setButtonText('Quick check').onClick(() => {
-				void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'quick' } });
-			})).addButton(b => b.setButtonText('Deep verification').onClick(() => {
-				void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'deep' } });
-			}));
-		});
-		row(
-			'Import or export credentials',
-			'Exported JSON contains the client secret and refresh token. Keep it private and outside your vault.',
-			(s) => {
-				s.addButton((b) =>
-					b
-						.setButtonText('Export JSON')
-						.setDisabled(!plugin.auth.hasCredentials())
-						.onClick(() => {
-							if (plugin.auth.hasCredentials())
-								new CredentialTransferModal(this.app, settings).open();
-						}),
-				).addButton((b) =>
-					b.setButtonText('Import JSON').onClick(() => {
-						plugin.openSetup(true);
-					}),
-				);
-			},
-		);
-		row(
-			'Remote folder name',
-			'Defaults to this vault name. After switching targets, reset the local index and sync manually.',
-			(s) => {
-				s.addText((t) =>
-					t
-						.setPlaceholder(this.app.vault.getName())
-						.setValue(settings.remoteFolderName)
-						.onChange(async (value) => {
-							settings.remoteFolderName = value.trim();
-							await plugin.saveSettings();
-						}),
-				);
-			},
-		);
-		row(
-			'Device label',
-			'Optional label for conflict copies.',
-			(s) =>
-				void s.addText((t) =>
-					t
-						.setPlaceholder('Laptop')
-						.setValue(settings.deviceName)
-						.onChange(async (value) => {
-							settings.deviceName = value.trim();
-							await plugin.saveSettings();
-						}),
-				),
-		);
+				},
+			);
+			row(
+				'Remote folder name',
+				'Defaults to this vault name. After switching targets, reset the local index and sync manually.',
+				(s) => {
+					s.addText((t) =>
+						t
+							.setPlaceholder(this.app.vault.getName())
+							.setValue(settings.remoteFolderName)
+							.onChange(async (value) => {
+								settings.remoteFolderName = value.trim();
+								await plugin.saveSettings();
+							}),
+					);
+				},
+			);
+			row(
+				'Device label',
+				'Optional label for conflict copies.',
+				(s) =>
+					void s.addText((t) =>
+						t
+							.setPlaceholder('Laptop')
+							.setValue(settings.deviceName)
+							.onChange(async (value) => {
+								settings.deviceName = value.trim();
+								await plugin.saveSettings();
+							}),
+					),
+			);
+			return rows;
+		}
 		const toggle = (
 			name: string,
 			key: 'autoSync' | 'syncOnFocus' | 'syncOnStartup' | 'syncConfigDir' | 'syncNotes' | 'syncAttachments',
@@ -165,14 +176,11 @@ export class GDriveSettingTab extends PluginSettingTab {
 						t.setValue(settings[key]).onChange(async (value) => {
 							settings[key] = value;
 							await plugin.saveSettings();
-							if (key === 'syncConfigDir') this.redraw();
+							if (key === 'syncConfigDir' || key === 'autoSync') this.redraw();
 						}),
 					),
 			);
 		};
-		toggle('Sync on startup', 'syncOnStartup');
-		toggle('Sync on window focus', 'syncOnFocus');
-		toggle('Auto sync after local edits', 'autoSync');
 		const number = (
 			name: string,
 			desc: string,
@@ -185,6 +193,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 				desc,
 				(s) =>
 					void s.addText((t) => {
+						t.setDisabled(key === 'autoSyncDelaySec' && !settings.autoSync);
 						t.inputEl.type = 'number';
 						t.inputEl.min = String(min);
 						t.inputEl.max = String(max);
@@ -197,63 +206,79 @@ export class GDriveSettingTab extends PluginSettingTab {
 					}),
 			);
 		};
-		number(
-			'Auto sync delay (seconds)',
-			'Wait 3 to 300 seconds after editing.',
-			'autoSyncDelaySec',
-			3,
-			300,
-		);
-		number(
-			'Background poll interval (minutes)',
-			'Sync changes and deletions both ways every 1 to 120 minutes. Set 0 to disable.',
-			'pollIntervalMin',
-			0,
-			120,
-		);
-		toggle('Sync Markdown notes', 'syncNotes', 'Include .md files on this device.');
-		toggle('Sync attachments and other files', 'syncAttachments', 'Include images, PDFs, canvases and other non-Markdown files.');
-		toggle(
-			'Sync Obsidian configuration directory',
-			'syncConfigDir',
-			'Include selected settings, themes and snippets. Excludes all community plugin folders, credentials of this plugin and workspace files.',
-		);
-		if (settings.syncConfigDir) {
-			const groups: Record<ConfigGroup, string> = {
-				bookmarks: 'Bookmarks and starred items', hotkeys: 'Hotkeys',
-				appearance: 'Appearance settings', themes: 'Themes', snippets: 'CSS snippets',
-				preferences: 'App and core plugin preferences',
-			};
-			for (const key of Object.keys(groups) as ConfigGroup[]) {
-				row(groups[key], '', s => {
-					s.addToggle(t => t.setValue(settings.configGroups.includes(key)).onChange(async enabled => {
-						settings.configGroups = enabled
-							? [...settings.configGroups, key]
-							: settings.configGroups.filter(group => group !== key);
-						await plugin.saveSettings();
-					}));
-				});
-			}
+		if (this.page === 'Automatic triggers') {
+			toggle('Sync on startup', 'syncOnStartup');
+			toggle('Sync on window focus', 'syncOnFocus');
+			toggle('Auto sync after local edits', 'autoSync');
+			number(
+				'Auto sync delay (seconds)',
+				'Wait 3 to 300 seconds after editing.',
+				'autoSyncDelaySec',
+				3,
+				300,
+			);
+			number(
+				'Background poll interval (minutes)',
+				'Sync changes and deletions both ways every 1 to 120 minutes. Set 0 to disable.',
+				'pollIntervalMin',
+				0,
+				120,
+			);
+			return rows;
 		}
-		for (const path of settings.pausedPaths) {
-			row('Paused on this device', path + ' · Renaming allows the new path to sync.', s => {
-				s.addButton(b => b.setButtonText('Resume').onClick(() => plugin.togglePaused(path)));
-			});
-		}
-		row(
-			'Additional ignore patterns',
-			'Enter one vault-relative path or glob per line.',
-			(s) =>
-				void s.addTextArea((t) => {
-					t.inputEl.rows = 4;
-					t.setPlaceholder('private/**\n*.tmp')
-						.setValue(settings.ignorePatterns)
-						.onChange(async (value) => {
-							settings.ignorePatterns = value;
+		if (this.page === 'Sync content') {
+			toggle('Sync Markdown notes', 'syncNotes', 'Include .md files on this device.');
+			toggle('Sync attachments and other files', 'syncAttachments', 'Include images, PDFs, canvases and other non-Markdown files.');
+			toggle(
+				'Sync Obsidian configuration directory',
+				'syncConfigDir',
+				'Include selected settings, themes and snippets. Excludes all community plugin folders, credentials of this plugin and workspace files.',
+			);
+			if (settings.syncConfigDir) {
+				const groups: Record<ConfigGroup, string> = {
+					bookmarks: 'Bookmarks and starred items', hotkeys: 'Hotkeys',
+					appearance: 'Appearance settings', themes: 'Themes', snippets: 'CSS snippets',
+					preferences: 'App and core plugin preferences',
+				};
+				for (const key of Object.keys(groups) as ConfigGroup[]) {
+					row(groups[key], '', s => {
+						s.addToggle(t => t.setValue(settings.configGroups.includes(key)).onChange(async enabled => {
+							settings.configGroups = enabled
+								? [...settings.configGroups, key]
+								: settings.configGroups.filter(group => group !== key);
 							await plugin.saveSettings();
-						});
-				}),
-		);
+						}));
+					});
+				}
+			}
+			row(
+				'Additional ignore patterns',
+				'Enter one vault-relative path or glob per line.',
+				(s) =>
+					void s.addTextArea((t) => {
+						t.inputEl.rows = 4;
+						t.setPlaceholder('private/**\n*.tmp')
+							.setValue(settings.ignorePatterns)
+							.onChange(async (value) => {
+								settings.ignorePatterns = value;
+								await plugin.saveSettings();
+							});
+					}),
+			);
+			return rows;
+		}
+		row('Sync log', 'Review recent operations.', s => {
+			s.addButton(b => b.setButtonText('View log').onClick(() =>
+				new SyncLogModal(this.app, () => plugin.store.getLogs(), () => plugin.store.clearLogs()).open(),
+			));
+		});
+		row('Diagnostics', 'Read only. Quick check skips file contents. Deep verification reads all included files and lists the Drive tree.', s => {
+			s.addButton(b => b.setButtonText('Quick check').onClick(() => {
+				void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'quick' } });
+			})).addButton(b => b.setButtonText('Deep verification').onClick(() => {
+				void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'deep' } });
+			}));
+		});
 		number(
 			'Bulk deletion guard threshold',
 			'Confirm before deleting this many files and folders, including descendants. Set 0 to disable the count limit. Folder deletions always require confirmation.',
@@ -262,7 +287,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 			10000,
 		);
 		row(
-			'Maintenance',
+			'Index and rescan',
 			'Review a full sync, including deletions, or reset the index to set up this vault again.',
 			(s) => {
 				s.addButton(b => b.setButtonText('Full rescan and sync').onClick(() => {
