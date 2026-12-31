@@ -21,10 +21,11 @@ export async function receiveOnly(
 	const existed = (path: string) => seen.has(path) || !!state.base[path];
 	const outstanding = (path: string) => !existed(path) &&
 		!ancestorDirsOf(path).some(dir => existed(dir) && !local.folders[dir]);
+	const { copies, protectsOriginal } = await reserveRecoveryCopies(plan, vault, date, state);
 	const actions = plan.actions.filter(action => {
 		switch (action.kind) {
 			case 'download':
-				return !action.local && outstanding(action.path) && !state.recoveryCopies?.[action.remote.id];
+				return !action.local && outstanding(action.path) && !protectsOriginal(action.remote.id);
 			case 'localCreateFolder':
 				return outstanding(action.path);
 			case 'converge':
@@ -34,7 +35,7 @@ export async function receiveOnly(
 				return false;
 		}
 	});
-	for (const copy of await reserveRecoveryCopies(plan, vault, date)) actions.push(copy);
+	for (const copy of copies) actions.push(copy);
 	const deletePreview = { local: [], remote: [] };
 	return { actions, deletePreview, summary: summarize(actions, deletePreview, plan.actions.length - actions.length) };
 }

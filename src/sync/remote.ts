@@ -1,3 +1,4 @@
+import { refreshRecoveryEvidence } from './conflict-copies';
 import { sameRemote, type GoogleDriveClient } from '../drive/client';
 import {
 	applyChangesToNodes,
@@ -116,6 +117,7 @@ export async function fetchRemote(
 		state.target = target;
 		if (!state.rootFolderId) return { token: '', dirty: true, verified: false };
 	}
+	const previousNodes = state.remoteNodes;
 	const root = state.rootFolderId;
 	let token: string;
 	let dirty = force || !state.changesPageToken || !previous;
@@ -148,6 +150,7 @@ export async function fetchRemote(
 		await verifyMissing(drive, state, current, changes, filter);
 		state.remoteNodes = current;
 	}
+	refreshRecoveryEvidence(state, previousNodes);
 	if (!token || !root) throw new Error('Missing Drive checkpoint or root.');
 	return { token, dirty, verified, folderName };
 }
