@@ -40,8 +40,9 @@ export function transfers(
 		return { content, hash, mtime: Date.parse(remote.modifiedTime) || Date.now() };
 	}
 
-	async function download(remote: RemoteFileEntry, isConfig: boolean) {
+	async function download({ remote, isConfig, configResolution }: Extract<SyncAction, { kind: 'download' }>) {
 		const { content, hash, mtime } = await fetchFile(remote);
+		if (configResolution) await drive.requireUnchanged(state.remoteNodes[remote.id]!);
 		const stat = await local.writeLocalBinary(remote.path, content, mtime, isConfig);
 		rememberFile(state, remote.path, remote, { ...stat, md5: hash });
 	}
@@ -57,6 +58,7 @@ export function transfers(
 			if (verifyRoot) {
 				await Promise.all([requireRoot(drive, state.rootFolderId), drive.requireUnchanged(expected)]);
 			} else await drive.requireUnchanged(expected);
+			if (isConfig) await local.verify(path);
 		}
 		check();
 		const mime = inferMimeType(path);

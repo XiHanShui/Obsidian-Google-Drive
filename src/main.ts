@@ -1,3 +1,4 @@
+import { preference } from './sync/config-conflicts';
 import { Notice, Platform, Plugin } from 'obsidian';
 import { AuthError, GoogleAuthManager } from './drive/auth';
 import { GoogleDriveClient } from './drive/client';
@@ -440,6 +441,14 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. ${receipt(result)}. Check your vault or sync log.`,
 				8000,
 			);
+			return;
+		}
+
+		if (result.configConflicts?.length) {
+			const paths = result.configConflicts.map(preference);
+			const failed = result.errors.length ? ' · ' + result.errors.length + ' failed' : '';
+			this.setStatus('Drive: Review ' + paths[0] + failed, failed ? 'error' : 'conflict');
+			if (manual) new Notice(receipt(result) + failed + ' · Review ' + paths.join(', ') + ' in Preview sync.', 10000);
 			return;
 		}
 

@@ -97,6 +97,7 @@ export interface SyncTarget {
 }
 
 export interface SyncState {
+	configConflicts?: string[];
 	selection?: Pick<PluginSettings, 'syncNotes' | 'syncAttachments' | 'syncConfigDir' | 'configGroups' | 'ignorePatterns' | 'pausedPaths'>;
 	target?: SyncTarget;
 	pendingMerge?: boolean;
@@ -170,8 +171,8 @@ export type SyncAction =
 	| { kind: 'converge'; path: string; local: LocalFileEntry; remote: RemoteFileEntry }
 	| { kind: 'convergeFolder'; path: string; remote: RemoteFolderEntry }
 	| { kind: 'uploadCreate'; path: string; local: LocalFileEntry }
-	| { kind: 'uploadUpdate'; path: string; remote: RemoteFileEntry; fileId: string; local: LocalFileEntry }
-	| { kind: 'download'; path: string; local?: LocalFileEntry; remote: RemoteFileEntry; isConfig: boolean }
+	| { kind: 'uploadUpdate'; configResolution?: true; path: string; remote: RemoteFileEntry; fileId: string; local: LocalFileEntry }
+	| { kind: 'download'; configResolution?: true; path: string; local?: LocalFileEntry; remote: RemoteFileEntry; isConfig: boolean }
 	| { kind: 'conflict'; path: string; copyPath?: string; receive?: boolean; reuse?: string; copyId?: string; local: LocalFileEntry; remote: RemoteFileEntry }
 	| { kind: 'localMove'; fromPath: string; toPath: string; remote: RemoteFileEntry; isConfig: boolean }
 	| { kind: 'remoteMove'; fileId: string; fromPath: string; toPath: string; local: LocalFileEntry }
@@ -210,6 +211,7 @@ export interface SyncProgress {
 }
 
 export interface SyncResult {
+	configConflicts?: string[];
 	pendingMerge?: boolean;
 	skipped: number;
 	status: 'ok' | 'paused' | 'cancelled' | 'partial' | 'error';
