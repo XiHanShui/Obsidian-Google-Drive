@@ -5,7 +5,8 @@ import type { SyncStore } from '../state/sync-store';
 import type { PluginSettings, SyncPlan, SyncProgress, SyncState } from '../types';
 import { ancestorDirsOf, isConfigPath, syncFilter } from '../utils/path';
 import { foldDirectoryMove } from './directory-moves';
-import { receiveOnly, reserveCopies } from './effects';
+import { reserveCopies } from './effects';
+import { applyReceiptChoice, receiveOnly } from './receive-only';
 import { buildSyncPlan } from './planner';
 import { changedFiles } from './incremental';
 import { fetchRemote, remoteTree, requireRoot, syncTarget } from './remote';
@@ -273,19 +274,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 		} else if (decision === 'create') {
 			throw new Error('The sync target changed. Preview again.');
 		}
-		if (decision === 'receive') {
-			if (!current.receivePlan) throw new Error('Preview downloads again.');
-			state.pendingMerge = true;
-			checkpoint.dirty = true;
-			state.receiptPaths = [...new Set([
-				...(state.receiptPaths ?? []), ...Object.keys(current.snapshot.files), ...Object.keys(current.snapshot.folders),
-			])].filter(path => !state.base[path]);
-			current.plan = current.receivePlan;
-		} else if (state.pendingMerge) {
-			delete state.pendingMerge;
-			delete state.receiptPaths;
-			checkpoint.dirty = true;
-		}
+		applyReceiptChoice(current, decision === 'receive');
 		if (typeof decision === 'object') current.plan = resolveConfig(current.plan, decision.config);
 		return current;
 	}

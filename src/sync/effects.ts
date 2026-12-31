@@ -1,7 +1,7 @@
 import type { Vault } from 'obsidian';
-import type { LocalSnapshot, RemoteSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
+import type { RemoteSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
 import { md5 } from '../utils/md5';
-import { ancestorDirsOf, baseNameOf, recoveryPath, numberedRecoveryPath, RECOVERY_DIR } from '../utils/path';
+import { baseNameOf, recoveryPath, numberedRecoveryPath, RECOVERY_DIR } from '../utils/path';
 
 export function conflictEffect(action: Extract<SyncAction, { kind: 'conflict' }>) {
 	if (!action.copyPath) return { mode: 'config', items: 0, uploads: 0, downloads: 0, moves: 0 };
@@ -106,32 +106,10 @@ export async function reserveCopies(
 	plan.summary = summarize(plan.actions, plan.deletePreview);
 }
 
-export async function receiveOnly(
-	plan: SyncPlan, vault: Vault, date: Date, state: SyncState, local: LocalSnapshot,
-): Promise<SyncPlan> {
-	// 冲突和本地草稿没有共同基线，也要记住它们曾在本机存在。
-	const seen = new Set(state.receiptPaths);
-	const existed = (path: string) => seen.has(path) || !!state.base[path];
-	const missing = (path: string) => !existed(path) &&
-		!ancestorDirsOf(path).some(dir => existed(dir) && !local.folders[dir]);
+export async function reserveRecoveryCopies(plan: SyncPlan, vault: Vault, date: Date): Promise<SyncAction[]> {
 	const actions: SyncAction[] = [];
 	const reserved = new Set<string>();
-	const conflicts = sortedConflicts(plan);
-	for (const action of plan.actions) {
-		switch (action.kind) {
-			case 'download':
-				if (!action.local && missing(action.path) && !state.recoveryCopies?.[action.remote.id]) actions.push(action);
-				break;
-			case 'localCreateFolder':
-				if (missing(action.path)) actions.push(action);
-				break;
-			case 'converge':
-			case 'convergeFolder':
-				actions.push(action);
-				break;
-		}
-	}
-	for (const action of conflicts) {
+	for (const action of sortedConflicts(plan)) {
 		if (action.reuse) continue;
 		const preferred = recoveryPath(action.path, date);
 		let path = preferred;
@@ -141,6 +119,5 @@ export async function receiveOnly(
 		reserved.add(path);
 		actions.push({ ...action, copyPath: path, receive: true });
 	}
-	const deletePreview = { local: [], remote: [] };
-	return { actions, deletePreview, summary: summarize(actions, deletePreview, plan.actions.length - actions.length) };
+	return actions;
 }
