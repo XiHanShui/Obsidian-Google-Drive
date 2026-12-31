@@ -11,7 +11,7 @@ import { GDriveSettingTab } from './ui/settings-tab';
 import { registerTools } from './ui/file-tools';
 import { normalizeVaultPath } from './utils/path';
 import { AutomaticSyncModal, pauseLabel } from './ui/pause-modal';
-import { SyncScheduler } from './sync/scheduler';
+import { type EditTracking, SyncScheduler } from './sync/scheduler';
 
 export default class GDriveVaultSyncPlugin extends Plugin {
 	settings: PluginSettings = { ...DEFAULT_SETTINGS };
@@ -59,7 +59,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			if (!this.disposed) new Notice('Could not reset the index. Check local storage and try again.');
 		} finally {
 			this.active = undefined;
-			if (!this.disposed) this.scheduler?.finish();
+			if (!this.disposed) this.scheduler?.onIdle();
 		}
 	}
 
@@ -166,7 +166,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			this.auth.clearCachedAccessToken();
 		} finally {
 			this.savingConnection = false;
-			if (!this.disposed) this.scheduler?.finish();
+			if (!this.disposed) this.scheduler?.onIdle();
 		}
 		this.updateConnectionStatus();
 		this.settingsTab.redrawIfOpen();
@@ -235,7 +235,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			return false;
 		} finally {
 			this.pendingSettings--;
-			if (!this.disposed && !this.isBusy) this.scheduler?.finish();
+			if (!this.disposed && !this.isBusy) this.scheduler?.onIdle();
 		}
 	}
 
@@ -284,13 +284,15 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		const controller = new AbortController();
 		this.active = controller;
 		try {
-			return await runWorkflow(request, {
+			const execute = (tracking?: EditTracking) => runWorkflow(request, {
+				tracking,
 				plugin: this,
 				scheduler: this.scheduler,
 				signal: controller.signal,
 				redraw: () => this.settingsTab.redrawIfOpen(),
 				persistPause: automaticPause => this.persistSettings(() => ({ automaticPause })),
 			});
+			return await (this.scheduler?.withSync(request, controller.signal, execute) ?? execute());
 		} finally {
 			this.active = undefined;
 		}

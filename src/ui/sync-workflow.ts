@@ -4,7 +4,7 @@ import { AuthError } from '../drive/auth';
 import { GoogleDriveClient } from '../drive/client';
 import { preference } from '../sync/config-conflicts';
 import { runSync } from '../sync/executor';
-import type { SyncScheduler } from '../sync/scheduler';
+import type { EditTracking, SyncScheduler } from '../sync/scheduler';
 import type { SyncProgress, SyncResult } from '../types';
 import { showTool, type Tool } from './file-tools';
 import { confirmRecovery } from './pause-modal';
@@ -21,6 +21,7 @@ export type SyncRequest =
 interface WorkflowContext {
 	plugin: GDriveVaultSyncPlugin;
 	scheduler?: SyncScheduler;
+	tracking?: EditTracking;
 	signal: AbortSignal;
 	redraw: () => void;
 	persistPause: (value: 'manual' | null) => Promise<void>;
@@ -33,12 +34,10 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 	const onlyFile = kind === 'file' ? request.path : undefined;
 	const resumeAutomatic = kind === 'resume';
 	const resumePath = kind === 'resume-path' ? request.path : undefined;
-	const dirtyPaths = tool || onlyFile ? undefined : scheduler?.begin();
 	const paused = !!plugin.settings.automaticPause;
 	const preview = paused || !!resumePath || (request.kind === undefined && request.manual && request.preview);
 	const inspecting = tool || preview;
 	const fileTool = !!onlyFile || (tool && tool.kind !== 'health');
-	let closedPreview = false;
 	plugin.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
 
 	let progressNotice = manual ? new Notice(inspecting ? 'Checking Google Drive…' : 'Syncing with Google Drive...', 0) : null;
@@ -99,22 +98,19 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 			return null;
 		}
 		const result = await runSync({
-			...context, dirtyPaths, loaded,
-			reviewChanges: () => scheduler?.reviewChanges() ?? null,
+			...context, ...workflow.tracking, loaded,
 			allowInitial: manual && !resumeAutomatic,
 			resumeAutomatic,
 			pauseRequested: () => !paused && !!plugin.settings.automaticPause,
 			preview,
 			resumePath,
 			onlyFile,
-			onCommitted: (base) => scheduler?.reconcile(base),
 			forceFullScan: request.kind === undefined && manual && request.forceFullScan,
 			onProgress: handleProgress,
 			review: async (data) => {
 				hideProgress();
 				plugin.setStatus('Drive: Review', 'idle');
 				const decision = await reviewSync(plugin, data, signal, context.settings, resumeAutomatic);
-				closedPreview = !decision;
 				if (!decision || signal.aborted) return false;
 				progressNotice = new Notice('Verifying approved changes…', 0);
 				plugin.setStatus('Drive: Verifying…', 'syncing');
@@ -181,6 +177,5 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 	} finally {
 		signal.removeEventListener('abort', hideProgress);
 		hideProgress();
-		if (!plugin.unloadSignal.aborted) scheduler?.finish(!signal.aborted, closedPreview);
 	}
 }

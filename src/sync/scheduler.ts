@@ -1,21 +1,24 @@
 import type GDriveVaultSyncPlugin from '../main';
-import type { SyncState } from '../types';
+import type { SyncResult, SyncState } from '../types';
+import type { SyncRequest } from '../ui/sync-workflow';
+import type { SyncExecutorOptions } from './executor';
 import { md5 } from '../utils/md5';
 import { normalizeVaultPath, syncFilter } from '../utils/path';
+
+export type EditTracking = Pick<SyncExecutorOptions, 'dirtyPaths' | 'reviewChanges' | 'onCommitted'>;
+
+type ExecuteSync = (tracking: EditTracking) => Promise<SyncResult | null>;
 
 const MAX_PENDING = 512;
 
 export class SyncScheduler {
 	private editTimer?: number;
 	private editDeadline?: number;
-	private inFlightDeadline?: number;
 	private pollTimer?: number;
 	private pauseTimer?: number;
 	private pending = new Set<string>();
 	private overflow = false;
 	private verified = false;
-	private reviewing = false;
-	private inFlight?: Set<string> | null;
 	private lastFocus = 0;
 	private filter!: ReturnType<typeof syncFilter>;
 
@@ -88,30 +91,57 @@ export class SyncScheduler {
 		this.pauseTimer = window.setTimeout(() => this.updatePause(), remaining <= 0 ? 1000 : Math.min(remaining, 60000));
 	}
 
-	begin() {
-		window.clearTimeout(this.editTimer);
-		this.inFlightDeadline = this.editDeadline;
-		this.editDeadline = undefined;
-		const dirty = this.overflow ? null : this.pending;
-		this.pending = new Set();
-		this.overflow = false;
-		this.inFlight = dirty;
-		this.reviewing = false;
-		return dirty;
+	async withSync(request: SyncRequest, signal: AbortSignal, execute: ExecuteSync) {
+		const lifetime = this.plugin.unloadSignal;
+		try {
+			if (request.kind === 'file' || request.kind === 'tool') return await execute({});
+			return await this.syncVault(signal, execute);
+		} finally {
+			if (!lifetime.aborted) this.onIdle();
+		}
 	}
 
-	// 审阅期间的新事件仍留在待处理队列，不改变原有调度和失败恢复。
-	reviewChanges() {
-		this.reviewing = true;
-		// 重启后的首次确认补查离线编辑，空闲轮询仍按元数据增量扫描。
-		if (!this.verified || !this.inFlight || this.overflow) return null;
-		return new Set([...this.inFlight, ...this.pending]);
+	private async syncVault(signal: AbortSignal, execute: ExecuteSync) {
+		window.clearTimeout(this.editTimer);
+		let deadline = this.editDeadline;
+		this.editDeadline = undefined;
+		const dirtyPaths = this.overflow ? null : this.pending;
+		this.pending = new Set();
+		this.overflow = false;
+		let reviewed = false;
+		let committed = false;
+		let result: SyncResult | null = null;
+		try {
+			result = await execute({
+				dirtyPaths,
+				reviewChanges: () => {
+					// 复核会覆盖此前的编辑。保留原截止时间供关闭预览时恢复，失败本身不触发重试。
+					reviewed = true;
+					deadline ??= this.editDeadline;
+					this.editDeadline = undefined;
+					// 重启后的首次确认补查离线编辑，空闲轮询仍按元数据增量扫描。
+					if (!this.verified || !dirtyPaths || this.overflow) return null;
+					return new Set([...dirtyPaths, ...this.pending]);
+				},
+				onCommitted: async base => {
+					committed = true;
+					this.verified ||= reviewed || dirtyPaths === null;
+					await this.reconcile(base);
+				},
+			});
+			return result;
+		} finally {
+			if (!committed && !this.plugin.unloadSignal.aborted) {
+				if (!dirtyPaths) this.overflow = true;
+				else for (const path of dirtyPaths) this.track(path);
+				const dismissed = result?.status === 'cancelled' && !result.pendingMerge;
+				if ((signal.aborted || dismissed) && deadline !== undefined) this.editDeadline = deadline;
+			}
+		}
 	}
 
 	// 写入触发的事件也会进入队列。只消除与已提交结果完全一致的事件。
-	async reconcile(base: SyncState['base']) {
-		this.verified ||= this.reviewing || this.inFlight === null;
-		this.inFlight = undefined;
+	private async reconcile(base: SyncState['base']) {
 		if (this.overflow) return;
 		const vault = this.plugin.app.vault;
 		for (const path of [...this.pending]) {
@@ -139,16 +169,11 @@ export class SyncScheduler {
 		}
 	}
 
-	finish(schedule = true, closedPreview = false) {
-		if (closedPreview && this.inFlightDeadline !== undefined) this.editDeadline = this.inFlightDeadline;
-		this.inFlightDeadline = undefined;
-		// 未提交的编辑在下次同步时仍要核对，不因失败自动无限重试。
-		if (this.inFlight === null) this.overflow = true;
-		for (const path of this.inFlight ?? []) this.track(path);
-		this.inFlight = undefined;
-		if (schedule && !this.plugin.settings.automaticPause && this.editDeadline !== undefined && (this.pending.size || this.overflow))
+	onIdle() {
+		if (this.plugin.settings.autoSync && !this.plugin.settings.automaticPause &&
+			this.editDeadline !== undefined && (this.pending.size || this.overflow))
 			this.schedule(this.editDeadline);
-		else this.editDeadline = undefined;
+		else this.clearDeadline();
 	}
 
 	private track(path: string) {
@@ -157,14 +182,12 @@ export class SyncScheduler {
 	}
 
 	private clearDeadline() {
-		this.inFlightDeadline = undefined;
 		this.editDeadline = undefined;
 		window.clearTimeout(this.editTimer);
 	}
 
 	stop() {
 		this.clearDeadline();
-		this.inFlight = undefined;
 		this.pending.clear();
 		this.overflow = false;
 		window.clearTimeout(this.pauseTimer);
