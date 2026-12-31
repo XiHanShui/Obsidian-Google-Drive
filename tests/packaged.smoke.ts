@@ -226,6 +226,22 @@ it('counts identical files separately from affected paths and transfers nothing'
 	stop();
 });
 
+it('stops a one-click ribbon upload if the cached Google account changed after startup', async () => {
+	const { load, adapter, select, drive, uploads, account, messages } = upgrade(true);
+	drive.allowUpload = true;
+	const stop = await load();
+	const cursor = await adapter.read(cursorPath);
+	const before = await adapter.read(statePath);
+	await adapter.write('note.md', 'private edit');
+	account.permissionId = 'another-account';
+	await select('Sync vault with Google Drive');
+	expect(uploads).toEqual([]);
+	expect(messages.at(-1)).toMatch(/account changed/i);
+	expect(await adapter.read(statePath)).toBe(before);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	stop();
+});
+
 it('invalidates approval if the signed-in account changed during preview', async () => {
 	const { load, select, adapter, messages, requests, account } = host();
 	const stop = await load();
@@ -372,6 +388,52 @@ it('stops when the app marker and the folder name resolve to different destinati
 	await select('sync-now');
 	expect(messages.join(' ')).toMatch(/multiple Drive folders.*rename/i);
 	expect(drive.created).toEqual([]);
+	expect(await adapter.exists(statePath)).toBe(false);
+	stop();
+});
+
+it('never looks up a replacement when the saved binding vanishes during review', async () => {
+	const { load, select, settings, adapter, messages, requests, uploads } = upgrade(true);
+	settings.syncOnStartup = false;
+	const stop = await load();
+	await adapter.write('note.md', 'new');
+	await select('preview-sync');
+	await adapter.remove(statePath);
+	requests.length = 0;
+	await select('Sync now');
+	expect(requests).not.toContain('/drive/v3/files');
+	expect(messages.at(-1)).toMatch(/check your account and folder/i);
+	expect(uploads).toEqual([]);
+	expect(await adapter.exists(statePath)).toBe(false);
+	stop();
+});
+
+it('keeps approval for unchanged downloads when only a skipped local draft is edited', async () => {
+	const { load, select, adapter, uploads, messages } = host({ 'draft.md': 'draft' });
+	const stop = await load();
+	await select('preview-sync');
+	await select('Receive only');
+	await adapter.write('draft.md', 'still private');
+	await select('Confirm downloads');
+	expect(await adapter.exists('note.md')).toBe(true);
+	expect(await adapter.read('note.md')).toBe('abc');
+	expect(await adapter.read('draft.md')).toBe('still private');
+	expect(uploads).toEqual([]);
+	expect(messages.at(-1)).toMatch(/↑0 ↓1.*1 skipped.*Automatic sync paused/i);
+	stop();
+});
+
+it('stops first receipt when the reviewed folder disappears instead of offering to create another', async () => {
+	const { load, select, drive, messages, adapter, uploads } = host({ 'draft.md': 'keep' });
+	const stop = await load();
+	await select('preview-sync');
+	await select('Receive only');
+	drive.tagged = false;
+	await select('Confirm downloads');
+	expect(messages.at(-1)).toMatch(/check your account and folder/i);
+	expect(drive.created).toEqual([]);
+	expect(uploads).toEqual([]);
+	expect(await adapter.exists('note.md')).toBe(false);
 	expect(await adapter.exists(statePath)).toBe(false);
 	stop();
 });

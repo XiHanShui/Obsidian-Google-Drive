@@ -3,10 +3,10 @@ import type { GoogleDriveClient } from '../drive/client';
 import type { RemoteFileEntry } from '../types';
 import { md5 } from '../utils/md5';
 import { RECOVERY_DIR, recoveryPath, numberedRecoveryPath, syncFilter } from '../utils/path';
-import type { SyncExecutorOptions } from './prepare';
+import type { SyncContext } from './prepare';
 import { lookupTargetFile } from './target-file';
 
-export async function cloudFile(options: SyncExecutorOptions, path: string) {
+export async function cloudFile(options: SyncContext, path: string) {
 	const { app, store, settings, pluginId } = options;
 	const filter = syncFilter(app.vault.configDir, pluginId, { ...settings, pausedPaths: [] });
 	if (!filter(path, 'file')) throw new Error('This file is excluded from sync.');
@@ -22,7 +22,7 @@ async function readCopy(drive: GoogleDriveClient, remote: RemoteFileEntry) {
 	return data;
 }
 
-export async function readCurrentCopy(options: SyncExecutorOptions, remote: RemoteFileEntry & { version?: string }) {
+export async function readCurrentCopy(options: SyncContext, remote: RemoteFileEntry & { version?: string }) {
 	const data = await readCopy(options.drive, remote);
 	const current = await cloudFile(options, remote.path);
 	if (!remote.modifiedTime || remote.version !== current.version || current.id !== remote.id || current.parentId !== remote.parentId ||

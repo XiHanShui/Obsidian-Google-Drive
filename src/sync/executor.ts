@@ -1,6 +1,6 @@
 import type { BaseEntry, SyncAction, SyncResult } from '../types';
-import { approvedSync, type SyncExecutorOptions } from './prepare';
-export type { SyncExecutorOptions } from './prepare';
+import { approvedSync, type SyncExecutorOptions } from './approval';
+export type { SyncExecutorOptions } from './approval';
 import { mapBySize, mapConcurrent } from '../utils/async';
 import { baseNameOf, parentPathOf } from '../utils/path';
 import { renameDirectory } from './directory-moves';

@@ -4,12 +4,11 @@ import type GDriveVaultSyncPlugin from '../main';
 import { DriveApiError } from '../drive/client';
 import { matchesTarget, syncTarget, SyncCheckError } from '../sync/remote';
 import { checkHealth } from '../sync/health';
-import type { SyncExecutorOptions } from '../sync/prepare';
+import type { Tool } from '../sync/approval';
+import type { SyncContext } from '../sync/prepare';
 import { cloudFile, readCurrentCopy, writeRecoveryCopy } from '../sync/recovery';
 import { normalizeVaultPath, syncFilter } from '../utils/path';
 import { folderLink } from './review-modal';
-
-export type Tool = { kind: 'health'; mode: 'quick' | 'deep' } | { kind: 'view' | 'recover' | 'open'; path: string };
 
 class ReportModal extends ScopedModal {
 	actions = new Map<string, () => void>();
@@ -44,7 +43,7 @@ async function openCopy(app: App, path: string, original?: string) {
 	}
 }
 
-export async function showTool(options: SyncExecutorOptions, tool: Tool, unload: AbortSignal) {
+export async function showTool(options: SyncContext, tool: Tool, unload: AbortSignal) {
 	const { app, signal } = options;
 	const check = () => signal?.throwIfAborted();
 	if (tool.kind === 'health') {

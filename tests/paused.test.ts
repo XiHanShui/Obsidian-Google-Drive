@@ -52,7 +52,7 @@ async function pair() {
 		const { app, adapter, files } = createInMemoryEnv(local, []);
 		async function sync(settings: Partial<PluginSettings> = {}, opts: Partial<SyncExecutorOptions> = {}) {
 			const result = await runSync({
-				app: app as never, accountId: 'account', pluginId: 'test', drive: drive as never,
+				app: app as never, auth: { getAccountId: async () => 'account' }, pluginId: 'test', drive: drive as never,
 				store: new SyncStore(adapter as never, '.obsidian', 'test'),
 				settings: { ...DEFAULT_SETTINGS, ...settings }, allowInitial: true, review: async () => 'sync', ...opts,
 			});
