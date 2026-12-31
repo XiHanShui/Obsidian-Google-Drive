@@ -76,6 +76,7 @@ export interface BaseEntry {
 }
 
 export interface RemoteNode {
+	version?: string;
 	id: string;
 	name: string;
 	parentId: string;

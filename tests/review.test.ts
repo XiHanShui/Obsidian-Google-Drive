@@ -35,6 +35,7 @@ function setup(local: Record<string, string> = {}, cloud: Record<string, string>
 		verifyFolderExists: vi.fn(async () => true),
 		getStartPageToken: vi.fn(async () => 'old'),
 		listChanges: vi.fn(async () => ({ changes: [], newStartPageToken: 'new' })),
+		listChildren: vi.fn(async () => Object.entries(cloud).map(([n, v]) => node(n, v))),
 		listSubtree: vi.fn(async () => Object.fromEntries(Object.entries(cloud).map(([n, v]) => [n, node(n, v)]))),
 		downloadFile: vi.fn(async (id: string) => bytes(cloud[id]!)),
 		requireUnchanged: vi.fn(async () => undefined),

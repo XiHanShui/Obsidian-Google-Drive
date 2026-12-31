@@ -259,6 +259,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		const { signal } = controller;
 		const dirtyPaths = opts.tool || opts.onlyFile ? undefined : this.scheduler?.begin();
 		const inspecting = opts.tool || opts.preview;
+		const fileTool = opts.tool && opts.tool.kind !== 'health';
 		let closedPreview = false;
 		this.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
 
@@ -281,7 +282,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				this.setStatus('Drive: Setup required', 'idle');
 				return null;
 			}
-			const accountId = await this.auth.getAccountId();
+			const accountId = await this.auth.getAccountId(fileTool);
 			signal.throwIfAborted();
 			const context = {
 				accountId, signal, app: this.app, pluginId: this.manifest.id,
@@ -335,7 +336,9 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				if (!this.disposed) this.setStatus('GDrive: Cancelled', 'idle');
 				return null;
 			}
-			const message = err instanceof Error ? err.message : String(err);
+			const message = fileTool
+				? 'Unable to verify or open this copy. Check access and preview vault sync to review the account and file path.'
+				: err instanceof Error ? err.message : String(err);
 			this.store.log('error', `Sync failed: ${message}`);
 			this.setStatus('GDrive: Sync error', 'error');
 
