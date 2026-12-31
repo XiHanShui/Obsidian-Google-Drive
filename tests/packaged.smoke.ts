@@ -40,7 +40,7 @@ function host(files: Record<string, string> = {}) {
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
 	const drive = {
-		allowUpload: false, failUpload: false, tagged: true, byName: [] as string[], empty: false,
+		badListing: false, failedPath: '', moreChanges: false, allowUpload: false, failUpload: false, tagged: true, byName: [] as string[], empty: false,
 		folderName: 'Renamed library', created: [] as string[],
 		emptyFolder: false, onDownload: () => {}, inaccessible: false,
 	};
@@ -153,6 +153,8 @@ function host(files: Record<string, string> = {}) {
 				drive.created.push(name);
 				return ok({ id });
 			}
+			if (pathname === drive.failedPath)
+				return { status: pathname.endsWith('/changes') ? 410 : 403, text: 'token=fixture' };
 			if (tree.items.length && pathname.startsWith('/drive/v3/files')) {
 				const query = searchParams.get('q') ?? '';
 				if (query.includes('in parents') && !query.includes('appProperties'))
@@ -174,6 +176,7 @@ function host(files: Record<string, string> = {}) {
 					case '/drive/v3/about': return ok({ user: account });
 					case '/drive/v3/files/generateIds': return ok({ ids: ['copy'] });
 					case '/drive/v3/files':
+						if (drive.badListing) return { status: 200, get json() { throw new SyntaxError('Invalid response token=fixture'); } };
 						if (searchParams.get('q')?.includes('appProperties')) return ok({ files: drive.tagged ? [{ id: 'folder' }] : [] });
 						if (searchParams.get('q')?.includes("'root' in parents")) return ok({ files: drive.byName.map(id => ({ id })) });
 						if (drive.empty) return ok({ files: [] });
@@ -194,6 +197,8 @@ function host(files: Record<string, string> = {}) {
 					case '/drive/v3/changes/startPageToken': return ok({ startPageToken: 'initial' });
 					case '/drive/v3/changes':
 						cursors.push(searchParams.get('pageToken')!);
+						if (drive.moreChanges && searchParams.get('pageToken') === 'current') return ok({ nextPageToken: 'second-page' });
+						if (!searchParams.get('fields')?.includes('changes(')) return ok({ newStartPageToken: 'next' });
 						return ok({ changes: tree.changes, newStartPageToken: 'next' });
 				}
 			}
@@ -221,7 +226,7 @@ function host(files: Record<string, string> = {}) {
 			return obsidian;
 		},
 		window: { setInterval, clearInterval, setTimeout, clearTimeout },
-		Date, document: { visibilityState: 'visible' }, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController,
+		Date, Error, document: { visibilityState: 'visible' }, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController,
 	});
 	const flush = () => vi.advanceTimersByTimeAsync(0);
 	async function load() {
@@ -229,7 +234,7 @@ function host(files: Record<string, string> = {}) {
 		const plugin = new module.exports.default(app as unknown as App, manifest);
 		await plugin.onload();
 		await flush();
-		for (const id of ['preview-sync', 'check-sync-health', 'sync-now', 'full-rescan-sync', 'open-sync-log'])
+		for (const id of ['preview-sync', 'check-sync-health', 'deep-verify-sync', 'sync-now', 'full-rescan-sync', 'open-sync-log'])
 			expect(commands.has(id), id).toBe(true);
 		for (const name of ['file-menu', 'focus', 'visibilitychange', 'create', 'modify', 'delete', 'rename'])
 			expect(listeners.has(name), name).toBe(true);
@@ -1093,6 +1098,140 @@ it('finishes only in-flight operations on automatic pause, saving progress for a
 	await select('Sync and resume');
 	expect(tree.trash).toEqual(['id0', 'id1', 'id2', 'id3', 'id4', 'id5', 'id6']);
 	unload();
+});
+
+it('runs a read-only quick diagnostic for 337 unchanged notes without reading content or listing the tree', async () => {
+	const { select, messages, stop, driveIO, vault, adapter, requests } = await trackedNotes();
+	const saved = await adapter.read(statePath);
+	await select('check-sync-health');
+	expect(vault.readBinary.mock.calls.length).toBe(0);
+	expect(adapter.readBinary).not.toHaveBeenCalled();
+	expect(requests).toEqual(['/drive/v3/about', '/drive/v3/files/folder', '/drive/v3/changes']);
+	expect(driveIO.every(io => io.method === 'GET' && !io.sent)).toBe(true);
+	expect(driveIO.reduce((sum, io) => sum + io.received, 0)).toBe(151);
+	expect(await adapter.read(statePath)).toBe(saved);
+	expect(await adapter.exists(cursorPath)).toBe(false);
+	const report = messages.join(' ');
+	expect(report).toMatch(/account.*account.*Renamed library/i);
+	expect(report).toMatch(/index.*337.*cursor accepted/i);
+	expect(report).toMatch(/duplicate.*not checked.*pending.*not checked/i);
+	stop();
+});
+
+it('deep verification reads included notes and finds an equal-size edit with the original timestamp', async () => {
+	const { select, setting, messages, stop, driveIO, vault, adapter, requests } = await trackedNotes();
+	const saved = await adapter.read(statePath);
+	await select('deep-verify-sync');
+	expect(vault.readBinary.mock.calls.length).toBe(337);
+	expect(requests).toEqual(['/drive/v3/about', '/drive/v3/files/folder', '/drive/v3/changes/startPageToken',
+		'/drive/v3/files', '/drive/v3/changes']);
+	expect(driveIO.every(io => io.method === 'GET' && !io.sent)).toBe(true);
+	expect(driveIO.reduce((sum, io) => sum + io.received, 0)).toBe(59619);
+	expect(messages.join(' ')).toMatch(/no duplicate.*uploads · 0/i);
+	const stat = await adapter.stat('1.md');
+	await adapter.write('1.md', 'xyz');
+	expect(await adapter.stat('1.md')).toEqual(stat);
+	await adapter.remove('2.md');
+	messages.length = 0;
+	await setting('Diagnostics', 'Deep verification');
+	expect(messages.join(' ')).toMatch(/uploads · 1.*conflicts · 0.*deletions.*device · 0.*Drive · 1.*preview sync/i);
+	expect(await adapter.read('1.md')).toBe('xyz');
+	expect(await adapter.exists('2.md')).toBe(false);
+	expect(await adapter.read(statePath)).toBe(saved);
+	expect(await adapter.exists(cursorPath)).toBe(false);
+	expect(driveIO.every(io => io.method === 'GET')).toBe(true);
+	stop();
+});
+
+it.each(['quick', 'deep'])('reports missing bindings without picking a Drive folder during a %s check', async mode => {
+	const { load, select, setting, adapter, requests, messages, driveIO } = host();
+	const stop = await load();
+	if (mode === 'quick') await setting('Diagnostics', 'Quick check');
+	else await select('deep-verify-sync');
+	expect(messages.join(' ')).toMatch(/unbound.*Demo.*preview sync/i);
+	expect(requests.filter(path => path.startsWith('/drive/'))).toEqual(['/drive/v3/about']);
+	expect(driveIO.every(io => io.method === 'GET')).toBe(true);
+	expect(await adapter.exists(statePath)).toBe(false);
+	stop();
+});
+
+it.each(['check-sync-health', 'deep-verify-sync'])('keeps a rejected cursor and warns during %s', async command => {
+	const { load, settings, select, messages, drive, cursor, adapter } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.failedPath = '/drive/v3/changes';
+	const stop = await load();
+	await select(command);
+	expect(messages.join(' ')).toMatch(/check incomplete.*cursor.*Full rescan and sync.*apply/i);
+	expect(messages.join(' ')).not.toMatch(/fixture|cursor accepted/);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	stop();
+});
+
+it.each([
+	['check-sync-health', '/drive/v3/files/folder'],
+	['deep-verify-sync', '/drive/v3/files/folder'],
+	['deep-verify-sync', '/drive/v3/files'],
+])('reports blocked checks without exposing the failed response for %s on %s', async (command, path) => {
+	const { load, settings, select, messages, drive, cursor, snapshot, adapter } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.failedPath = path;
+	const stop = await load();
+	await select(command);
+	const report = messages.join(' ');
+	expect(report).toMatch(/check incomplete.*access.*retry/i);
+	expect(report).not.toMatch(/fixture|no duplicate|conflicts · 0|deletions · 0|Sync health/);
+	expect(await adapter.read(statePath)).toBe(snapshot);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	stop();
+});
+
+it('reports duplicate Drive paths before attempting to count conflicts or deletions', async () => {
+	const { load, settings, select, messages, tree, cursor, snapshot, adapter } = upgrade(true);
+	settings.syncOnStartup = false;
+	tree.items.push(note, { ...note, id: 'other' });
+	const stop = await load();
+	await select('deep-verify-sync');
+	const report = messages.join(' ');
+	expect(report).toMatch(/check incomplete.*duplicate.*note.md.*conflicts.*deletions.*unknown/i);
+	expect(await adapter.read(statePath)).toBe(snapshot);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	stop();
+});
+
+it('keeps an unreadable local index intact without exposing the malformed data', async () => {
+	const { load, settings, select, messages, adapter, requests } = upgrade(true);
+	settings.syncOnStartup = false;
+	await adapter.write(statePath, 'malformed fixture data');
+	const stop = await load();
+	await select('check-sync-health');
+	expect(messages.join(' ')).toMatch(/check incomplete.*read.*index/i);
+	expect(messages.join(' ')).not.toMatch(/fixture|index readable/i);
+	expect(requests).not.toContain('/drive/v3/files/folder');
+	expect(await adapter.read(statePath)).toBe('malformed fixture data');
+	stop();
+});
+
+it('checks cursor acceptance without replaying a backlog of Drive changes', async () => {
+	const { load, settings, select, messages, drive, cursors, adapter, cursor } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.moreChanges = true;
+	const stop = await load();
+	await select('check-sync-health');
+	expect(cursors).toEqual(['current']);
+	expect(messages.join(' ')).toMatch(/cursor accepted/i);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	stop();
+});
+
+it('does not show raw parsing errors after a malformed Drive listing', async () => {
+	const { load, settings, select, messages, drive } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.badListing = true;
+	const stop = await load();
+	await select('deep-verify-sync');
+	expect(messages.join(' ')).toMatch(/check incomplete.*access.*retry/i);
+	expect(messages.join(' ')).not.toMatch(/fixture|no duplicate/i);
+	stop();
 });
 
 it('requires approval for a recovery write during an automatic pause while leaving read-only checks available', async () => {

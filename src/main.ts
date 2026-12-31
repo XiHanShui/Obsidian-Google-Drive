@@ -328,7 +328,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				this.setStatus('Drive: Setup required', 'idle');
 				return null;
 			}
-			const accountId = await this.auth.getAccountId(fileTool || opts.resumeAutomatic);
+			const accountId = await this.auth.getAccountId(!!opts.tool || !!opts.onlyFile || opts.resumeAutomatic);
 			signal.throwIfAborted();
 			const context = {
 				accountId, signal, app: this.app, pluginId: this.manifest.id,
