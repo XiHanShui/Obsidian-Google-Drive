@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -23,10 +24,13 @@ function host(files: Record<string, string> = {}) {
 	const commands = new Map<string, () => void>();
 	const listeners = new Map<string, (event?: { path: string }) => void>();
 	const buttons = new Map<string, () => void>();
+	let dismiss: () => void;
 	const messages: string[] = [];
 	const cursors: string[] = [];
 	const unexpected: string[] = [];
 	const requests: string[] = [];
+	const uploads: string[] = [];
+	const drive = { allowUpload: false, failUpload: false };
 	const settings = {
 		settingsVersion: 2, clientId: 'demo', clientSecret: 'sample', refreshToken: 'fixture',
 		remoteFolderName: 'Demo', oauthScope: 'drive.file', ignorePatterns: 'private.md',
@@ -83,7 +87,7 @@ function host(files: Record<string, string> = {}) {
 			setTitle(title: string) { messages.push(title); }
 			onOpen() {}
 			onClose() {}
-			open() { buttons.clear(); this.onOpen(); }
+			open() { buttons.clear(); dismiss = () => this.close(); this.onOpen(); }
 			close() { buttons.clear(); this.onClose(); }
 		},
 		Setting: class {
@@ -91,6 +95,7 @@ function host(files: Record<string, string> = {}) {
 			addButton(render: (button: this) => void) { render(this); return this; }
 			setButtonText(label: string) { this.label = label; return this; }
 			setCta() { return this; }
+			setClass() { return this; }
 			onClick(fn: () => void) { buttons.set(this.label, fn); return this; }
 		},
 		async requestUrl({ url, method = 'GET', body }: RequestUrlParam) {
@@ -101,6 +106,12 @@ function host(files: Record<string, string> = {}) {
 				const params = new URLSearchParams(body);
 				if (params.get('client_id') === 'demo' && params.get('client_secret') === 'sample' &&
 					params.get('refresh_token') === 'fixture') return ok({ access_token: 'sample', expires_in: 3600 });
+			}
+			if (drive.allowUpload && method === 'PATCH' && pathname === '/upload/drive/v3/files/note' && body && typeof body !== 'string') {
+				const content = new TextDecoder().decode(body).split('\r\n\r\n')[2]!.split('\r\n--')[0]!;
+				uploads.push(content);
+				if (drive.failUpload) return { status: 403, text: 'Insufficient permissions' };
+				return ok({ ...note, size: String(content.length), md5Checksum: createHash('md5').update(content).digest('hex') });
 			}
 			if (method === 'GET') {
 				switch (pathname) {
@@ -128,7 +139,7 @@ function host(files: Record<string, string> = {}) {
 			return obsidian;
 		},
 		window: { setInterval, clearInterval, setTimeout, clearTimeout },
-		document: { visibilityState: 'visible' }, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController,
+		Date, document: { visibilityState: 'visible' }, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController,
 	});
 	const flush = () => vi.advanceTimersByTimeAsync(0);
 	async function load() {
@@ -140,7 +151,7 @@ function host(files: Record<string, string> = {}) {
 			expect(commands.has(id), id).toBe(true);
 		for (const name of ['file-menu', 'focus', 'visibilitychange', 'create', 'modify', 'delete', 'rename'])
 			expect(listeners.has(name), name).toBe(true);
-		expect(vi.getTimerCount()).toBe(1);
+		expect(vi.getTimerCount()).toBe(settings.pollIntervalMin ? 1 : 0);
 		return () => {
 			plugin.unload();
 			expect([commands.size, listeners.size, vi.getTimerCount()]).toEqual([0, 0, 0]);
@@ -153,7 +164,7 @@ function host(files: Record<string, string> = {}) {
 		action!();
 		await flush();
 	}
-	return { load, select, adapter, requests, cursors, settings, messages, listeners };
+	return { load, select, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners };
 }
 
 it('cancels setup, receives a note and holds automatic sync across reload until explicit approval', async () => {
@@ -242,10 +253,116 @@ it('previews an offline edit after upgrade without merging or advancing the chec
 	expect(cursors).toEqual([]);
 	await select('preview-sync');
 	expect(messages.join(' ')).toMatch(/update on drive/i);
-	await select('Cancel');
+	const schedule = messages.find(line => line.includes('Automatic sync can run'));
+	expect(schedule).toMatch(/12 seconds after edits.*focus.*every 3 minutes/i);
+	expect(schedule).not.toMatch(/startup/i);
+	await select('Close preview');
 	expect(cursors).toEqual(['current']);
 	expect(await adapter.read('note.md')).toBe('edited offline before upgrade');
 	expect(await adapter.read(statePath)).toBe(snapshot);
 	expect(await adapter.read(cursorPath)).toBe(cursor);
+	stop();
+});
+
+async function editPreview(initialEdit = true) {
+	const fixture = upgrade(true);
+	fixture.drive.allowUpload = true;
+	Object.assign(fixture.settings, { autoSyncDelaySec: 15, syncOnFocus: false, syncOnStartup: false, pollIntervalMin: 0 });
+	const stop = await fixture.load();
+	async function edit(text: string) {
+		await fixture.adapter.write('note.md', text);
+		fixture.listeners.get('modify')!({ path: 'note.md' });
+	}
+	if (initialEdit) await edit('first');
+	await vi.advanceTimersByTimeAsync(3000);
+	await fixture.select('preview-sync');
+	return { ...fixture, edit, stop };
+}
+
+it('keeps the original edit deadline when a preview closes at second four', async () => {
+	const { select, uploads, messages, cursors, stop } = await editPreview();
+	expect(messages.join(' ')).toMatch(/closing.*applies no changes/i);
+	const schedule = messages.find(line => line.includes('Automatic sync can run'));
+	expect(schedule).toMatch(/15 seconds after edits/i);
+	expect(schedule).not.toMatch(/focus|every|startup/i);
+	await vi.advanceTimersByTimeAsync(1000);
+	await select('Close preview');
+	expect(messages.at(-1)).toMatch(/preview closed/i);
+	await vi.advanceTimersByTimeAsync(10999);
+	expect(uploads).toEqual([]);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(uploads).toEqual(['first']);
+	await vi.advanceTimersByTimeAsync(90000);
+	expect(cursors).toHaveLength(2);
+	stop();
+});
+
+it('defers an edit made during review until dismissal when its deadline has passed', async () => {
+	const { edit, dismiss, uploads, cursors, stop } = await editPreview(false);
+	await edit('during');
+	await vi.advanceTimersByTimeAsync(16000);
+	expect(cursors).toHaveLength(1);
+	expect(uploads).toEqual([]);
+	await dismiss();
+	await vi.advanceTimersByTimeAsync(1);
+	expect(uploads).toEqual(['during']);
+	await vi.advanceTimersByTimeAsync(90000);
+	expect(cursors).toHaveLength(2);
+	stop();
+});
+
+it('includes the latest edit in one overdue run and does not retry a rejected upload', async () => {
+	const { edit, select, drive, uploads, cursors, stop } = await editPreview();
+	drive.failUpload = true;
+	await vi.advanceTimersByTimeAsync(13000);
+	await edit('latest');
+	expect(cursors).toHaveLength(1);
+	expect(uploads).toEqual([]);
+	await select('Close preview');
+	await vi.advanceTimersByTimeAsync(1);
+	expect(uploads).toEqual(['latest']);
+	await vi.advanceTimersByTimeAsync(90000);
+	expect(cursors).toHaveLength(2);
+	expect(uploads).toEqual(['latest']);
+	stop();
+});
+
+it('consumes the scheduled edit after approval without an extra run at the deadline', async () => {
+	const { select, uploads, cursors, stop } = await editPreview();
+	await select('Sync now');
+	expect(uploads).toEqual(['first']);
+	const runs = cursors.length;
+	await vi.advanceTimersByTimeAsync(90000);
+	expect(cursors).toHaveLength(runs);
+	expect(uploads).toEqual(['first']);
+	stop();
+});
+
+it('discards deferred work on unload even if review runs past the deadline', async () => {
+	const { uploads, cursors, stop } = await editPreview();
+	await vi.advanceTimersByTimeAsync(16000);
+	stop();
+	await vi.advanceTimersByTimeAsync(90000);
+	expect(cursors).toHaveLength(1);
+	expect(uploads).toEqual([]);
+});
+
+it('preserves the edit deadline across focus review without reopening after the edit trigger is consumed', async () => {
+	const { settings, load, listeners, adapter, select, cursors, messages } = upgrade(true);
+	Object.assign(settings, { syncOnStartup: false, massDeleteThreshold: 1, pollIntervalMin: 0 });
+	const stop = await load();
+	await adapter.remove('note.md');
+	listeners.get('delete')!({ path: 'note.md' });
+	await vi.advanceTimersByTimeAsync(3000);
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(messages.join(' ')).toMatch(/trash on drive/i);
+	expect(messages.join(' ')).toMatch(/automatic sync.*deletions/i);
+	await select('Close preview');
+	await vi.advanceTimersByTimeAsync(9000);
+	expect(cursors).toHaveLength(2);
+	await select('Close preview');
+	await vi.advanceTimersByTimeAsync(90000);
+	expect(cursors).toHaveLength(2);
 	stop();
 });

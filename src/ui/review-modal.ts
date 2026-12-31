@@ -1,6 +1,6 @@
 import { Modal, Setting, type App } from 'obsidian';
 import type { Decision, ReviewData } from '../sync/prepare';
-import type { SyncPlan } from '../types';
+import type { PluginSettings, SyncPlan } from '../types';
 import { RECOVERY_DIR } from '../utils/path';
 
 export function folderLink(el: HTMLElement, root: string) {
@@ -37,8 +37,23 @@ export function previewGroups(plan: SyncPlan) {
 	return groups;
 }
 
+function scheduleNotice(settings: PluginSettings, deletions: number) {
+	const triggers: string[] = [];
+	if (settings.autoSync) triggers.push(Math.max(3, settings.autoSyncDelaySec) + ' seconds after edits');
+	if (settings.syncOnFocus) triggers.push('on window focus');
+	if (settings.pollIntervalMin > 0) {
+		const minutes = Math.max(1, settings.pollIntervalMin);
+		triggers.push('every ' + minutes + (minutes === 1 ? ' minute' : ' minutes'));
+	}
+	if (settings.syncOnStartup) triggers.push('on startup');
+	if (!triggers.length) return 'Automatic sync is off.';
+	return 'Automatic sync can run ' + triggers.join(', ') + '.' +
+		(settings.autoSync ? ' Overdue edits can sync as soon as you close.' : '') +
+		(deletions ? ' A later sync may apply deletions.' : '');
+}
+
 class ReviewModal extends Modal {
-	constructor(app: App, private data: ReviewData, private done: (d: Decision) => void) {
+	constructor(app: App, private data: ReviewData, private settings: PluginSettings, private done: (d: Decision) => void) {
 		super(app);
 	}
 
@@ -88,8 +103,10 @@ class ReviewModal extends Modal {
 				};
 			}
 		} else note('No file changes.');
+		note('Closing this preview applies no changes.');
+		if (!initial && !pendingMerge) note(scheduleNotice(this.settings, summary.localDeletes + summary.remoteDeletes));
 		const choose = (decision: Decision) => { this.done(decision); this.close(); };
-		const buttons = new Setting(el).addButton(b => b.setButtonText('Cancel').onClick(() => choose(false)));
+		const buttons = new Setting(el).addButton(b => b.setButtonText(initial ? 'Cancel' : 'Close preview').onClick(() => choose(false)));
 		if (initial && root) buttons.addButton(b => b.setButtonText('Receive only').setCta().onClick(() => choose('receive')));
 		const label = !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Merge both sides' : 'Sync now';
 		buttons.addButton(b => {
@@ -102,10 +119,10 @@ class ReviewModal extends Modal {
 	onClose() { this.done(false); }
 }
 
-export function reviewSync(app: App, data: ReviewData, signal: AbortSignal): Promise<Decision> {
+export function reviewSync(app: App, data: ReviewData, signal: AbortSignal, settings: PluginSettings): Promise<Decision> {
 	return new Promise(resolve => {
 		const close = () => modal.close();
-		const modal = new ReviewModal(app, data, decision => {
+		const modal = new ReviewModal(app, data, settings, decision => {
 			signal.removeEventListener('abort', close);
 			resolve(decision);
 		});
