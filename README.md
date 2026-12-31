@@ -33,16 +33,17 @@ On desktop, select the sync arrows in the left ribbon or **Connect Google Drive*
 2. Create a **Desktop app** OAuth client. Download its JSON file. In the setup dialog, select **Import JSON**, choose the file and select **Import**. You can also paste the JSON. This fills the client ID and secret without saving them or starting sign-in. Keep the file outside your vault.
 3. The default `drive.file` scope covers files managed by the plugin. You can change **Drive access scope** in plugin settings before signing in. See [Permissions and privacy](#permissions-and-privacy) if you also want to sync files added directly in Drive.
 4. Select **Sign in with Google** and keep the setup dialog open while you authorize in your browser. If the 10-minute window expires or you see `ERR_CONNECTION_REFUSED`, close the old browser tab and start sign-in again from Obsidian. The browser redirects to a temporary address on your computer at `127.0.0.1`. Return to Obsidian to check the result.
-5. Set **Remote folder name**. If you leave it blank, the plugin uses your vault name. Check the contents of any visible folder with that name at the root of Drive, as the plugin may reuse it.
-6. Select **Sync now**. Review the folder and planned changes. Choose **Create folder and sync** for a new destination or **Merge both sides** to combine existing files. Merging can bring back files that still exist on one side. Wait for this sync to finish before adding another device.
+5. Check the verified Google account ID and **Remote folder name**. A blank name uses the local vault name. Select **Save connection** → **Check folder**. This compares both sides without creating, tagging or syncing anything. If you select **Later**, return with **Sync now**.
+6. Verify the local vault, actual Drive folder name and visible item count. Use **Open folder in Google Drive** to check the destination, even if it looks empty. Resolve duplicate names or restore access to a missing bound folder before continuing.
+7. If no match is visible, choose **Create folder and sync** only for a new library. For an existing folder, select **Merge both sides** to preview uploads, downloads and conflicts, then **Confirm merge**. Files that still exist on one side can reappear on the other. Wait for sync to finish before adding another device.
 
 ### Add a phone or another computer
 
 Install the plugin on the new device. Use the same Google account, OAuth client, and Drive folder on every device. If your local vaults have different names, set **Remote folder name** to the same value on each device.
 
-To transfer your credentials, select **Export JSON** on desktop. Send the JSON privately to your other device and select **Import JSON** there. Choose the file or paste the JSON, then select **Import**. A plugin export restores credentials, access scope and folder directly. On mobile, use a plugin export from a signed-in desktop. Select **Sync now** on the new device and check **Open folder in Google Drive**. If you expected an existing folder and only see **Create folder and sync**, cancel and verify the account, access scope and folder name.
+To transfer your credentials, select **Export JSON** on desktop. Send the JSON privately to your other device and select **Import JSON** there. Choose the file or paste the JSON, then select **Import**. On mobile, use a plugin export from a signed-in desktop. Select **Verify account**, check the access scope and folder, then select **Save connection** → **Check folder**. Verify the destination with **Open folder in Google Drive**. If you expected an existing folder and only see **Create folder and sync**, cancel and verify the account, access scope and folder name.
 
-Choose **Receive only** to download missing files without uploading or deleting anything. Identical files are reused. If two versions differ, the Drive copy goes into the local **GDrive recovery** folder. Automatic sync stays paused, including after a restart or a failed download. Select **Sync now** again, review local-only files, then choose **Enable two-way sync** when ready. Your configured triggers can then run again.
+Choose **Receive only** to review the file counts. Select **Confirm downloads** to receive missing files without uploading or deleting anything. Identical files are reused. If two versions differ, the Drive copy goes into the local **GDrive recovery** folder. Open it in the file explorer to inspect the copies. Automatic sync stays paused, including after a restart or a failed download. Select **Sync now** again, review local-only files, then choose **Enable two-way sync** when ready. Your configured triggers can then run again.
 
 > [!WARNING]
 > The exported JSON contains your client secret and refresh token. Keep it out of your vault, public repositories, issue reports, and logs. Clear your clipboard after transferring it.
@@ -61,7 +62,7 @@ Automatic sync is off by default. Run the first sync manually on each device, th
 ### Preview, inspect and recover
 
 - **Preview sync** in settings or the command palette shows transfers, moves, conflicts and proposed deletions on each side. Expand a group for paths. Cancelling leaves files and the sync checkpoint unchanged. Confirmation runs another check and presents a changed plan again. Previously enabled timers continue after closing the preview.
-- **Check health** validates access, the local index, the visible folder tree and any saved change cursor. It reports conflicts and deletions without syncing or resetting the index. **Full rescan** applies changes.
+- **Check health** validates access, the local index, the visible folder tree and any saved change cursor. It reports conflicts and deletions without syncing or resetting the index. **Maintenance → Full rescan and sync** always asks you to review the plan before it applies changes, even for one deletion.
 - Open the file menu → **Drive actions**. Connect or review setup if prompted. Single-file sync skips unrelated changes and refuses moves and deletions. You can still inspect a paused file.
 - **View Drive version** previews supported text up to 1 MiB. Other files open in Drive. **Save Drive copy** retrieves the current accessible version, checks the account, folder chain, file identity and checksum, and leaves the original and sync cursor untouched. Unrelated duplicate names do not block recovery. If the target is ambiguous, moved, inaccessible or changes during download, check Drive and preview vault sync.
 - Copies get unique names under **GDrive recovery/**, excluded from sync. Choose **Open copy** or **Compare with original** to open both files side by side. Move a copy out to sync it. Recovery cannot retrieve overwritten or trashed versions.
@@ -94,12 +95,12 @@ Start with **View log** in the plugin settings or **View sync log** in the comma
 | Problem | What to do |
 | --- | --- |
 | The Drive folder is missing or inaccessible | Restore the folder or your access first. Sync can stop if an item was permanently deleted, moved outside the sync folder, or became inaccessible. |
-| The index seems out of date | Select **Full rescan** to refresh Drive metadata and recalculate local checksums while retaining the last shared state. **This runs a sync and can propagate deletions.** |
+| The index seems out of date | Select **Full rescan and sync** to refresh Drive metadata and recalculate local checksums while retaining the last shared state. **Approving the plan can propagate deletions.** |
 | Drive contains duplicate names, or a file and folder share a path | Rename the conflicting items so each path identifies exactly one file or folder, then sync again. |
 | You changed the Google account, OAuth client, access scope, or folder name | Verify the new destination, select **Reset local index**, then select **Sync now**. Changing the scope clears the saved refresh token and requires signing in again. |
 | The local index is unreadable | Sync stops. Check both copies and your backup before deciding whether to reset the index. |
 
-**Reset local index** clears this device's connection to the sync target, the last shared state, and the Drive change cursor. It leaves local and Drive files in place. Review the next manual sync. Merging can bring back previously deleted files.
+After confirmation, **Maintenance → Reset local index** clears this device's connection to the sync target, the last shared state, and the Drive change cursor. It leaves local and Drive files in place. Automatic sync waits until you set up this vault manually. Merging can bring back previously deleted files.
 
 ### Upgrading an existing index
 

@@ -15,6 +15,8 @@ export interface ReviewData {
 	plan: SyncPlan;
 	receivePlan?: SyncPlan;
 	folderName: string;
+	accountId: string;
+	vaultName: string;
 	root: string;
 	initial: boolean;
 	pendingMerge: boolean;
@@ -29,6 +31,7 @@ export interface SyncExecutorOptions {
 	pluginId: string;
 	drive: GoogleDriveClient;
 	store: SyncStore;
+	loaded?: SyncState;
 	settings: PluginSettings;
 	accountId: string;
 	allowInitial?: boolean;
@@ -166,7 +169,8 @@ function reviewData(p: Prepared, changed: boolean): ReviewData {
 		missingBaseline: p.returning.some(path => !p.state.base[path]),
 		initial: p.initial, plan: p.plan, receivePlan: p.receivePlan, changed,
 		pendingMerge: !!p.state.pendingMerge,
-		root: p.state.rootFolderId, folderName: p.state.target!.folderName,
+		root: p.state.rootFolderId, folderName: p.checkpoint.folderName ?? p.state.target!.folderName,
+		accountId: p.state.target!.accountId, vaultName: p.state.target!.vaultName,
 		remoteCount: Object.keys(p.state.remoteNodes).length,
 	};
 }
@@ -191,7 +195,7 @@ function signature(data: Prepared) {
 	}
 	return JSON.stringify([
 		versions.sort(),
-		state.rootFolderId, state.revision, state.target, state.pendingMerge,
+		state.rootFolderId, state.revision, state.target, state.pendingMerge, data.checkpoint.folderName,
 		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
 		data.receivePlan?.actions.map(a => JSON.stringify(a)).sort(),
 	]);
@@ -199,7 +203,7 @@ function signature(data: Prepared) {
 
 export async function approvedSync(options: SyncExecutorOptions) {
 	const { drive, review, signal, settings } = options;
-	const saved = await options.store.load();
+	const saved = options.loaded ?? await options.store.load();
 	if (saved.pendingMerge && !options.allowInitial) return 'paused' as const;
 	const copyDate = new Date();
 	let current = await prepareSync(options, saved, copyDate);
@@ -207,7 +211,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 	const count = local.length + remote.length;
 	const bulk = settings.massDeleteThreshold > 0 && count >= settings.massDeleteThreshold;
 	const directory = local.some(p => p.endsWith('/')) || remote.some(p => p.endsWith('/'));
-	const required = current.returning.length || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
+	const required = current.returning.length || options.forceFullScan || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
 	if (!required) return current;
 	if (!review) return;
 	let changed = false;

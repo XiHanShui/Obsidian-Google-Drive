@@ -12,7 +12,9 @@ export const ROOT_ERROR =
 	'Drive folder unavailable or target changed. Check your account and folder before resetting the index.';
 
 export async function requireRoot(drive: GoogleDriveClient, root: string) {
-	if (!(await drive.verifyFolderExists(root))) throw new Error(ROOT_ERROR);
+	const folder = await drive.verifyFolderExists(root);
+	if (!folder) throw new Error(ROOT_ERROR);
+	return folder.name;
 }
 
 // 只保留能沿父链追溯到本库的节点，保留库内被忽略的子项以保护父目录。
@@ -111,8 +113,9 @@ export async function fetchRemote(
 	let token: string;
 	let dirty = force || !state.changesPageToken || !previous;
 	let verified = false;
+	let folderName: string | undefined;
 	if (dirty) {
-		await requireRoot(drive, root);
+		folderName = await requireRoot(drive, root);
 		verified = true;
 		token = await drive.getStartPageToken();
 		const current = await drive.listSubtree(root);
@@ -139,7 +142,7 @@ export async function fetchRemote(
 		state.remoteNodes = current;
 	}
 	if (!token || !root) throw new Error('Missing Drive checkpoint or root.');
-	return { token, dirty, verified };
+	return { token, dirty, verified, folderName };
 }
 
 export function remoteTree(

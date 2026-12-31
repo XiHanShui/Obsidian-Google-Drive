@@ -1,7 +1,6 @@
 import {
 	requireApiVersion,
 	App,
-	Notice,
 	PluginSettingTab,
 	Setting,
 	type SettingDefinitionRender,
@@ -72,11 +71,6 @@ export class GDriveSettingTab extends PluginSettingTab {
 						}),
 				)
 					.addButton((b) =>
-						b.setButtonText('Full rescan').onClick(() => {
-							void plugin.triggerSync({ manual: true, forceFullScan: true });
-						}),
-					)
-					.addButton((b) =>
 						b.setButtonText('View log').onClick(() =>
 							new SyncLogModal(
 								this.app,
@@ -94,23 +88,6 @@ export class GDriveSettingTab extends PluginSettingTab {
 				void plugin.triggerSync({ manual: true, tool: { kind: 'health' } });
 			}));
 		});
-		row(
-			'Reset local index',
-			'Forget the binding and sync history. Check the account and folder first. Review the next manual sync before merging both sides.',
-			(s) => {
-				s.addButton((b) => {
-					b.setClass('mod-warning');
-					b.setButtonText('Reset local index').onClick(async () => {
-						if (!(await plugin.resetIndex())) {
-							new Notice('Wait for sync to finish.');
-							return;
-						}
-						new Notice('Index reset. Check the target before syncing manually.');
-						this.redraw();
-					});
-				});
-			},
-		);
 		row(
 			'Import or export credentials',
 			'Exported JSON contains the client secret and refresh token. Keep it private and outside your vault.',
@@ -267,6 +244,16 @@ export class GDriveSettingTab extends PluginSettingTab {
 			'massDeleteThreshold',
 			0,
 			10000,
+		);
+		row(
+			'Maintenance',
+			'Review a full sync, including deletions, or reset the index to set up this vault again.',
+			(s) => {
+				s.addButton(b => b.setButtonText('Full rescan and sync').onClick(() => {
+					void plugin.triggerSync({ manual: true, forceFullScan: true });
+				}));
+				s.addButton(b => b.setButtonText('Reset local index').setClass('mod-warning').onClick(() => plugin.resetIndex()));
+			},
 		);
 		return rows;
 	}

@@ -158,3 +158,34 @@ export class CredentialTransferModal extends Modal {
 		this.contentEl.empty();
 	}
 }
+
+export function confirmReset(app: App, signal: AbortSignal) {
+	return new Promise<boolean>(resolve => {
+		const close = () => modal.close();
+		const modal = new class extends Modal {
+			onOpen() {
+				this.setTitle('Reset local index?');
+				this.contentEl.createEl('p', {
+					text: 'This device will forget the folder binding, the last shared baseline and the change ' +
+						'cursor. Both sides keep all files.',
+				});
+				this.contentEl.createEl('p', {
+					text: 'A later merge can restore previously deleted content. Set up this vault manually before automatic sync can resume.',
+				});
+				new Setting(this.contentEl)
+					.addButton(b => b.setButtonText('Cancel').onClick(close))
+					.addButton(b => b.setButtonText('Reset local index').setClass('mod-warning').onClick(() => {
+						resolve(true);
+						close();
+					}));
+			}
+
+			onClose() {
+				signal.removeEventListener('abort', close);
+				resolve(false);
+			}
+		}(app);
+		signal.addEventListener('abort', close, { once: true });
+		modal.open();
+	});
+}

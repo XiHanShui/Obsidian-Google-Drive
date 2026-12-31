@@ -131,11 +131,17 @@ export class DriveSetupModal extends Modal {
 		const status = contentEl.createDiv({ attr: { role: 'status' } });
 	}
 
-	private describeConnection() {
+	private describeConnection(edit?: PluginSettings) {
 		const { draft, contentEl } = this;
 		const folder = draft.remoteFolderName || this.app.vault.getName();
 		const scope = draft.oauthScope === 'drive' ? 'Full access to all files in Drive' : 'App-managed files only';
-		contentEl.createEl('p', { text: `Folder: ${folder} · ${scope}` });
+		if (edit) {
+			contentEl.createEl('p', { text: scope });
+			new Setting(contentEl).setName('Remote folder name')
+				.setDesc('Use the same name on every device. Leave blank to use the local vault name.')
+				.addText(t => t.setPlaceholder(this.app.vault.getName()).setValue(edit.remoteFolderName)
+					.onChange(value => { edit.remoteFolderName = value.trim(); }));
+		} else contentEl.createEl('p', { text: `Folder: ${folder} · ${scope}` });
 		if (draft.oauthScope !== this.plugin.settings.oauthScope)
 			contentEl.createEl('p', { text: 'This changes which files the plugin can read and modify. Check the access level before continuing.' });
 	}
@@ -187,7 +193,7 @@ export class DriveSetupModal extends Modal {
 		this.contentEl.empty();
 		this.setTitle('Confirm Google Drive connection');
 		this.contentEl.createEl('p', { text: 'Verified Google account ID: ' + account });
-		this.describeConnection();
+		this.describeConnection(credentials);
 		if (this.plugin.auth.hasCredentials())
 			this.contentEl.createEl('p', { text: 'Saving replaces your current connection. Cancel to keep it.' });
 		let cancel: ButtonComponent;
@@ -206,13 +212,28 @@ export class DriveSetupModal extends Modal {
 				try {
 					await this.plugin.applyCredentials(credentials);
 					if (this.closed) return;
-					new Notice('Signed in. Check your sync folder before syncing.');
-					this.close();
+					this.checkFolder(account);
 				} catch {
 					if (!this.closed) new Notice('Could not save credentials. Check local storage and try again.');
 					b.setDisabled(false);
 					cancel.setDisabled(false);
 				}
+			}));
+	}
+
+	private checkFolder(account: string) {
+		const { plugin, contentEl } = this;
+		const vault = this.app.vault.getName();
+		const folder = plugin.settings.remoteFolderName || vault;
+		contentEl.empty();
+		this.setTitle('Check your sync folder');
+		contentEl.createEl('p', { text: `Local vault: ${vault} · Google account ID: ${account}` });
+		contentEl.createEl('p', { text: `Look up “${folder}” and compare files without changing either side. You can also do this later with Sync now.` });
+		new Setting(contentEl)
+			.addButton(b => b.setButtonText('Later').onClick(() => this.close()))
+			.addButton(b => b.setButtonText('Check folder').setCta().onClick(() => {
+				this.close();
+				void plugin.triggerSync({ manual: true, preview: true, forceFullScan: true });
 			}));
 	}
 

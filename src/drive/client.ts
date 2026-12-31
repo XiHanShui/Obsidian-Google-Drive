@@ -215,18 +215,16 @@ export class GoogleDriveClient {
 	async findRootFolder(vaultFolderName: string): Promise<string> {
 		const escapedName = escapeDriveQueryValue(vaultFolderName);
 
-		// 1. 优先按自定义 appProperties 定位（即使用户在 Drive 网页改名/移动了目录也能找到）
+		// 改名后的标记目录和根目录下的同名目录可能是两个不同的库。
 		const byPropQuery = `appProperties has { key='obsidianGDriveSyncRoot' and value='${escapedName}' } and mimeType='${DRIVE_FOLDER_MIME}' and trashed=false`;
 		const propResp = await this.listFilesByQuery(byPropQuery, 10);
-		if (propResp.length > 1) throw new Error('Multiple Drive sync roots match this name.');
-		if (propResp[0]?.id) {
-			return propResp[0].id;
-		}
 
 		const byNameQuery = `name='${escapedName}' and 'root' in parents and mimeType='${DRIVE_FOLDER_MIME}' and trashed=false`;
 		const nameResp = await this.listFilesByQuery(byNameQuery, 10);
-		if (nameResp.length > 1) throw new Error('Multiple Drive folders match this name.');
-		return nameResp[0]?.id ?? '';
+		const matches = new Set([...propResp, ...nameResp].map(folder => folder.id));
+		if (matches.size > 1)
+			throw new Error('Multiple Drive folders match. Rename duplicate folders or choose a unique remote folder name.');
+		return propResp[0]?.id ?? nameResp[0]?.id ?? '';
 	}
 
 	async createRootFolder(vaultFolderName: string): Promise<string> {
@@ -248,15 +246,16 @@ export class GoogleDriveClient {
 		return data.id;
 	}
 
-	async verifyFolderExists(folderId: string): Promise<boolean> {
+	async verifyFolderExists(folderId: string): Promise<{ name?: string } | false> {
 		try {
-			const resp = await this.request('GET', `drive/v3/files/${folderId}?fields=id,trashed,mimeType`);
+			const resp = await this.request('GET', `drive/v3/files/${folderId}?fields=id,name,trashed,mimeType`);
 			const data = resp.json as {
 				id?: string;
+				name?: string;
 				trashed?: boolean;
 				mimeType?: string;
 			};
-			return Boolean(data.id === folderId && !data.trashed && data.mimeType === DRIVE_FOLDER_MIME);
+			return data.id === folderId && !data.trashed && data.mimeType === DRIVE_FOLDER_MIME ? data : false;
 		} catch (err) {
 			if (err instanceof DriveApiError && err.status === 404) {
 				return false;
@@ -527,18 +526,12 @@ export class GoogleDriveClient {
 
 	/** 移入 Drive 回收站（比永久 DELETE 更安全，且文件夹会自动级联子树） */
 	async trashFile(fileId: string): Promise<void> {
-		try {
-			await this.request('PATCH', `drive/v3/files/${fileId}?fields=id,trashed`, {
-				contentType: 'application/json',
-				body: JSON.stringify({ trashed: true }),
-			});
-		} catch (err) {
-			// 若远端本来就不存在，视为已删除（幂等）
-			if (err instanceof DriveApiError && err.status === 404) {
-				return;
-			}
-			throw err;
-		}
+		const response = await this.request('PATCH', `drive/v3/files/${fileId}?fields=id,trashed`, {
+			contentType: 'application/json',
+			body: JSON.stringify({ trashed: true }),
+		});
+		const result = response.json as DriveApiFile;
+		if (result.id !== fileId || !result.trashed) throw new Error('Drive did not confirm moving the item to trash.');
 	}
 
 	async downloadFile(fileId: string): Promise<ArrayBuffer> {
