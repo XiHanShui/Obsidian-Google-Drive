@@ -3,9 +3,9 @@ import { sendChunks } from './resumable';
 import type { RemoteNode } from '../types';
 import { mapConcurrent, sleep } from '../utils/async';
 import { GoogleAuthManager } from './auth';
-import { DRIVE_FOLDER_MIME, toRemoteNode, type DriveApiFile, type DriveChangeItem } from './tree';
+import { DRIVE_FOLDER_MIME, sameRemote, toRemoteNode, type DriveApiFile, type DriveChangeItem } from './tree';
 
-export { DRIVE_FOLDER_MIME, toRemoteNode, type DriveApiFile, type DriveChangeItem };
+export { DRIVE_FOLDER_MIME, sameRemote, toRemoteNode, type DriveApiFile, type DriveChangeItem };
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/';
 const FILE_FIELDS = 'id,name,parents,mimeType,md5Checksum,modifiedTime,size,trashed,version';
@@ -67,19 +67,6 @@ function isRetryableResponse(status: number, body: string): boolean {
 		return true;
 	}
 	return false;
-}
-
-export function sameRemote(expected: RemoteNode, actual: RemoteNode) {
-	return (
-		actual.id === expected.id &&
-		(expected.version === undefined || expected.version === actual.version) &&
-		actual.name === expected.name &&
-		actual.parentId === expected.parentId &&
-		actual.type === expected.type &&
-		!actual.trashed &&
-		actual.md5 === expected.md5 &&
-		actual.modifiedTime === expected.modifiedTime
-	);
 }
 
 export class GoogleDriveClient {

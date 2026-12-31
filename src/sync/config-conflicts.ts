@@ -1,7 +1,7 @@
 import type { PluginSettings, SyncAction, SyncPlan } from '../types';
 import { md5 } from '../utils/md5';
 import { summarize } from './effects';
-import type { SyncExecutorOptions } from './prepare';
+import type { SyncContext } from './prepare';
 import { baseNameOf } from '../utils/path';
 
 export function preference(path: string) {
@@ -40,7 +40,7 @@ function display(content: ArrayBuffer, settings: PluginSettings) {
 	return text;
 }
 
-export async function compareConfig(options: SyncExecutorOptions, plan: SyncPlan, path: string) {
+export async function compareConfig(options: SyncContext, plan: SyncPlan, path: string) {
 	const action = plan.actions.find(a => a.kind === 'conflict' && a.path === path);
 	if (action?.kind !== 'conflict' || !action.local.isConfig || action.receive || !action.remote.md5)
 		throw new Error('Cannot verify configuration.');

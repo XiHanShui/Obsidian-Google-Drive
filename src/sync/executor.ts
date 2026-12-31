@@ -1,15 +1,17 @@
-import type { BaseEntry, SyncAction, SyncResult } from '../types';
-import { approvedSync, type SyncExecutorOptions } from './prepare';
-export type { SyncExecutorOptions } from './prepare';
+import type { SyncAction, SyncResult } from '../types';
+import { approvedSync, deletionApproval, type SyncExecutorOptions } from './approval';
+export type { SyncExecutorOptions } from './approval';
 import { mapBySize, mapConcurrent } from '../utils/async';
 import { baseNameOf, parentPathOf } from '../utils/path';
 import { renameDirectory } from './directory-moves';
 import { trashRemote } from './deletions';
 import { remoteFolders } from './folders';
 import { localFiles } from './local';
+import { prepareLocalWrites } from './receive-only';
 import { requireRoot } from './remote';
 import { rememberFile, transfers } from './transfers';
 import { saveRecoveryCopy } from './recovery';
+import { restoreInterruptedMoves, syncConflict } from './conflict-copies';
 
 export async function runSync(options: SyncExecutorOptions): Promise<SyncResult> {
 	const started = Date.now();
@@ -44,7 +46,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const { state, plan, snapshot, checkpoint, remote } = prepared;
 	if (state.pendingMerge) result.pendingMerge = true;
 	result.skipped = plan.summary.skipped;
-	const { actions, deletePreview } = plan;
+	const { actions } = plan;
 	const unresolved = actions.flatMap(a => a.kind === 'conflict' && !a.receive && a.local.isConfig ? [a.path] : []);
 	const pending = new Set(unresolved);
 	for (const a of actions) if ('configResolution' in a && a.configResolution) pending.add(a.path);
@@ -62,29 +64,15 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		return finish('ok');
 	}
 
-	const deletes = deletePreview.local.length + deletePreview.remote.length;
+	const deletes = deletionApproval(prepared, drive);
 	check();
 	const parallelCheck =
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
-	let received: ((entry: BaseEntry | string) => Promise<void>) | undefined;
-	// 预留冲突副本路径。写入后丢失响应时，仅复用重新校验过的同一版本。
-	let reserved = false;
-	for (const act of actions) {
-		if (act.kind !== 'conflict' || !act.copyPath) continue;
-		const { id, md5, modifiedTime } = act.remote;
-		(state.recoveryCopies ??= {})[id] = { path: act.copyPath, md5, modifiedTime, copyId: act.copyId };
-		if (!act.copyId) reserved = true;
-	}
-	if (reserved || state.pendingMerge) await store.save(state, check);
-	if (state.pendingMerge) {
-		if (actions.some(a => a.kind === 'download' || a.kind === 'localCreateFolder'))
-			received = await store.beginReceipt(state, check);
-		check();
-	}
+	const commit = await prepareLocalWrites(state, actions, store, check, result.errors);
 	const folderCreated = () => { result.folderCreates++; };
-	const local = localFiles(app, snapshot, check, folderCreated, received);
+	const local = localFiles(app, snapshot, check, folderCreated, commit);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
 	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget);
 	const byKind = <K extends SyncAction['kind']>(kind: K) =>
@@ -103,9 +91,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		} catch {
 			// Drive 和磁盘异常可能包含响应正文或凭据。只传递计划中的相对路径。
 			result.errors.push(path);
-			if (state.pendingMerge && (act.kind === 'download' || act.kind === 'localCreateFolder') &&
-				await adapter.exists(path).catch(() => true))
-				(state.receiptPaths ??= []).push(path);
 		}
 		if (!signal?.aborted)
 			onProgress?.({ phase: 'executing', completed: ++completed, total, detail: path });
@@ -118,6 +103,8 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			result.movedItems += 1 + act.descendants.length;
 		});
 	}
+	const sibling = prepared.targetFile?.sibling;
+	if (sibling) rememberFile(state, sibling.path, sibling.remote, sibling.local);
 	for (const act of byKind('converge')) {
 		rememberFile(state, act.path, act.remote, act.local);
 		completed++;
@@ -140,7 +127,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				md5: '',
 				remoteModifiedTime: modifiedTime,
 			};
-			if (act.kind === 'localCreateFolder') await received?.(state.base[act.path]!);
 		});
 	}
 	await mapConcurrent(byKind('remoteCreateFolder'), 4, (act) =>
@@ -193,7 +179,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			attempt(act, async () => {
 				await transfer.download(act);
 				result.downloads++;
-				await received?.(state.base[act.path]!);
 			}),
 	);
 	await mapBySize(
@@ -201,19 +186,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		(a) => Math.max(a.local.size, a.remote.size),
 		// 不同目录的同名文件可能同时恢复到同一个本地目录。
 		state.pendingMerge ? 1 : 2,
-		(act) =>
-			attempt(act, async () => {
-				if (act.receive) {
-					const path = await saveRecoveryCopy(app, drive, act.remote, check, act.copyPath);
-					result.downloads++;
-					result.conflicts.push(path);
-					return;
-				}
-				await transfer.conflict(act, result);
-				await transfer.upload(act.local, act.remote.id);
-				result.uploads++;
-				if (state.recoveryCopies) delete state.recoveryCopies[act.remote.id];
-			}),
+		(act) => attempt(act, () => syncConflict(act, {
+			drive, state, local, transfer, result,
+			saveRecovery: (file, path) => saveRecoveryCopy(app, drive, file, check, path),
+		})),
 	);
 	await mapBySize(
 		[...byKind('uploadCreate'), ...byKind('uploadUpdate')],
@@ -224,12 +200,13 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				await transfer.upload(
 					act.local,
 					act.kind === 'uploadUpdate' ? act.fileId : undefined,
-					parallelCheck,
+					{ verifyRoot: parallelCheck },
 				);
 				result.uploads++;
 			}),
 	);
 
+	if (signal?.aborted) await restoreInterruptedMoves(state, actions, store);
 	// 前置操作失败时，不能按预计会成功的移动结果回收源目录。
 	check();
 	if (deletes && !result.errors.length) {
@@ -249,30 +226,18 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			await requireRoot(drive, state.rootFolderId);
 			check();
 		}
-		const approved = new Set(deletePreview.remote);
 		await mapConcurrent(byKind('remoteTrash'), 4, (act) =>
 			attempt(act, async () => {
-				if (await adapter.exists(act.path)) throw new Error('Local path was restored.');
-				const removed = await trashRemote(drive, state, act, approved, check);
+				const removed = await trashRemote(drive, state, act, deletes.remote, adapter, check);
 				result.deletes += removed.items;
 				result.folderRemovals += removed.folders;
 			}),
 		);
-		for (const act of byKind('localTrash')) {
+		for (const act of [...byKind('localTrash'), ...byKind('localRemoveEmptyDir')]) {
 			if (result.errors.length) break;
 			await attempt(act, async () => {
-				await local.trashLocalPath(act.path, act.isConfig);
-				delete state.base[act.path];
-				result.deletes++;
-			});
-		}
-		for (const act of byKind('localRemoveEmptyDir')) {
-			if (result.errors.length) break;
-			await attempt(act, async () => {
-				const outcome = await local.removeLocalEmptyDir(act.path, act.isConfig);
-				if (outcome !== 'protected') delete state.base[act.path];
-				if (outcome === 'removed') {
-					result.folderRemovals++;
+				if (await deletes.removeLocal(act, local)) {
+					if (act.kind === 'localRemoveEmptyDir') result.folderRemovals++;
 					result.deletes++;
 				}
 			});

@@ -40,18 +40,18 @@ function setup(local: Record<string, string> = {}, cloud: Record<string, string>
 		listChildren: vi.fn(async (_parent?: string) => Object.entries(cloud).map(([n, v]) => node(n, v))),
 		listSubtree: vi.fn(async () => Object.fromEntries(Object.entries(cloud).map(([n, v]) => [n, node(n, v)]))),
 		downloadFile: vi.fn(async (id: string) => bytes(cloud[id]!)),
-		requireUnchanged: vi.fn(async () => undefined),
+		requireUnchanged: vi.fn(async (_expected: RemoteNode): Promise<void> => {}),
 		uploadFile: vi.fn(async (name: string, _parent: string, data: ArrayBuffer) => write(name, data)),
 		updateFile: vi.fn(async (id: string, data: ArrayBuffer) => write(id, data)),
 		trashFile: vi.fn(),
 	};
 	const options: SyncExecutorOptions = {
 		app: env.app as never, drive: drive as unknown as GoogleDriveClient, store,
-		pluginId: 'test', allowInitial: true, accountId: 'account', settings: { ...DEFAULT_SETTINGS },
+		pluginId: 'test', allowInitial: true, auth: { getAccountId: async () => 'account' }, settings: { ...DEFAULT_SETTINGS },
 		review: async () => 'sync',
 	};
 	const run = (opts: Partial<SyncExecutorOptions> = {}) => runSync({ ...options, ...opts });
-	return { ...env, options, run, drive, store, cloud };
+	return { ...env, options: { ...options, accountId: 'account' }, run, drive, store, cloud };
 }
 
 it('does not mark an untagged Drive folder or create a missing one during lookup', async () => {
@@ -304,6 +304,26 @@ it('reports completed transfers when the last conflict write fails and retries o
 	expect(drive.uploadFile).toHaveBeenCalledOnce();
 	expect(drive.downloadFile).toHaveBeenCalledOnce();
 	expect(cloud['a.md']).toBe('mine');
+});
+
+it.each(['local', 'Drive'])('keeps the Drive original when the %s conflict copy changes during upload', async side => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	const upload = drive.uploadFile.getMockImplementation()!;
+	drive.uploadFile.mockImplementationOnce(async (name, parent, content) => {
+		const uploaded = await upload(name, parent, content);
+		if (side === 'local') await adapter.write(name, 'edited');
+		else cloud[name] = 'edited';
+		return uploaded;
+	});
+	drive.requireUnchanged.mockImplementation(async expected => {
+		if (md5String(cloud[expected.name]!) !== expected.md5) throw new Error('Drive file changed');
+	});
+	const result = await run();
+	const copy = result.conflicts[0]!;
+	expect(result).toMatchObject({ status: 'partial', uploads: 1, downloads: 1, errors: ['a.md'] });
+	expect(await adapter.read(copy)).toBe(side === 'local' ? 'edited' : 'theirs');
+	expect(await adapter.read('a.md')).toBe('mine');
+	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: side === 'Drive' ? 'edited' : 'theirs' });
 });
 
 it('retains a verified local conflict copy across a failed first upload without duplicating it', async () => {
@@ -651,6 +671,26 @@ it('rechecks both sides after an interrupted conflict upload without creating an
 	expect(cloud).toEqual({ 'a.md': 'my edit', [copy]: 'Drive edit' });
 });
 
+it('keeps a verified conflict copy when a retry pauses before updating the original', async () => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	const upload = drive.uploadFile.getMockImplementation()!;
+	drive.uploadFile.mockImplementationOnce(async (name, parent, content) => {
+		await upload(name, parent, content);
+		throw new Error('Lost response');
+	});
+	const first = await run();
+	const copy = first.conflicts[0]!;
+	let pause = false;
+	const paused = await run({
+		onProgress: progress => { if (progress.phase === 'executing') pause = true; },
+		pauseRequested: () => pause,
+	});
+	expect(paused).toMatchObject({ status: 'paused', uploads: 0, downloads: 0 });
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ store })).toMatchObject({ status: 'ok', uploads: 1, downloads: 0, conflicts: [] });
+	expect(cloud).toEqual({ 'a.md': 'mine', [copy]: 'theirs' });
+});
+
 it('retains the previous checkpoint and completed transfers when saving the index is interrupted', async () => {
 	const { run, adapter, store, drive } = setup({ 'a.md': 'original' }, { 'a.md': 'original' });
 	await run();
@@ -666,6 +706,72 @@ it('retains the previous checkpoint and completed transfers when saving the inde
 	expect(await restart.load()).toMatchObject({ lastSyncAt: before.lastSyncAt, changesPageToken: before.changesPageToken });
 	expect(await run({ store: restart })).toMatchObject({ status: 'ok', uploads: 0 });
 	expect(drive.updateFile).toHaveBeenCalledOnce();
+});
+
+it('keeps a removed folder missing if its creation acknowledgement is lost before a child download', async () => {
+	const { run, adapter, app, folders, drive } = setup({}, { child: 'new' });
+	drive.listSubtree.mockResolvedValue({
+		dir: { ...node('dir', ''), type: 'folder', md5: '' },
+		child: { ...node('child', 'new'), parentId: 'dir' },
+	});
+	const create = app.vault.createFolder.getMockImplementation()!;
+	app.vault.createFolder.mockImplementationOnce(async path => {
+		await create(path);
+		folders.delete(path);
+		throw new Error('write outcome unknown');
+	});
+	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial', pendingMerge: true });
+	expect(folders.has('dir')).toBe(false);
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	drive.downloadFile.mockClear();
+	expect(await run({ store, review: async () => 'receive' })).toMatchObject({ downloads: 0, folderCreates: 0, pendingMerge: true });
+	expect(folders.has('dir')).toBe(false);
+	expect(drive.downloadFile).not.toHaveBeenCalled();
+	expect(drive.uploadFile).not.toHaveBeenCalled();
+});
+
+it('retains confirmed writes when recording the completion fails and Drive renames the file', async () => {
+	const { run, adapter, drive, files } = setup({}, { note: 'new' });
+	const append = adapter.append.getMockImplementation()!;
+	adapter.append.mockImplementation(async (path, data) => {
+		if (files.has('note')) throw new Error('disk full');
+		await append(path, data);
+	});
+	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial', pendingMerge: true });
+	expect(await adapter.read('note')).toBe('new');
+	await adapter.remove('note');
+	adapter.append.mockImplementation(append);
+	drive.listSubtree.mockResolvedValue({ note: { ...node('renamed', 'new'), id: 'note' } });
+	drive.downloadFile.mockClear();
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ store, review: async () => 'receive', forceFullScan: true })).toMatchObject({ downloads: 0, pendingMerge: true });
+	expect(drive.downloadFile).not.toHaveBeenCalled();
+	expect(files.has('renamed')).toBe(false);
+});
+
+it('ignores a damaged completion naming another Drive file while retaining the uncertain path', async () => {
+	const { run, adapter, app, drive } = setup({}, { done: 'new', other: 'retry' });
+	const stop = new AbortController();
+	drive.downloadFile.mockImplementation(async id => {
+		if (id === 'other') throw new Error('offline');
+		return bytes('new');
+	});
+	const create = app.vault.createBinary.getMockImplementation()!;
+	app.vault.createBinary.mockImplementationOnce(async (...args) => {
+		const file = await create(...args);
+		stop.abort(new Error('unloaded'));
+		return file;
+	});
+	const append = adapter.append.getMockImplementation()!;
+	adapter.append.mockImplementation((path, data) => append(path, data.replace('"done","done"', '"done","other"')));
+	await expect(run({ review: async () => 'receive', signal: stop.signal })).rejects.toThrow('unloaded');
+	await adapter.remove('done');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	drive.downloadFile.mockResolvedValue(bytes('retry')).mockClear();
+	expect(await run({ store, review: async () => 'receive' })).toMatchObject({ downloads: 1, pendingMerge: true });
+	expect(drive.downloadFile).toHaveBeenCalledExactlyOnceWith('other');
+	expect(await adapter.exists('done')).toBe(false);
+	expect(await adapter.read('other')).toBe('retry');
 });
 
 it.each(['returned', 'lost response'])('preserves a deliberate deletion after unload as createBinary finishes (%s)', async outcome => {
@@ -687,9 +793,15 @@ it.each(['returned', 'lost response'])('preserves a deliberate deletion after un
 });
 
 it.each(['write', 'replace'])('keeps the receive-only checkpoint across interrupted retry %s', async stage => {
-	const { run, adapter, drive } = setup({ draft: 'mine' }, { b: 'theirs' });
-	drive.downloadFile.mockRejectedValueOnce(new Error('outage'));
-	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial', pendingMerge: true });
+	const { run, adapter, drive } = setup({ draft: 'mine' }, { b: 'theirs', saved: 'done' });
+	drive.downloadFile.mockImplementation(async id => {
+		if (id === 'b') throw new Error('outage');
+		return bytes('done');
+	});
+	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial', pendingMerge: true, downloads: 1 });
+	expect(await adapter.read('saved')).toBe('done');
+	await adapter.remove('saved');
+	drive.downloadFile.mockResolvedValue(bytes('theirs')).mockClear();
 	if (stage === 'write') {
 		const write = adapter.write.getMockImplementation()!;
 		adapter.write.mockImplementationOnce(async (path, text) => {
@@ -704,10 +816,14 @@ it.each(['write', 'replace'])('keeps the receive-only checkpoint across interrup
 	const store = new SyncStore(adapter as never, '.obsidian', 'test');
 	expect(await run({ store, allowInitial: false })).toMatchObject({ status: 'cancelled', pendingMerge: true });
 	expect(await run({ store, review: async () => 'receive' })).toMatchObject({ downloads: 1, pendingMerge: true });
+	expect(drive.downloadFile).toHaveBeenCalledExactlyOnceWith('b');
+	expect(await adapter.exists('saved')).toBe(false);
 	expect(drive.uploadFile).not.toHaveBeenCalled();
 });
 
-it('reuses the verified sibling on single-file retry after Drive lost the upload response', async () => {
+it.each([
+	['file', 'file'], ['file', 'vault'], ['vault', 'file'],
+])('recognizes a lost copy upload after restarting from %s to %s sync', async (start, retry) => {
 	const onlyFile = 'a.md';
 	const { run, adapter, drive, cloud } = setup({ [onlyFile]: 'base' });
 	await run();
@@ -717,18 +833,50 @@ it('reuses the verified sibling on single-file retry after Drive lost the upload
 		cloud[name] = new TextDecoder().decode(content);
 		throw new Error('response lost');
 	});
-	const first = await run({ onlyFile });
+	const restart = (mode: string) => run({
+		store: new SyncStore(adapter as never, '.obsidian', 'test'),
+		...(mode === 'file' ? { onlyFile } : { forceFullScan: true }),
+	});
+	const first = await restart(start);
 	expect(first.status).toBe('partial');
 	const copy = first.conflicts[0]!;
-	const store = new SyncStore(adapter as never, '.obsidian', 'test');
-	expect(await run({ onlyFile, store })).toMatchObject({ status: 'ok', uploads: 1, downloads: 0, conflicts: [] });
+	expect(await restart(retry)).toMatchObject({ status: 'ok', uploads: 1, downloads: 0, conflicts: [] });
 	expect(cloud).toEqual({ 'a.md': 'mine', [copy]: 'theirs' });
 	expect(await adapter.read(copy)).toBe('theirs');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
 	expect((await store.load()).base[copy]?.id).toBe(copy);
+	expect(await run({ store })).toMatchObject({ status: 'ok', uploads: 0, downloads: 0 });
+	expect(drive.downloadFile).toHaveBeenCalledOnce();
 });
 
-it('does not resurrect a file after an unacknowledged local write and subsequent deletion', async () => {
-	const { run, adapter, app } = setup({}, { note: 'new' });
+it.each([
+	['file', 'ambiguous'], ['file', 'edited'], ['vault', 'ambiguous'], ['vault', 'edited'],
+])('stops a %s retry if the verified sibling becomes %s before updating the original', async (scope, change) => {
+	const onlyFile = 'a.md';
+	const { run, adapter, drive, cloud } = setup({ [onlyFile]: 'base' });
+	await run();
+	await adapter.write(onlyFile, 'mine');
+	cloud[onlyFile] = 'theirs';
+	drive.updateFile.mockRejectedValueOnce(new Error('offline'));
+	const first = await run({ forceFullScan: true });
+	expect(first.status).toBe('partial');
+	const copy = first.conflicts[0]!;
+	drive.requireUnchanged.mockImplementation(async item => {
+		if (item.id !== copy) return;
+		if (change === 'edited') cloud[copy] = 'edited';
+		const siblings = change === 'edited' ? [node(copy, 'edited')]
+			: [node(copy, 'theirs'), { ...node(copy, 'other'), id: 'duplicate' }];
+		drive.listChildren.mockResolvedValue([node(onlyFile, 'theirs'), ...siblings]);
+	});
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ onlyFile: scope === 'file' ? onlyFile : undefined, store }))
+		.toMatchObject({ status: 'partial', uploads: 0, downloads: 0 });
+	expect(cloud).toEqual({ [onlyFile]: 'theirs', [copy]: change === 'edited' ? 'edited' : 'theirs' });
+	expect(await adapter.read(onlyFile)).toBe('mine');
+});
+
+it.each(['note', 'renamed'])('does not resurrect a deleted unacknowledged local write as %s', async name => {
+	const { run, adapter, app, drive } = setup({}, { note: 'new' });
 	const create = app.vault.createBinary.getMockImplementation()!;
 	app.vault.createBinary.mockImplementationOnce(async (...args) => {
 		await create(...args);
@@ -736,9 +884,12 @@ it('does not resurrect a file after an unacknowledged local write and subsequent
 	});
 	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial' });
 	await adapter.remove('note');
+	drive.listSubtree.mockResolvedValue({ note: { ...node(name, 'new'), id: 'note' } });
 	const store = new SyncStore(adapter as never, '.obsidian', 'test');
-	expect(await run({ review: async () => 'receive', store })).toMatchObject({ downloads: 0 });
-	expect(await adapter.exists('note')).toBe(false);
+	for (const forceFullScan of [true, false]) {
+		expect(await run({ review: async () => 'receive', store, forceFullScan })).toMatchObject({ downloads: 0 });
+		expect(await adapter.exists(name)).toBe(false);
+	}
 });
 
 it('limits failure receipts to three affected paths and three copies while preserving retry advice', () => {
@@ -752,4 +903,117 @@ it('limits failure receipts to three affected paths and three copies while prese
 	expect(summary.match(/copy-path\d/g)).toHaveLength(3);
 	expect(summary).toMatch(/configuration.*preview sync/i);
 	expect(summary.length).toBeLessThanOrEqual(1200);
+});
+
+it.each(['original', 'copy'])('preserves a late local %s edit during Drive verification of a conflict update', async edit => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	drive.requireUnchanged.mockImplementation(async item => {
+		if (item.id !== 'a.md') return;
+		const copy = Object.keys(cloud).find(name => name !== 'a.md');
+		if (copy) await adapter.write(edit === 'copy' ? copy : 'a.md', 'edited');
+	});
+	const result = await run();
+	const copy = result.conflicts[0]!;
+	expect(result).toMatchObject({ status: 'partial', uploads: 1, errors: ['a.md'] });
+	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: 'theirs' });
+	expect(await adapter.read(copy)).toBe(edit === 'copy' ? 'edited' : 'theirs');
+	expect(await adapter.read('a.md')).toBe(edit === 'original' ? 'edited' : 'mine');
+});
+
+it('requires fresh approval if a saved conflict copy has a different Drive revision with identical bytes', async () => {
+	const { run, drive, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	drive.updateFile.mockRejectedValueOnce(new Error('offline'));
+	const copy = (await run()).conflicts[0]!;
+	let version = '1';
+	drive.listSubtree.mockImplementation(async () => ({
+		'a.md': node('a.md', 'theirs'), [copy]: { ...node(copy, 'theirs'), version },
+	}));
+	const result = await run({ forceFullScan: true, review: async data => {
+		if (data.changed) return false;
+		version = '2';
+		return 'sync';
+	} });
+	expect(result.status).toBe('cancelled');
+	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: 'theirs' });
+});
+
+it('does not upload over a Drive destination occupied while creating the local copy', async () => {
+	const { run, app, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	const create = app.vault.createBinary.getMockImplementation()!;
+	app.vault.createBinary.mockImplementationOnce(async (...args) => {
+		const file = await create(...args);
+		cloud[file.path] = 'other';
+		return file;
+	});
+	const result = await run();
+	const copy = result.conflicts[0]!;
+	expect(result).toMatchObject({ status: 'partial', uploads: 0 });
+	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: 'other' });
+	expect(await adapter.read(copy)).toBe('theirs');
+	expect(await adapter.read('a.md')).toBe('mine');
+});
+
+it('leaves a recovery copy excluded when it changes during the destination check', async () => {
+	const { run, adapter, drive, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	const copy = (await run({ review: async () => 'receive' })).conflicts[0]!;
+	drive.listChildren.mockImplementationOnce(async () => {
+		await adapter.write(copy, 'edited');
+		return [node('a.md', 'theirs')];
+	});
+	expect(await run()).toMatchObject({ status: 'partial', moves: 0, uploads: 0 });
+	expect(await adapter.read(copy)).toBe('edited');
+	expect(await adapter.read('a.md')).toBe('mine');
+	expect(cloud).toEqual({ 'a.md': 'theirs' });
+});
+
+it.each(['vault', 'file'])('stops %s sync when a new conflict copy becomes ambiguous after upload', async scope => {
+	const onlyFile = 'a.md';
+	const { run, adapter, drive, cloud } = setup({ [onlyFile]: 'base' });
+	await run();
+	await adapter.write(onlyFile, 'mine');
+	cloud[onlyFile] = 'theirs';
+	drive.requireUnchanged.mockImplementation(async item => {
+		if (item.id !== onlyFile)
+			drive.listChildren.mockResolvedValue([node(onlyFile, 'theirs'), item, { ...item, id: 'duplicate' }]);
+	});
+	const result = await run(scope === 'file' ? { onlyFile } : { forceFullScan: true });
+	expect(result).toMatchObject({ status: 'partial', uploads: 1 });
+	expect(cloud).toEqual({ [onlyFile]: 'theirs', [result.conflicts[0]!]: 'theirs' });
+	expect(await adapter.read(onlyFile)).toBe('mine');
+});
+
+it.each(['file', 'vault'])('does not reuse a copy of an earlier Drive revision on %s retry', async scope => {
+	const onlyFile = 'a.md';
+	const { run, drive, cloud, adapter } = setup({ [onlyFile]: 'mine' }, { [onlyFile]: 'theirs' });
+	let version = '1';
+	drive.listSubtree.mockImplementation(async () => Object.fromEntries(Object.entries(cloud).map(([id, content]) =>
+		[id, { ...node(id, content), version: id === onlyFile ? version : '1' }])));
+	drive.listChildren.mockImplementation(async () => Object.values(await drive.listSubtree()));
+	drive.updateFile.mockRejectedValueOnce(new Error('offline'));
+	const initial = await run();
+	expect(initial.status).toBe('partial');
+	version = '2';
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	const result = await run({ store, ...(scope === 'file' ? { onlyFile } : { forceFullScan: true }) });
+	expect(result).toMatchObject({ status: 'ok', uploads: 2, downloads: 1 });
+	expect(result.conflicts[0]).not.toBe(initial.conflicts[0]);
+	expect(cloud[initial.conflicts[0]!]).toBe('theirs');
+	expect(cloud[result.conflicts[0]!]).toBe('theirs');
+});
+
+it.each(['before', 'after'])('reuses a received conflict copy after unload %s its move', async stage => {
+	const { run, app, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	const received = await run({ review: async () => 'receive' });
+	const stop = new AbortController();
+	const rename = app.vault.rename.getMockImplementation()!;
+	app.vault.rename.mockImplementationOnce(async (...args) => {
+		if (stage === 'after') await rename(...args);
+		stop.abort(new Error('unload'));
+		throw new Error('interrupted');
+	});
+	await expect(run({ signal: stop.signal })).rejects.toThrow('unload');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ store, preview: true })).toMatchObject({ status: 'ok', downloads: 0, uploads: 2 });
+	expect(await adapter.exists(received.conflicts[0]!)).toBe(false);
+	expect(Object.values(cloud).sort()).toEqual(['mine', 'theirs']);
 });

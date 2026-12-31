@@ -36,6 +36,7 @@ function host(files: Record<string, string> = {}) {
 	const driveIO: { method: string; sent: number; received: number }[] = [];
 	const details: Element[] = [];
 	const writes = new Map<string, string>();
+	let uploadedCopy: DriveApiFile | undefined;
 	const remote = { ...note, version: '1' };
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
@@ -83,13 +84,14 @@ function host(files: Record<string, string> = {}) {
 		createDiv() { return new Element(); }
 	}
 
+	const saveData = vi.fn(async (data: object) => { Object.assign(settings, data); });
 	const obsidian = {
 		TFile, TFolder, Platform: { isDesktopApp: true },
 		Plugin: class {
 			cleanup: (() => void)[] = [];
 			constructor(public app: App, public manifest: PluginManifest) {}
 			loadData() { return structuredClone(settings); }
-			saveData(data: object) { Object.assign(settings, data); }
+			saveData = saveData;
 			register(clean: () => void) { this.cleanup.push(clean); }
 			registerEvent(clean: () => void) { this.register(clean); }
 			registerDomEvent(_el: unknown, name: string, fn: () => void) { this.register(on(name, fn)); }
@@ -139,6 +141,10 @@ function host(files: Record<string, string> = {}) {
 			descEl = new Element();
 			setDesc(text: string) { messages.push(text); return this; }
 			label = '';
+			addToggle(render: (toggle: this) => void) { render(this); return this; }
+			value = false;
+			setValue(value: boolean) { this.value = value; return this; }
+			onChange(fn: (value: boolean) => void) { buttons.set('Toggle', () => fn(!this.value)); return this; }
 			addButton(render: (button: this) => void) { render(this); return this; }
 			setButtonText(label: string) { this.label = label; return this; }
 			setDisabled() { return this; }
@@ -204,9 +210,10 @@ function host(files: Record<string, string> = {}) {
 								remote, { id: 'empty', name: 'Empty', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' },
 							] });
 						}
-						return ok({ files: remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents") ? [remote]
-							: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
-					case '/drive/v3/files/copy': return ok({ id: 'copy', name: 'Demo', mimeType: 'application/vnd.google-apps.folder' });
+						if (remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents"))
+							return ok({ files: uploadedCopy ? [remote, uploadedCopy] : [remote] });
+						return ok({ files: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
+					case '/drive/v3/files/copy': return ok(uploadedCopy ?? { id: 'copy', name: 'Demo', mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/folder': return ok({ id: 'folder', name: drive.folderName, mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/note':
 						if (drive.inaccessible) return { status: 403, text: 'token=fixture' };
@@ -227,12 +234,18 @@ function host(files: Record<string, string> = {}) {
 				const metadata = JSON.parse(parts[1]!.split('\r\n')[0]!) as { name?: string; id?: string };
 				const content = parts[2]!.split('\r\n--')[0]!;
 				uploads.push(content);
+				if (tree.wait) await tree.wait;
 				if (drive.failUpdate && method === 'PATCH') return { status: 403, text: 'Bearer fixture raw response' };
 				if (drive.failUpload) return { status: 403, text: 'Insufficient permissions' };
 				const name = metadata.name ?? remote.name;
 				writes.set(name, content);
-				return ok({ ...remote, id: metadata.id ?? remote.id, name, size: String(content.length),
-					md5Checksum: createHash('md5').update(content).digest('hex') });
+				const uploaded = { ...remote, id: metadata.id ?? remote.id, name, size: String(content.length),
+					md5Checksum: createHash('md5').update(content).digest('hex') };
+				if (metadata.id === 'copy') {
+					uploadedCopy = uploaded;
+					if (tree.items.length) tree.items.push(uploaded);
+				}
+				return ok(uploaded);
 			}
 			unexpected.push(method + ' ' + pathname);
 			return { status: 400, json: {} };
@@ -310,7 +323,7 @@ function host(files: Record<string, string> = {}) {
 		await flush();
 		return [...buttons.keys()];
 	}
-	return { buttons, platform: obsidian.Platform, overview, progress, active, driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	return { saveData, buttons, platform: obsidian.Platform, overview, progress, active, driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 export { host, statePath, cursorPath, note };

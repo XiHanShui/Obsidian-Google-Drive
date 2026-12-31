@@ -115,7 +115,7 @@ function fixture(
 		});
 		return runSync({
 			app: env.app as never,
-			accountId: 'account',
+			auth: { getAccountId: async () => 'account' },
 			store,
 			drive: drive as unknown as GoogleDriveClient,
 			pluginId,
@@ -294,7 +294,7 @@ it('aborts before applying a download or saving a checkpoint after unload', asyn
 	await expect(
 		runSync({
 			app: env.app as never,
-			accountId: 'account',
+			auth: { getAccountId: async () => 'account' },
 			pluginId,
 			drive: drive as unknown as GoogleDriveClient,
 			store,
@@ -313,7 +313,7 @@ it('refuses a different account even with an unchanged root name', async () => {
 	await expect(
 		runSync({
 			app: env.app as never,
-			accountId: 'other',
+			auth: { getAccountId: async () => 'other' },
 			pluginId,
 			drive: drive as unknown as GoogleDriveClient,
 			store,
@@ -337,6 +337,16 @@ it('checks local content again after the user reviews the deletion list', async 
 	expect((await run({ massDeleteThreshold: 1 }, { review })).status).toBe('cancelled');
 	expect(review).toHaveBeenCalledTimes(2);
 	expect(await env.adapter.read('a.md')).toBe('new');
+});
+
+it('does not trash Drive when a local directory is restored during the subtree check', async () => {
+	const { drive, env, run } = fixture({}, [], [['box', folder]]);
+	drive.listSubtree = async () => {
+		env.folders.add('box');
+		return {};
+	};
+	expect((await run()).status).toBe('partial');
+	expect(drive.trashFile).not.toHaveBeenCalled();
 });
 
 it('blocks folder trash when a new file appears after planning', async () => {
@@ -385,7 +395,7 @@ it('does not auto-bind an empty index or silently replace a damaged one', async 
 	const sync = () =>
 		runSync({
 			app: env.app as never,
-			accountId: 'account',
+			auth: { getAccountId: async () => 'account' },
 			pluginId,
 			drive: drive as unknown as GoogleDriveClient,
 			store,
@@ -418,7 +428,7 @@ it.each([false, true])(
 			listSubtree: async (id: string) =>
 				Object.fromEntries(Object.entries(nodes).filter(([, n]) => id === 'root' || n.parentId === id)),
 			requireUnchanged: async (n: RemoteNode) => expect(nodes[n.id]).toEqual(n),
-			getNode: async () => ({ ...node('f', 'a.md', 'dir'), trashed: true }),
+			getNode: async (id: string) => ({ ...(id === 'dir' ? folder : node('f', 'a.md', 'dir')), trashed: true }),
 			createFolder: async () => (nodes.dir = folder),
 			uploadFile: async (name: string, parent: string, content: ArrayBuffer) =>
 				(nodes.f = node('f', name, parent, new TextDecoder().decode(content))),
@@ -435,7 +445,7 @@ it.each([false, true])(
 		async function sync(device: 0 | 1) {
 			const result = await runSync({
 				app: (device === 0 ? desktop : mobile).app as never,
-				accountId: 'account',
+				auth: { getAccountId: async () => 'account' },
 				pluginId,
 				drive: drive as unknown as GoogleDriveClient,
 				store: stores[device]!,
@@ -569,7 +579,7 @@ it.each([true, false])('renames an intact nested directory once, onDrive = %s', 
 	drive.listChanges.mockResolvedValue({ changes: [], newStartPageToken: 'after' });
 	const next = await runSync({
 		app: env.app as never,
-		accountId: 'account',
+		auth: { getAccountId: async () => 'account' },
 		store,
 		drive: drive as unknown as GoogleDriveClient,
 		pluginId,
@@ -585,6 +595,42 @@ it('refuses to move a changed remote subtree, keeping the previous checkpoint', 
 	expect(move).not.toHaveBeenCalled();
 	expect(drive.trashFile).not.toHaveBeenCalled();
 	expect((await store.load()).changesPageToken).toBe('token');
+});
+
+it('keeps the local folder when an empty Drive subfolder appears after a matching review', async () => {
+	const { env, drive, run } = renameFixture(false);
+	const listSubtree = drive.listSubtree;
+	drive.listSubtree = async () => ({ ...await listSubtree(), late: node('late', 'new', 'sub', null) });
+	const result = await run({}, { preview: true });
+	expect(result.status).toBe('partial');
+	expect(env.app.fileManager.renameFile).not.toHaveBeenCalled();
+	expect(await env.adapter.read('box/nested/b.md')).toBe('second');
+});
+
+it('protects a Drive child added while verifying the local directory after review', async () => {
+	const { run, move, env, drive } = renameFixture(true);
+	const list = env.adapter.list.getMockImplementation()!;
+	const children = await drive.listSubtree() as Record<string, RemoteNode>;
+	drive.listSubtree = async () => ({ ...children });
+	env.adapter.list.mockImplementation(async path => {
+		if (path === 'new') children.late = node('late', 'unreviewed.md', 'dir', 'unreviewed');
+		return list(path);
+	});
+	expect(await run({}, { preview: true })).toMatchObject({ status: 'partial', moves: 0 });
+	expect(move).not.toHaveBeenCalled();
+});
+
+it('keeps the Drive folder when a local child changes during the final subtree check', async () => {
+	const { env, drive, move, run } = renameFixture(true);
+	const listSubtree = drive.listSubtree;
+	drive.listSubtree = async () => {
+		env.files.set('new/nested/b.md', { content: bytes('edited'), mtime: 1000 });
+		return listSubtree();
+	};
+	const result = await run({}, { preview: true });
+	expect(result.status).toBe('partial');
+	expect(move).not.toHaveBeenCalled();
+	expect(await env.adapter.read('new/nested/b.md')).toBe('edited');
 });
 
 it('does not relocate a hidden local child when receiving a folder rename', async () => {
@@ -751,7 +797,9 @@ it('reviews trash separately and reports all files and folders, including a sing
 		['gone', node('g', 'gone', 'root', null)], ['gone/b.md', node('b', 'b.md', 'g')],
 	]);
 	drive.listSubtree = async () => ({ sub, a });
-	drive.getNode.mockResolvedValue({ ...node('b', 'b.md', 'g'), trashed: true });
+	drive.getNode.mockImplementation(async id => ({
+		...(id === 'g' ? node('g', 'gone', 'root', null) : node('b', 'b.md', 'g')), trashed: true,
+	}));
 	drive.listChanges.mockResolvedValue({
 		changes: [{ fileId: 'g', file: { id: 'g', name: 'gone', mimeType: 'application/vnd.google-apps.folder', trashed: true } }],
 		newStartPageToken: 'next',
@@ -824,7 +872,7 @@ it.each([
 	await env.adapter.write(path, 'new');
 	drive.updateFile.mockResolvedValue(node('f', file, 'dir', 'new'));
 	const result = await runSync({
-		app: env.app as never, accountId: 'account', pluginId,
+		app: env.app as never, auth: { getAccountId: async () => 'account' }, pluginId,
 		drive: drive as unknown as GoogleDriveClient, store,
 		settings: { ...DEFAULT_SETTINGS, syncConfigDir: config },
 		review: async ({ plan }) => {

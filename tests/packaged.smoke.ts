@@ -226,6 +226,22 @@ it('counts identical files separately from affected paths and transfers nothing'
 	stop();
 });
 
+it('stops a one-click ribbon upload if the cached Google account changed after startup', async () => {
+	const { load, adapter, select, drive, uploads, account, messages } = upgrade(true);
+	drive.allowUpload = true;
+	const stop = await load();
+	const cursor = await adapter.read(cursorPath);
+	const before = await adapter.read(statePath);
+	await adapter.write('note.md', 'private edit');
+	account.permissionId = 'another-account';
+	await select('Sync vault with Google Drive');
+	expect(uploads).toEqual([]);
+	expect(messages.at(-1)).toMatch(/account changed/i);
+	expect(await adapter.read(statePath)).toBe(before);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	stop();
+});
+
 it('invalidates approval if the signed-in account changed during preview', async () => {
 	const { load, select, adapter, messages, requests, account } = host();
 	const stop = await load();
@@ -277,6 +293,25 @@ async function editPreview(initialEdit = true) {
 	return { ...fixture, edit, stop };
 }
 
+it('keeps polling on time when the focus trigger changes and applies the saved choice after reload', async () => {
+	const { setting, load, listeners, cursors } = upgrade(true);
+	const stop = await load();
+	await vi.advanceTimersByTimeAsync(179000);
+	await setting('Startup, focus, edits and polling', 'Automatic triggers');
+	await setting('Sync on window focus', 'Toggle');
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(999);
+	expect(cursors).toHaveLength(1);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(cursors).toHaveLength(2);
+	stop();
+	const unload = await load();
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(cursors).toHaveLength(4);
+	unload();
+});
+
 it('keeps the original edit deadline when a preview closes at second four', async () => {
 	const { select, uploads, messages, cursors, stop } = await editPreview();
 	expect(messages.join(' ')).toMatch(/closing.*applies no changes/i);
@@ -322,6 +357,48 @@ it('includes the latest edit in one overdue run and does not retry a rejected up
 	await vi.advanceTimersByTimeAsync(90000);
 	expect(cursors).toHaveLength(2);
 	expect(uploads).toEqual(['latest']);
+	stop();
+});
+
+it('retains an edit approved after a changed preview without automatically retrying a rejected upload', async () => {
+	const { adapter, listeners, select, drive, uploads, cursors, stop } = await editPreview(false);
+	const mtime = (await adapter.stat('note.md'))!.mtime;
+	await adapter.writeBinary('note.md', new TextEncoder().encode('xyz').buffer, { mtime });
+	listeners.get('modify')!({ path: 'note.md' });
+	await select('Sync now');
+	drive.failUpload = true;
+	await select('Sync now');
+	expect(uploads).toEqual(['xyz']);
+	const runs = cursors.length;
+	await vi.advanceTimersByTimeAsync(90000);
+	expect(cursors).toHaveLength(runs);
+	expect(uploads).toEqual(['xyz']);
+	drive.failUpload = false;
+	await select('sync-now');
+	expect(uploads).toEqual(['xyz', 'xyz']);
+	stop();
+});
+
+it.each(['first', 'later'])('coalesces same-stat edits during an upload ending with %s', async text => {
+	const { adapter, listeners, select, remote, tree, uploads, cursors, stop } = await editPreview();
+	let finish!: () => void;
+	tree.wait = new Promise<void>(resolve => { finish = resolve; });
+	await select('Sync now');
+	expect(uploads).toEqual(['first']);
+	const runs = cursors.length;
+	const mtime = (await adapter.stat('note.md'))!.mtime;
+	for (const version of ['draft', text]) {
+		await adapter.writeBinary('note.md', new TextEncoder().encode(version).buffer, { mtime });
+		listeners.get('modify')!({ path: 'note.md' });
+	}
+	await vi.advanceTimersByTimeAsync(16000);
+	expect(cursors).toHaveLength(runs);
+	remote.md5Checksum = createHash('md5').update('first').digest('hex');
+	remote.size = '5';
+	finish();
+	await vi.advanceTimersByTimeAsync(90000);
+	expect(uploads).toEqual(text === 'first' ? ['first'] : ['first', 'later']);
+	expect(cursors).toHaveLength(runs + (text === 'first' ? 0 : 1));
 	stop();
 });
 
@@ -372,6 +449,52 @@ it('stops when the app marker and the folder name resolve to different destinati
 	await select('sync-now');
 	expect(messages.join(' ')).toMatch(/multiple Drive folders.*rename/i);
 	expect(drive.created).toEqual([]);
+	expect(await adapter.exists(statePath)).toBe(false);
+	stop();
+});
+
+it('never looks up a replacement when the saved binding vanishes during review', async () => {
+	const { load, select, settings, adapter, messages, requests, uploads } = upgrade(true);
+	settings.syncOnStartup = false;
+	const stop = await load();
+	await adapter.write('note.md', 'new');
+	await select('preview-sync');
+	await adapter.remove(statePath);
+	requests.length = 0;
+	await select('Sync now');
+	expect(requests).not.toContain('/drive/v3/files');
+	expect(messages.at(-1)).toMatch(/check your account and folder/i);
+	expect(uploads).toEqual([]);
+	expect(await adapter.exists(statePath)).toBe(false);
+	stop();
+});
+
+it('keeps approval for unchanged downloads when only a skipped local draft is edited', async () => {
+	const { load, select, adapter, uploads, messages } = host({ 'draft.md': 'draft' });
+	const stop = await load();
+	await select('preview-sync');
+	await select('Receive only');
+	await adapter.write('draft.md', 'still private');
+	await select('Confirm downloads');
+	expect(await adapter.exists('note.md')).toBe(true);
+	expect(await adapter.read('note.md')).toBe('abc');
+	expect(await adapter.read('draft.md')).toBe('still private');
+	expect(uploads).toEqual([]);
+	expect(messages.at(-1)).toMatch(/↑0 ↓1.*1 skipped.*Automatic sync paused/i);
+	stop();
+});
+
+it('stops first receipt when the reviewed folder disappears instead of offering to create another', async () => {
+	const { load, select, drive, messages, adapter, uploads } = host({ 'draft.md': 'keep' });
+	const stop = await load();
+	await select('preview-sync');
+	await select('Receive only');
+	drive.tagged = false;
+	await select('Confirm downloads');
+	expect(messages.at(-1)).toMatch(/check your account and folder/i);
+	expect(drive.created).toEqual([]);
+	expect(uploads).toEqual([]);
+	expect(await adapter.exists('note.md')).toBe(false);
 	expect(await adapter.exists(statePath)).toBe(false);
 	stop();
 });
@@ -611,10 +734,44 @@ it('protects an unlisted new child on the final subtree check even when the coun
 	stop();
 });
 
+it('reviews a revised child again when only the parent appears in Drive trash changes', async () => {
+	const { select, stop, tree, adapter, messages } = await trackedNotes(1, true);
+	const [parent, child] = tree.items;
+	parent!.trashed = true;
+	tree.changes.push({ fileId: 'box', file: parent! });
+	Object.assign(child!, { trashed: true, version: '2' });
+	await select('sync-now');
+	expect(messages).toContain('Trash on this device · 1 file, 1 folder');
+	child!.version = '3';
+	await select('Sync now');
+	expect(messages.join(' ')).toMatch(/changes detected during review/i);
+	expect(await adapter.read('Box/0.md')).toBe('abc');
+	await select('Close preview');
+	stop();
+});
+
+it.each(['moved', 'inaccessible'])('keeps the %s child when the deletion feed still reports trash', async mode => {
+	const { select, stop, tree, drive, adapter, messages, fileManager } = await trackedNotes(1, true);
+	for (const item of tree.items) {
+		item.trashed = true;
+		tree.changes.push({ fileId: item.id, file: { ...item } });
+	}
+	await select('sync-now');
+	expect(messages).toContain('Trash on this device · 1 file, 1 folder');
+	if (mode === 'moved') Object.assign(tree.items[1]!, { trashed: false, parents: ['outside'] });
+	else drive.failedPath = '/drive/v3/files/id0';
+	await select('Sync now');
+	expect(fileManager.trashFile).not.toHaveBeenCalled();
+	expect(await adapter.read('Box/0.md')).toBe('abc');
+	expect(messages.at(-1)).toMatch(/1 failed/);
+	stop();
+});
+
 it('sends a reviewed Drive deletion through the vault trash preference', async () => {
-	const { load, settings, tree, fileManager, select, adapter, messages } = upgrade(true);
+	const { load, settings, tree, fileManager, select, adapter, messages, remote } = upgrade(true);
 	settings.syncOnStartup = false;
-	tree.changes.push({ fileId: note.id, file: { ...note, trashed: true } });
+	Object.assign(remote, { trashed: true });
+	tree.changes.push({ fileId: note.id, file: remote });
 	const stop = await load();
 	await select('preview-sync');
 	expect(messages).toContain('Trash on this device · 1 file, 0 folders');
@@ -1178,6 +1335,78 @@ it('never applies a draft bookmark upload after switching to receive only', asyn
 	unload();
 });
 
+it.each(['completion', 'failed settings save'])('keeps an unrelated deadline through diagnostics and file sync until %s', async outcome => {
+	const { load, select, panel, settings, tree, drive, listeners, adapter, uploads, cursors, saveData, setting, messages } = upgrade(true);
+	Object.assign(settings, { syncOnStartup: false, pollIntervalMin: 0 });
+	drive.allowUpload = true;
+	const stop = await load();
+	await adapter.write('pending.md', 'other edit');
+	listeners.get('create')!({ path: 'pending.md' });
+	await vi.advanceTimersByTimeAsync(6000);
+	await select('check-sync-health');
+	await select('deep-verify-sync');
+	const checked = cursors.length;
+	await adapter.write('note.md', 'one');
+	let finish!: () => void;
+	tree.wait = new Promise<void>(resolve => { finish = resolve; });
+	await panel();
+	await select('Sync this file with Drive');
+	expect(uploads).toEqual(['one']);
+	await adapter.write('note.md', 'two');
+	listeners.get('modify')!({ path: 'note.md' });
+	if (outcome === 'failed settings save') {
+		saveData.mockRejectedValueOnce(new Error('disk full'));
+		await setting('Startup, focus, edits and polling', 'Automatic triggers');
+		await setting('Auto sync after local edits', 'Toggle');
+		expect(messages.join(' ')).toMatch(/could not save settings/i);
+	}
+	await vi.advanceTimersByTimeAsync(7000);
+	expect(cursors).toHaveLength(checked);
+	finish();
+	await vi.advanceTimersByTimeAsync(1);
+	expect(uploads).toContain('other edit');
+	expect(cursors).toHaveLength(checked + 1);
+	stop();
+});
+
+it.each(['file', 'vault'])('keeps one copy across reloads and repeated original failures starting with %s sync', async start => {
+	const { load, settings, select, panel, tree, adapter, cursors, drive, writes, uploads, remote, requests } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.allowUpload = drive.failUpdate = true;
+	await adapter.write('note.md', 'mine');
+	remote.md5Checksum = createHash('md5').update('def').digest('hex');
+	tree.items.push(remote);
+	tree.media.set('note.md', 'def');
+	tree.changes.push({ fileId: remote.id, file: remote });
+	async function sync(mode: string) {
+		const stop = await load();
+		if (mode === 'file') {
+			const before = cursors.length;
+			await panel();
+			await select('Sync this file with Drive');
+			expect(cursors).toHaveLength(before);
+		} else await select('sync-now');
+		stop();
+	}
+	await sync(start);
+	const [copy] = writes.keys();
+	expect(copy).toMatch(/^note \(conflict .+\)\.md$/);
+	expect(await adapter.read(copy!)).toBe('def');
+	const uploaded = tree.items.find(item => item.name === copy)!;
+	tree.changes.push({ fileId: uploaded.id, file: uploaded });
+	await sync(start === 'file' ? 'vault' : 'file');
+	expect([...writes]).toEqual([[copy, 'def']]);
+	drive.failUpdate = false;
+	await sync(start);
+	expect([...writes]).toEqual([[copy, 'def'], ['note.md', 'mine']]);
+	expect(uploads).toEqual(['def', 'mine', 'mine', 'mine']);
+	remote.md5Checksum = createHash('md5').update('mine').digest('hex');
+	remote.size = '4';
+	await sync('vault');
+	expect(uploads).toHaveLength(4);
+	expect(requests.filter(path => path.endsWith('?alt=media'))).toHaveLength(1);
+});
+
 it('syncs a selected note past unrelated Drive duplicates without consuming the next edit or a stale account', async () => {
 	const { load, settings, select, panel, tree, messages, adapter, cursors, drive, writes, account, listeners } = upgrade(true);
 	settings.syncOnStartup = false;
@@ -1514,20 +1743,45 @@ it('closes a single deletion preview without a write and keeps the next focus sy
 	stop();
 });
 
-it('retries just one interrupted download after reload while the other note and private draft stay local', async () => {
-	const { load, select, requests, adapter, tree, driveIO, messages } = host({ 'draft.md': 'private' });
+it('retries just one interrupted download after reload, keeping edits, drafts and deletions despite Drive renames', async () => {
+	const source = upgrade(true);
+	source.settings.syncOnStartup = false;
+	source.drive.allowUpload = true;
+	const close = await source.load();
+	await source.adapter.write('note.md', 'def');
+	await source.select('Sync vault with Google Drive');
+	close();
+
+	const { load, select, requests, adapter, tree, driveIO, messages } = host({
+		'draft.md': 'private', 'same.md': 'abc', 'both.md': 'mine',
+	});
 	const missing = { ...note, id: 'other', name: 'other.md' };
-	tree.items.push(note, missing);
+	const removed = { ...note, id: 'removed', name: 'removed.md' };
+	const folder = { id: 'box', name: 'Box', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' };
+	tree.media = source.writes;
+	tree.items.push({ ...note, md5Checksum: '4ed9407630eb1000c0f6b63842defa7d' }, missing, removed, folder,
+		{ ...note, id: 'same', name: 'same.md' }, { ...note, id: 'both', name: 'both.md' });
 	tree.interrupt = missing.id;
 	const stop = await load();
 	await select('sync-now');
 	await select('Receive only');
 	await select('Confirm downloads');
 	expect(messages.at(-1)).toMatch(/1 failed/);
-	expect(await adapter.read('note.md')).toBe('abc');
+	expect(await adapter.read('note.md')).toBe('def');
+	expect(requests).not.toContain('/drive/v3/files/same?alt=media');
+	expect(await adapter.read('removed.md')).toBe('abc');
+	expect(await adapter.exists('Box')).toBe(true);
+	const copies = (await adapter.list('GDrive recovery')).files;
+	expect(copies).toHaveLength(1);
+	expect(await adapter.read(copies[0]!)).toBe('abc');
 	expect(await adapter.exists('other.md')).toBe(false);
 	stop();
 
+	await adapter.remove('removed.md');
+	await adapter.rmdir('Box');
+	removed.name = 'renamed.md';
+	folder.name = 'Moved';
+	tree.items.push({ ...note, id: 'child', name: 'child.md', parents: ['box'] });
 	tree.interrupt = '';
 	requests.length = 0;
 	const unload = await load();
@@ -1542,6 +1796,11 @@ it('retries just one interrupted download after reload while the other note and 
 	expect(await adapter.read('other.md')).toBe('abc');
 	expect(await adapter.read('note.md')).toBe('offline edit');
 	expect(await adapter.read('draft.md')).toBe('private');
+	expect(await adapter.read('both.md')).toBe('mine');
+	expect((await adapter.list('GDrive recovery')).files).toEqual(copies);
+	expect(await adapter.exists('renamed.md')).toBe(false);
+	expect(await adapter.exists('Moved')).toBe(false);
+	expect(await source.adapter.read('note.md')).toBe('def');
 	expect(driveIO.every(io => io.method === 'GET')).toBe(true);
 	unload();
 });
@@ -1584,4 +1843,115 @@ it.each(['export', 'report', 'log'])('closes the %s panel on unload', async pane
 	}
 	stop();
 	expect(buttons.size).toBe(0);
+});
+
+it.each(['Drive version', 'edit', 'partial file', 'folder'])('reviews a changed recovery copy again before merging · %s', async change => {
+	const { load, select, adapter, messages, expand, requests, writes, drive, remote, tree } = host({ 'note.md': 'mine' });
+	const unload = await load();
+	await select('sync-now');
+	await select('Receive only');
+	await select('Confirm downloads');
+	const [copy] = (await adapter.list('GDrive recovery')).files;
+	unload();
+
+	const stop = await load();
+	drive.allowUpload = true;
+	await select('sync-now');
+	await select('Review two-way sync');
+	expand();
+	expect(messages.join(' ')).toContain('Move recovery copy and upload it · ' + copy);
+	if (change === 'Drive version') {
+		remote.version = '2';
+		tree.changes.push({ fileId: remote.id, file: remote });
+	} else if (change === 'folder') {
+		await adapter.remove(copy!);
+		await adapter.mkdir(copy!);
+	} else await adapter.write(copy!, change === 'edit' ? 'xyz' : 'ab');
+	messages.length = 0;
+	await select('Enable two-way sync');
+	expect(messages.join(' ')).toContain('Changes detected during review');
+	expect(writes.size).toBe(0);
+	await select('Review two-way sync');
+	expand();
+	expect(messages.join(' ')).toMatch(/Two-way sync · ↑ 2 +↓ 1.*Save Drive version on both sides/);
+	await select('Enable two-way sync');
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(2);
+	if (change === 'folder') expect((await adapter.stat(copy!))?.type).toBe('folder');
+	else expect(await adapter.read(copy!)).toBe(change === 'edit' ? 'xyz' : change === 'partial file' ? 'ab' : 'abc');
+	expect(writes.get('note.md')).toBe('mine');
+	stop();
+});
+
+it.each(['before', 'after'])('recovers a failure %s moving a received copy without fetching the first device edit twice', async stage => {
+	const a = upgrade(true);
+	a.settings.syncOnStartup = false;
+	a.drive.allowUpload = true;
+	const close = await a.load();
+	await a.adapter.write('note.md', 'def');
+	await a.select('Sync vault with Google Drive');
+	close();
+
+	const { adapter, drive, driveIO, expand, load, messages, requests, select, settings, tree, uploads, vault, writes } = host({ 'note.md': 'mine' });
+	drive.allowUpload = true;
+	settings.syncOnStartup = false;
+	tree.media = a.writes;
+	tree.items.push({ ...note, md5Checksum: '4ed9407630eb1000c0f6b63842defa7d' });
+	const unload = await load();
+	await select('sync-now');
+	await select('Receive only');
+	await select('Confirm downloads');
+	const copies = (await adapter.list('GDrive recovery')).files;
+	expect(copies).toHaveLength(1);
+	expect(await adapter.read(copies[0]!)).toBe('def');
+	expect(await adapter.read('note.md')).toBe('mine');
+	expect(driveIO.every(io => io.method === 'GET')).toBe(true);
+	await select('sync-now');
+	await select('Review two-way sync');
+	const rename = vault.rename.getMockImplementation()!;
+	vault.rename.mockImplementationOnce(async (file, path) => {
+		if (stage === 'after') await rename(file, path);
+		throw new Error('Move interrupted');
+	});
+	await select('Enable two-way sync');
+	expect(messages.at(-1)).toContain('1 failed');
+	expect(uploads).toEqual([]);
+	unload();
+
+	messages.length = 0;
+	const stop = await load();
+	await select('preview-sync');
+	expand();
+	expect(messages.join(' ')).toMatch(/Two-way sync · ↑ 2 +↓ 0/);
+	const effect = messages.find(m => m.startsWith('note.md · Keep local and update Drive'));
+	expect(effect).toContain(stage === 'before' ? 'Move recovery copy and upload it · ' + copies[0] : 'Reuse ');
+	const destination = effect?.split(' → ')[1];
+	expect(destination).toMatch(/^note \(conflict .+\)\.md$/);
+	await select('Sync now');
+	expect(writes.get(destination!)).toBe('def');
+	expect(await adapter.read(destination!)).toBe('def');
+	expect(await adapter.exists(copies[0]!)).toBe(false);
+	expect(writes.get('note.md')).toBe('mine');
+	await select('sync-now');
+	expect(uploads).toEqual(['def', 'mine']);
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
+	expect(await a.adapter.read('note.md')).toBe('def');
+	stop();
+});
+
+it('blocks a late Drive collision at the reviewed conflict destination before writing either version', async () => {
+	const { load, select, adapter, messages, expand, writes, drive, tree, remote } = host({ 'note.md': 'mine' });
+	drive.allowUpload = true;
+	const stop = await load();
+	await select('preview-sync');
+	await select('Merge both sides');
+	expand();
+	const copy = messages.find(text => text.startsWith('note.md · Keep local and update Drive'))!.split(' → ')[1]!;
+	drive.onDownload = () => {
+		tree.items.push(remote, { ...remote, id: 'occupied', name: copy });
+	};
+	await select('Confirm merge');
+	expect(writes.size).toBe(0);
+	expect(await adapter.exists(copy)).toBe(false);
+	expect(await adapter.read('note.md')).toBe('mine');
+	stop();
 });

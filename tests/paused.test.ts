@@ -42,6 +42,7 @@ async function pair() {
 			changes: changes.slice(Number(token)), newStartPageToken: String(changes.length),
 		}),
 		listSubtree: async () => ({ ...nodes }),
+		listChildren: async () => Object.values(nodes),
 		requireUnchanged: async (n: RemoteNode) => expect(nodes[n.id]).toEqual(n),
 		uploadFile: async (name: string, _parent: string, content: ArrayBuffer) =>
 			write(String(changes.length), name, content),
@@ -52,7 +53,7 @@ async function pair() {
 		const { app, adapter, files } = createInMemoryEnv(local, []);
 		async function sync(settings: Partial<PluginSettings> = {}, opts: Partial<SyncExecutorOptions> = {}) {
 			const result = await runSync({
-				app: app as never, accountId: 'account', pluginId: 'test', drive: drive as never,
+				app: app as never, auth: { getAccountId: async () => 'account' }, pluginId: 'test', drive: drive as never,
 				store: new SyncStore(adapter as never, '.obsidian', 'test'),
 				settings: { ...DEFAULT_SETTINGS, ...settings }, allowInitial: true, review: async () => 'sync', ...opts,
 			});

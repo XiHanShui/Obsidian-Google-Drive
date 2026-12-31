@@ -2,7 +2,7 @@ import { type ConfigChoices, preference, resolveConfig } from '../sync/config-co
 import type GDriveVaultSyncPlugin from '../main';
 import { pauseChoices, pauseLabel } from './pause-modal';
 import { Modal, Notice, Setting, TFile } from 'obsidian';
-import type { Decision, ReviewData } from '../sync/prepare';
+import type { Decision, ReviewData } from '../sync/approval';
 import type { PluginSettings, SyncAction, SyncPlan } from '../types';
 import { affectedItems, conflictEffect } from '../sync/effects';
 import { RECOVERY_DIR } from '../utils/path';

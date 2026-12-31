@@ -1,7 +1,7 @@
-import { prepareSync, type SyncExecutorOptions } from './prepare';
+import { prepareSync, type SyncContext } from './prepare';
 import { matchesTarget, syncTarget, requireRoot, ROOT_ERROR, SyncCheckError } from './remote';
 
-export async function checkHealth(options: SyncExecutorOptions, mode: 'quick' | 'deep') {
+export async function checkHealth(options: SyncContext, mode: 'quick' | 'deep') {
 	const { app, settings, accountId, store, drive, signal } = options;
 	const state = await store.load().catch(() => {
 		throw new SyncCheckError('Could not read the local index. Check local storage and retry.');

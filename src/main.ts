@@ -23,21 +23,14 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	private settingsTab!: GDriveSettingTab;
 	private ribbonEl: HTMLElement | null = null;
 	private statusBarEl: HTMLElement | null = null;
-	private active?: AbortController;
-	private savingConnection = false;
-	private pendingSettings = 0;
 	private settingsWrite = Promise.resolve();
 	private disposed = false;
-	private scheduler?: SyncScheduler;
+	private scheduler!: SyncScheduler;
 
 	get unloadSignal() { return this.lifetime.signal; }
 
 	get isBusy() {
-		return !!this.active || this.savingConnection || this.pendingSettings > 0;
-	}
-
-	cancelSync() {
-		this.active?.abort();
+		return this.scheduler.isBusy;
 	}
 
 	async resetIndex() {
@@ -46,20 +39,17 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			new Notice('Wait for sync to finish.');
 			return;
 		}
-		const controller = new AbortController();
-		this.active = controller;
 		try {
-			if (!await confirmReset(this.app, controller.signal) || controller.signal.aborted) return;
-			await this.store.reset();
-			if (this.disposed) return;
-			this.setStatus('Drive: Setup required', 'idle');
-			this.settingsTab.redrawIfOpen();
-			new Notice('Index reset. Start a manual sync to review the target and set up this vault.');
+			await this.scheduler.withOperation(async signal => {
+				if (!await confirmReset(this.app, signal) || signal.aborted) return;
+				await this.store.reset();
+				if (this.disposed) return;
+				this.setStatus('Drive: Setup required', 'idle');
+				this.settingsTab.redrawIfOpen();
+				new Notice('Index reset. Start a manual sync to review the target and set up this vault.');
+			});
 		} catch {
 			if (!this.disposed) new Notice('Could not reset the index. Check local storage and try again.');
-		} finally {
-			this.active = undefined;
-			if (!this.disposed) this.scheduler?.finish();
 		}
 	}
 
@@ -79,6 +69,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		);
 		this.register(() => this.auth.dispose());
 
+		this.scheduler = new SyncScheduler(this, automaticPause => this.persistSettings(() => ({ automaticPause })));
 		this.settingsTab = new GDriveSettingTab(this.app, this);
 		this.addSettingTab(this.settingsTab);
 		registerTools(this);
@@ -119,10 +110,9 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			callback: () => this.openLog(),
 		});
 
+		const lifetime = this.unloadSignal;
 		this.app.workspace.onLayoutReady(() => {
-			if (this.disposed) return;
-			this.scheduler = new SyncScheduler(this);
-			this.scheduler.start();
+			if (!lifetime.aborted) this.scheduler.start();
 		});
 	}
 
@@ -130,7 +120,6 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.disposed = true;
 		this.setup?.close();
 		this.lifetime.abort();
-		this.cancelSync();
 		this.scheduler?.stop();
 	}
 
@@ -158,16 +147,11 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			oauthScope: data.oauthScope ?? 'drive.file',
 			remoteFolderName: data.remoteFolderName?.trim() ?? '',
 		};
-		if (this.isBusy) throw new Error('Wait for sync to finish.');
-		this.savingConnection = true;
-		try {
+		await this.scheduler.withOperation(async () => {
 			await this.persistSettings(() => next);
-			if (this.disposed) return;
 			this.auth.clearCachedAccessToken();
-		} finally {
-			this.savingConnection = false;
-			if (!this.disposed) this.scheduler?.finish();
-		}
+		});
+		if (this.disposed) return;
 		this.updateConnectionStatus();
 		this.settingsTab.redrawIfOpen();
 	}
@@ -182,16 +166,14 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 	async pauseAutomatic(minutes?: number, reviewing = false) {
 		if (this.disposed) return;
-		if (this.active && !reviewing) new Notice('Finishing active operations and saving progress before stopping.');
-		this.settings.automaticPause = minutes ? Date.now() + minutes * 60000 : 'manual';
-		this.scheduler?.refresh();
-		this.updateConnectionStatus();
+		if (this.isBusy && !reviewing) new Notice('Finishing active operations and saving progress before stopping.');
 		try {
-			await this.persistSettings();
+			await this.scheduler.pause(minutes);
+			if (this.disposed) return;
 			this.settingsTab.redrawIfOpen();
 			new Notice(pauseLabel(this.settings.automaticPause));
 		} catch {
-			new Notice('Paused for this session. Could not save the pause. Check local storage.');
+			if (!this.disposed) new Notice('Paused for this session. Could not save the pause. Check local storage.');
 		}
 	}
 
@@ -206,7 +188,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	}
 
 	// 输入框可能连续提交。串行合并已保存的设置，失败时保持原调度与筛选规则。
-	private persistSettings(change: () => Partial<PluginSettings> = () => ({})) {
+	private persistSettings(change: () => Partial<PluginSettings>) {
 		const signal = this.unloadSignal;
 		const write = this.settingsWrite.then(async () => {
 			signal.throwIfAborted();
@@ -221,11 +203,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 	async saveSettings(change: () => Partial<PluginSettings>) {
 		if (this.disposed) return false;
-		this.pendingSettings++;
-		this.cancelSync();
 		try {
-			await this.persistSettings(change);
-			this.scheduler?.refresh();
+			await this.scheduler.saveSettings(() => this.persistSettings(change));
 			return true;
 		} catch {
 			if (!this.disposed) {
@@ -233,9 +212,6 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				new Notice('Could not save settings. Check local storage and try again.');
 			}
 			return false;
-		} finally {
-			this.pendingSettings--;
-			if (!this.disposed && !this.isBusy) this.scheduler?.finish();
 		}
 	}
 
@@ -281,18 +257,11 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			if (request.manual) new Notice('Google Drive sync is already running.');
 			return null;
 		}
-		const controller = new AbortController();
-		this.active = controller;
-		try {
-			return await runWorkflow(request, {
-				plugin: this,
-				scheduler: this.scheduler,
-				signal: controller.signal,
-				redraw: () => this.settingsTab.redrawIfOpen(),
-				persistPause: automaticPause => this.persistSettings(() => ({ automaticPause })),
-			});
-		} finally {
-			this.active = undefined;
-		}
+		return this.scheduler.withOperation(signal => runWorkflow(request, {
+			plugin: this,
+			scheduler: this.scheduler,
+			signal,
+			redraw: () => this.settingsTab.redrawIfOpen(),
+		}));
 	}
 }

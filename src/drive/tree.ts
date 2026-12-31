@@ -21,6 +21,19 @@ export interface DriveChangeItem {
 	file?: DriveApiFile;
 }
 
+export function sameRemote(expected: RemoteNode, actual: RemoteNode) {
+	return (
+		actual.id === expected.id &&
+		(expected.version === undefined || expected.version === actual.version) &&
+		actual.name === expected.name &&
+		actual.parentId === expected.parentId &&
+		actual.type === expected.type &&
+		!actual.trashed &&
+		actual.md5 === expected.md5 &&
+		actual.modifiedTime === expected.modifiedTime
+	);
+}
+
 export function toRemoteNode(file: DriveApiFile): RemoteNode {
 	return {
 		id: file.id,
