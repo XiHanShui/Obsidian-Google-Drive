@@ -243,7 +243,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 			}
 		}
 		for (const path of settings.pausedPaths) {
-			row('Paused path', path, s => {
+			row('Paused on this device', path + ' · Renaming allows the new path to sync.', s => {
 				s.addButton(b => b.setButtonText('Resume').onClick(() => plugin.togglePaused(path)));
 			});
 		}

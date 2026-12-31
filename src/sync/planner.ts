@@ -1,3 +1,4 @@
+import { summarize } from './effects';
 import type {
 	BaseEntry,
 	LocalSnapshot,
@@ -7,12 +8,15 @@ import type {
 } from '../types';
 import {
 	ancestorDirsOf,
+	buildConflictPath,
 	isConfigPath,
 	pathDepth,
 } from '../utils/path';
 
 export interface PlanOptions {
 	configDir: string;
+	deviceName?: string;
+	copyDate?: Date;
 	protectedFolders?: Set<string>;
 }
 
@@ -141,6 +145,7 @@ export function buildSyncPlan(
 			if (localChanged && !remoteChanged) {
 				otherFileActions.push({
 					kind: 'uploadUpdate',
+					remote: rFile,
 					path,
 					fileId: rFile.id,
 					local: lFile,
@@ -149,6 +154,7 @@ export function buildSyncPlan(
 				otherFileActions.push({
 					kind: 'download',
 					path,
+					local: lFile,
 					remote: rFile,
 					isConfig: cfg,
 				});
@@ -157,6 +163,7 @@ export function buildSyncPlan(
 				otherFileActions.push({
 					kind: 'conflict',
 					path,
+					copyPath: cfg ? undefined : buildConflictPath(path, options.deviceName ?? '', options.copyDate),
 					local: lFile,
 					remote: rFile,
 				});
@@ -354,8 +361,10 @@ export function buildSyncPlan(
 
 	// 远端新建的空子目录和被过滤的子项也必须保护其祖先。
 	const protectedDirs = new Set(options.protectedFolders);
+	const movedFolders = new Set<string>();
 	for (const dir of Object.values(remote.folders)) {
 		if (base[dir.path]?.id !== dir.id) {
+			movedFolders.add(dir.id);
 			for (const parent of ancestorDirsOf(dir.path)) protectedDirs.add(parent);
 		}
 	}
@@ -378,7 +387,7 @@ export function buildSyncPlan(
 		}
 
 		if (!lDir && !rDir) {
-			if (bDir) folderBasePrunes.push({ kind: 'pruneBase', path: dirPath });
+			if (bDir && !protectedDirs.has(dirPath)) folderBasePrunes.push({ kind: 'pruneBase', path: dirPath });
 			continue;
 		}
 
@@ -416,6 +425,8 @@ export function buildSyncPlan(
 			// 本地有该目录、远端无：
 			const hasSurvivingLocal = dirsWithSurvivingLocalFiles.has(dirPath);
 			if (!hasSurvivingLocal && (bDir || dirsWithLocalRemovedFiles.has(dirPath))) {
+				// 改名沿用完整子树校验，防止将隐藏的本地文件一同移动。
+				if (protectedDirs.has(dirPath) && !(bDir && movedFolders.has(bDir.id))) continue;
 				// 远端删掉了这个文件夹，或远端删光/移走了其下全部文件，且本地无新文件 -> 彻底清理空目录
 				folderLocalRemovals.push({
 					kind: 'localRemoveEmptyDir',
@@ -473,25 +484,6 @@ export function buildSyncPlan(
 		...finalRemoteFileTrashes.map((act) => act.path),
 	];
 
-	const summary = {
-		uploads:
-			finalUploadCreates.length +
-			otherFileActions.filter((a) => a.kind === 'uploadUpdate').length,
-		downloads: otherFileActions.filter((a) => a.kind === 'download').length,
-		moves: localMoves.length + remoteMoves.length,
-		conflicts: otherFileActions.filter((a) => a.kind === 'conflict').length,
-		localDeletes: localDeletePreview.length,
-		remoteDeletes: remoteDeletePreview.length,
-		folderCreates: folderCreatesLocal.length + folderCreatesRemote.length,
-		emptyDirRemovals: folderLocalRemovals.length,
-	};
-
-	return {
-		actions,
-		summary,
-		deletePreview: {
-			local: localDeletePreview.sort(),
-			remote: remoteDeletePreview.sort(),
-		},
-	};
+	const deletePreview = { local: localDeletePreview.sort(), remote: remoteDeletePreview.sort() };
+	return { actions, summary: summarize(actions, deletePreview), deletePreview };
 }

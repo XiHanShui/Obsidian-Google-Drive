@@ -15,6 +15,7 @@ import { DriveSetupModal } from './ui/setup-modal';
 import { GDriveSettingTab } from './ui/settings-tab';
 import { reviewSync } from './ui/review-modal';
 import { registerTools, showTool, type Tool } from './ui/file-tools';
+import { normalizeVaultPath } from './utils/path';
 import { SyncScheduler } from './sync/scheduler';
 
 export default class GDriveVaultSyncPlugin extends Plugin {
@@ -129,6 +130,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			| (Partial<PluginSettings> & { settingsVersion?: number })
 			| null;
 		this.settings = { ...DEFAULT_SETTINGS, ...saved };
+		this.settings.pausedPaths = [...new Set(this.settings.pausedPaths.map(normalizeVaultPath))];
 		// 旧版默认开启后台同步，迁移时等待用户主动选择。
 		if (saved?.settingsVersion !== 2) {
 			this.settings.autoSync = this.settings.syncOnFocus = this.settings.syncOnStartup = false;
@@ -198,13 +200,18 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			new Notice('Wait for sync to finish.');
 			return;
 		}
+		path = normalizeVaultPath(path);
 		const previous = this.settings.pausedPaths;
 		const resume = previous.includes(path);
+		if (resume) {
+			const result = await this.triggerSync({ manual: true, preview: true, resumePath: path });
+			if (result?.status !== 'ok' || this.disposed) return;
+		}
 		this.settings.pausedPaths = resume ? previous.filter(p => p !== path) : [...previous, path];
 		try {
 			await this.saveSettings();
 			this.settingsTab.redrawIfOpen();
-			new Notice(resume ? 'Sync resumed for ' + path : 'Sync paused for ' + path);
+			new Notice(resume ? 'Sync resumed for ' + path : 'Paused on this device · ' + path + '. Renaming creates a new path that can sync.');
 		} catch {
 			this.settings.pausedPaths = previous;
 			this.scheduler?.refresh();
@@ -213,7 +220,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	}
 
 	async triggerSync(opts: {
-		manual: boolean; forceFullScan?: boolean; preview?: boolean; onlyFile?: string; tool?: Tool;
+		manual: boolean; forceFullScan?: boolean; preview?: boolean; resumePath?: string; onlyFile?: string; tool?: Tool;
 	}): Promise<SyncResult | null> {
 		if (this.disposed) return null;
 		if (!this.auth.hasCredentials()) {
@@ -253,6 +260,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				drive: new GoogleDriveClient(this.auth, signal),
 				store: this.store, settings: { ...this.settings },
 			};
+			if (opts.resumePath)
+				context.settings.pausedPaths = context.settings.pausedPaths.filter(path => path !== opts.resumePath);
 			if (opts.tool) {
 				await showTool(context, opts.tool);
 				signal.throwIfAborted();
@@ -263,6 +272,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				...context, dirtyPaths,
 				allowInitial: opts.manual,
 				preview: opts.preview,
+				resumePath: opts.resumePath,
 				onlyFile: opts.onlyFile,
 				onCommitted: (base) => this.scheduler?.reconcile(base),
 				forceFullScan: opts.forceFullScan,
@@ -272,6 +282,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 					this.setStatus('Drive: Review', 'idle');
 					const decision = await reviewSync(this.app, data, signal, context.settings);
 					closedPreview = !decision;
+					if (decision && await this.auth.getAccountId(true) !== accountId)
+						throw new Error('Google account changed. Preview again.');
 					return decision;
 				},
 			});
@@ -280,9 +292,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			if (opts.manual) this.settingsTab.redrawIfOpen();
 			if (result.pendingMerge) {
 				this.setStatus('Drive: Review required', 'idle');
-				if (opts.manual) new Notice(result.errors.length
-					? 'Some downloads failed. Check the log. Automatic sync remains paused.'
-					: 'Automatic sync paused. Select sync to review and enable two-way sync.', 8000);
+				if (opts.manual) new Notice(`↑${result.uploads} ↓${result.downloads} · ${result.skipped} skipped · ${result.errors.length} failed. ` +
+					'Automatic sync paused. Select sync to review and enable two-way sync.', 8000);
 				return result;
 			}
 			if (opts.onlyFile && result.status === 'ok' && !result.conflicts.length) {
@@ -328,7 +339,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		if (result.conflicts.length > 0 && result.status !== 'partial') {
 			this.setStatus(`GDrive: ${result.conflicts.length} conflict(s)`, 'conflict');
 			new Notice(
-				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. Check your vault or sync log.`,
+				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. ↑${result.uploads} ↓${result.downloads}. Check your vault or sync log.`,
 				8000,
 			);
 			return;
@@ -338,7 +349,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			this.setStatus(`GDrive: ${result.errors.length} error(s)`, 'error');
 			if (manual) {
 				new Notice(
-					`Sync finished with ${result.errors.length} error(s). Checkpoint was kept for safe retry.`,
+					`↑${result.uploads} ↓${result.downloads} · ${result.errors.length} failed. Checkpoint was kept for safe retry.`,
 					6000,
 				);
 			}

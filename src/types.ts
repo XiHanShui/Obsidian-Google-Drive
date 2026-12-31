@@ -60,6 +60,7 @@ export interface AccessTokenState {
 }
 
 export interface BaseEntry {
+	verifiedTrash?: boolean;
 	id: string;
 	parentId: string;
 	type: 'file' | 'folder';
@@ -94,8 +95,10 @@ export interface SyncTarget {
 }
 
 export interface SyncState {
+	selection?: Pick<PluginSettings, 'syncNotes' | 'syncAttachments' | 'syncConfigDir' | 'configGroups' | 'ignorePatterns' | 'pausedPaths'>;
 	target?: SyncTarget;
 	pendingMerge?: boolean;
+	recoveryCopies?: Record<string, { path: string; md5: string; modifiedTime: string; copyId?: string }>;
 	revision?: string;
 	version: 1;
 	rootFolderId: string;
@@ -165,9 +168,9 @@ export type SyncAction =
 	| { kind: 'converge'; path: string; local: LocalFileEntry; remote: RemoteFileEntry }
 	| { kind: 'convergeFolder'; path: string; remote: RemoteFolderEntry }
 	| { kind: 'uploadCreate'; path: string; local: LocalFileEntry }
-	| { kind: 'uploadUpdate'; path: string; fileId: string; local: LocalFileEntry }
-	| { kind: 'download'; path: string; remote: RemoteFileEntry; isConfig: boolean }
-	| { kind: 'conflict'; path: string; local: LocalFileEntry; remote: RemoteFileEntry }
+	| { kind: 'uploadUpdate'; path: string; remote: RemoteFileEntry; fileId: string; local: LocalFileEntry }
+	| { kind: 'download'; path: string; local?: LocalFileEntry; remote: RemoteFileEntry; isConfig: boolean }
+	| { kind: 'conflict'; path: string; copyPath?: string; receive?: boolean; reuse?: string; copyId?: string; local: LocalFileEntry; remote: RemoteFileEntry }
 	| { kind: 'localMove'; fromPath: string; toPath: string; remote: RemoteFileEntry; isConfig: boolean }
 	| { kind: 'remoteMove'; fileId: string; fromPath: string; toPath: string; local: LocalFileEntry }
 	| { kind: 'localTrash'; path: string; isConfig: boolean }
@@ -180,6 +183,7 @@ export type SyncAction =
 export interface SyncPlan {
 	actions: SyncAction[];
 	summary: {
+		skipped: number;
 		uploads: number;
 		downloads: number;
 		moves: number;
@@ -205,6 +209,7 @@ export interface SyncProgress {
 
 export interface SyncResult {
 	pendingMerge?: boolean;
+	skipped: number;
 	status: 'ok' | 'cancelled' | 'partial' | 'error';
 	uploads: number;
 	downloads: number;

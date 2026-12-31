@@ -32,7 +32,7 @@ export async function readCopy(drive: GoogleDriveClient, remote: RemoteFileEntry
 }
 
 export async function saveRecoveryCopy(
-	app: App, drive: GoogleDriveClient, remote: RemoteFileEntry, check: () => void,
+	app: App, drive: GoogleDriveClient, remote: RemoteFileEntry, check: () => void, approvedPath?: string,
 ) {
 	const { vault } = app;
 	if (vault.configDir.toLowerCase() === RECOVERY_DIR.toLowerCase())
@@ -43,10 +43,11 @@ export async function saveRecoveryCopy(
 		check();
 		await vault.createFolder(RECOVERY_DIR);
 	}
-	const preferred = recoveryPath(remote.path);
+	const preferred = approvedPath ?? recoveryPath(remote.path);
 	let path = preferred;
 	for (let n = 2; await vault.adapter.exists(path); n++) {
 		check();
+		if (approvedPath) throw new Error('Recovery destination changed. Preview again.');
 		path = RECOVERY_DIR + '/' + n + '-' + preferred.slice(RECOVERY_DIR.length + 1);
 	}
 	check();

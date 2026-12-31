@@ -125,8 +125,8 @@ export class GoogleAuthManager {
 			throw new Error('Google authorization cancelled.');
 	}
 
-	async getAccountId(): Promise<string> {
-		if (this.accountId) return this.accountId;
+	async getAccountId(refresh = false): Promise<string> {
+		if (!refresh && this.accountId) return this.accountId;
 		const generation = this.generation;
 		const token = await this.getAccessToken();
 		this.check(generation);

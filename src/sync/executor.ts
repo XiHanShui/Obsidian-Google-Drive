@@ -13,7 +13,7 @@ import { saveRecoveryCopy } from './recovery';
 
 export async function runSync(options: SyncExecutorOptions): Promise<SyncResult> {
 	const started = Date.now();
-	const { app, drive, store, settings, onProgress, signal } =
+	const { app, drive, store, onProgress, signal } =
 		options;
 	const check = () => signal?.throwIfAborted();
 	const { vault } = app;
@@ -21,6 +21,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const result: SyncResult = {
 		status: 'ok',
 		uploads: 0,
+		skipped: 0,
 		downloads: 0,
 		moves: 0,
 		deletes: 0,
@@ -38,13 +39,8 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	if (!prepared) return finish('cancelled');
 	check();
 	const { state, plan, snapshot, checkpoint, remote } = prepared;
-	if (state.pendingMerge) {
-		result.pendingMerge = true;
-		// 首次接收仅允许新增本地内容。即使中断，自动同步也不能上传本地独有文件。
-		plan.actions = plan.actions.filter(a =>
-			['download', 'converge', 'convergeFolder', 'localCreateFolder', 'conflict'].includes(a.kind),
-		);
-	}
+	if (state.pendingMerge) result.pendingMerge = true;
+	result.skipped = plan.summary.skipped;
 	const { actions, deletePreview } = plan;
 	if (!actions.length) {
 		if (options.onlyFile) return finish('ok');
@@ -172,16 +168,19 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		state.pendingMerge ? 1 : 2,
 		(act) =>
 			attempt(act, async () => {
-				if (state.pendingMerge) {
-					const path = await saveRecoveryCopy(app, drive, act.remote, check);
+				if (act.receive) {
+					const path = await saveRecoveryCopy(app, drive, act.remote, check, act.copyPath);
+					const { id, md5, modifiedTime } = act.remote;
+					(state.recoveryCopies ??= {})[id] = { path, md5, modifiedTime };
 					result.downloads++;
 					result.conflicts.push(path);
 					return;
 				}
-				const copy = await transfer.conflict(act.local, act.remote, settings.deviceName);
-				result.conflicts.push(copy);
-				result.uploads += 2;
-				store.log('warn', 'Saved conflict copy: ' + copy);
+				await transfer.conflict(act, result);
+				if (!act.copyId) store.log('warn', 'Saved conflict copy: ' + act.copyPath);
+				await transfer.upload(act.local, act.remote.id);
+				result.uploads++;
+				if (state.recoveryCopies) delete state.recoveryCopies[act.remote.id];
 			}),
 	);
 	await mapBySize(
