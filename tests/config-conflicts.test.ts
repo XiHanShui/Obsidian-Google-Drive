@@ -131,3 +131,14 @@ it('checks bookmarks again after waiting for Drive before overwriting the remote
 	expect(await b.adapter.read(path)).toBe('later edit');
 	expect(cloud.get('bookmarks.json')).toBe('first device');
 });
+
+it('requires an explicit configuration choice after temporary exclusion and a local revert', async () => {
+	const { b, cloud } = await twoDevices();
+	expect((await b.run()).configConflicts).toEqual([path]);
+	await b.run({ settings: { ...DEFAULT_SETTINGS, syncConfigDir: false } });
+	await b.adapter.write(path, 'shared');
+	const result = await b.run({ preview: true, review: async () => 'sync' });
+	expect(result).toMatchObject({ status: 'partial', configConflicts: [path], downloads: 0 });
+	expect(await b.adapter.read(path)).toBe('shared');
+	expect(cloud.get('bookmarks.json')).toBe('first device');
+});

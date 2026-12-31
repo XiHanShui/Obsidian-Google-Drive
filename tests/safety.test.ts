@@ -350,7 +350,7 @@ it('saves only a small cursor on an idle poll and ignores it after a reset', asy
 	const { env, run, store } = fixture({ 'a.md': 'old' });
 	await run();
 	expect(env.adapter.write.mock.calls.map((c) => c[0].split('/').pop())).toEqual([
-		'local-state.json',
+		'local-state.json.next',
 		'local-cursor.json',
 	]);
 	expect((await store.load()).changesPageToken).toBe('next');
@@ -418,6 +418,7 @@ it.each([false, true])(
 			listSubtree: async (id: string) =>
 				Object.fromEntries(Object.entries(nodes).filter(([, n]) => id === 'root' || n.parentId === id)),
 			requireUnchanged: async (n: RemoteNode) => expect(nodes[n.id]).toEqual(n),
+			getNode: async () => ({ ...node('f', 'a.md', 'dir'), trashed: true }),
 			createFolder: async () => (nodes.dir = folder),
 			uploadFile: async (name: string, parent: string, content: ArrayBuffer) =>
 				(nodes.f = node('f', name, parent, new TextDecoder().decode(content))),
@@ -750,6 +751,7 @@ it('reviews trash separately and reports all files and folders, including a sing
 		['gone', node('g', 'gone', 'root', null)], ['gone/b.md', node('b', 'b.md', 'g')],
 	]);
 	drive.listSubtree = async () => ({ sub, a });
+	drive.getNode.mockResolvedValue({ ...node('b', 'b.md', 'g'), trashed: true });
 	drive.listChanges.mockResolvedValue({
 		changes: [{ fileId: 'g', file: { id: 'g', name: 'gone', mimeType: 'application/vnd.google-apps.folder', trashed: true } }],
 		newStartPageToken: 'next',
@@ -832,4 +834,18 @@ it.each([
 	});
 	expect(result).toMatchObject({ uploads: 1, deletes: 0, conflicts: [] });
 	expect(await env.adapter.read(path)).toBe('new');
+});
+
+it.each(['moved', 'inaccessible'])('protects the %s child of a trashed Drive folder on full scan', async mode => {
+	const child = node('x', 'x.md', 'dir');
+	const { run, drive, env } = fixture({ 'box/x.md': 'old' }, ['box'], [['box', folder], ['box/x.md', child]]);
+	drive.getNode.mockImplementation(async id => {
+		if (id === 'dir') return { ...folder, trashed: true };
+		if (mode === 'inaccessible') throw new Error('403');
+		return { ...child, parentId: 'outside' };
+	});
+	const review = vi.fn(async () => 'sync' as const);
+	await expect(run({}, { forceFullScan: true, review })).rejects.toThrow(/403|unavailable/);
+	expect(review).not.toHaveBeenCalled();
+	expect(await env.adapter.read('box/x.md')).toBe('old');
 });

@@ -666,3 +666,76 @@ it('retains the previous checkpoint and completed transfers when saving the inde
 	expect(await run({ store: restart })).toMatchObject({ status: 'ok', uploads: 0 });
 	expect(drive.updateFile).toHaveBeenCalledOnce();
 });
+
+it.each(['returned', 'lost response'])('preserves a deliberate deletion after unload as createBinary finishes (%s)', async outcome => {
+	const { run, adapter, app } = setup({}, { 'note.md': 'new' });
+	const stop = new AbortController();
+	const create = app.vault.createBinary.getMockImplementation()!;
+	app.vault.createBinary.mockImplementationOnce(async (...args) => {
+		const file = await create(...args);
+		stop.abort(new Error('unloaded'));
+		if (outcome === 'lost response') throw new Error('write outcome unknown');
+		return file;
+	});
+	await expect(run({ review: async () => 'receive', signal: stop.signal })).rejects.toThrow('unloaded');
+	expect(await adapter.read('note.md')).toBe('new');
+	await adapter.remove('note.md');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ review: async () => 'receive', store })).toMatchObject({ downloads: 0, pendingMerge: true });
+	expect(await adapter.exists('note.md')).toBe(false);
+});
+
+it.each(['write', 'replace'])('keeps the receive-only checkpoint across interrupted retry %s', async stage => {
+	const { run, adapter, drive } = setup({ draft: 'mine' }, { b: 'theirs' });
+	drive.downloadFile.mockRejectedValueOnce(new Error('outage'));
+	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial', pendingMerge: true });
+	if (stage === 'write') {
+		const write = adapter.write.getMockImplementation()!;
+		adapter.write.mockImplementationOnce(async (path, text) => {
+			await write(path, text.slice(0, 4));
+			throw new Error('disk interrupted');
+		});
+	} else {
+		const rename = adapter.rename.getMockImplementation()!;
+		adapter.rename.mockImplementationOnce(rename).mockRejectedValueOnce(new Error('disk interrupted'));
+	}
+	await expect(run({ review: async () => 'receive' })).rejects.toThrow('disk interrupted');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ store, allowInitial: false })).toMatchObject({ status: 'cancelled', pendingMerge: true });
+	expect(await run({ store, review: async () => 'receive' })).toMatchObject({ downloads: 1, pendingMerge: true });
+	expect(drive.uploadFile).not.toHaveBeenCalled();
+});
+
+it('reuses the verified sibling on single-file retry after Drive lost the upload response', async () => {
+	const onlyFile = 'a.md';
+	const { run, adapter, drive, cloud } = setup({ [onlyFile]: 'base' });
+	await run();
+	await adapter.write(onlyFile, 'mine');
+	cloud[onlyFile] = 'theirs';
+	drive.uploadFile.mockImplementationOnce(async (name, _parent, content) => {
+		cloud[name] = new TextDecoder().decode(content);
+		throw new Error('response lost');
+	});
+	const first = await run({ onlyFile });
+	expect(first.status).toBe('partial');
+	const copy = first.conflicts[0]!;
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ onlyFile, store })).toMatchObject({ status: 'ok', uploads: 1, downloads: 0, conflicts: [] });
+	expect(cloud).toEqual({ 'a.md': 'mine', [copy]: 'theirs' });
+	expect(await adapter.read(copy)).toBe('theirs');
+	expect((await store.load()).base[copy]?.id).toBe(copy);
+});
+
+it('does not resurrect a file after an unacknowledged local write and subsequent deletion', async () => {
+	const { run, adapter, app } = setup({}, { note: 'new' });
+	const create = app.vault.createBinary.getMockImplementation()!;
+	app.vault.createBinary.mockImplementationOnce(async (...args) => {
+		await create(...args);
+		throw new Error('write outcome unknown');
+	});
+	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial' });
+	await adapter.remove('note');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ review: async () => 'receive', store })).toMatchObject({ downloads: 0 });
+	expect(await adapter.exists('note')).toBe(false);
+});

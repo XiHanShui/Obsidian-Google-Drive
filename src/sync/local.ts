@@ -3,7 +3,10 @@ import type { LocalSnapshot } from '../types';
 import { ancestorDirsOf, normalizeVaultPath, parentPathOf } from '../utils/path';
 import { md5 } from '../utils/md5';
 
-export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void, folderCreated: () => void) {
+export function localFiles(
+	app: App, snapshot: LocalSnapshot, check: () => void, folderCreated: () => void,
+	beforeCreate?: (path: string) => Promise<void>,
+) {
 	const { vault } = app;
 	const { adapter } = vault;
 
@@ -30,6 +33,8 @@ export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void,
 			for (const dir of [...ancestorDirsOf(norm), norm]) {
 				if (!(await adapter.exists(dir))) {
 					check();
+					await beforeCreate?.(dir);
+					check();
 					await adapter.mkdir(dir);
 					folderCreated();
 				}
@@ -39,6 +44,8 @@ export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void,
 		if (vault.getFolderByPath(norm) || (await adapter.exists(norm))) return;
 		for (const dir of [...ancestorDirsOf(norm), norm]) {
 			if (!vault.getFolderByPath(dir) && !(await adapter.exists(dir))) {
+				check();
+				await beforeCreate?.(dir);
 				check();
 				await vault.createFolder(dir);
 				folderCreated();
@@ -56,6 +63,7 @@ export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void,
 		const parent = parentPathOf(path);
 		if (parent) await ensureLocalFolder(parent, isConfig);
 
+		if (beforeCreate) await beforeCreate(path);
 		if (createOnly && snapshot.files[path]) throw new Error('Conflict copy exists.');
 		await verify(path);
 		check();

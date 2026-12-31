@@ -6,7 +6,6 @@ import {
 	type DriveChangeItem,
 } from '../drive/tree';
 import type { SyncState, SyncTarget, RemoteNode } from '../types';
-import { parentPathOf } from '../utils/path';
 
 // 仅限可直接向用户展示的检查提示，不携带原始响应或异常。
 export class SyncCheckError extends Error {}
@@ -63,10 +62,8 @@ async function verifyMissing(
 		}
 		// 仅排除期间复用回收证据。重新纳入、全扫或有新事件时重新核对。
 		if (changes && !event && entry.verifiedTrash && filter && !filter(path, entry.type)) continue;
-		const parent = state.base[parentPathOf(path)];
-		if (!event && parent?.type === 'folder' && parent.id === entry.parentId && !current[parent.id])
-			continue;
-		if (!changes || (!event && !state.remoteNodes[entry.id])) {
+		// 父目录被回收不证明子项也被回收。移出库或失去访问权时必须保留本地文件。
+		if (!event) {
 			const actual = await drive.getNode(entry.id);
 			if (actual.id === entry.id && actual.trashed) {
 				entry.verifiedTrash = true;

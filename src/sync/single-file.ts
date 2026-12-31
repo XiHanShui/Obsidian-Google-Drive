@@ -43,10 +43,21 @@ export async function prepareFile(options: SyncExecutorOptions, state: SyncState
 		let pending: string | undefined;
 		if (saved && saved.path !== path && saved.md5 === target.md5 && saved.modifiedTime === target.modifiedTime &&
 			parentPathOf(saved.path) === parent && syncFilter(configDir, options.pluginId, options.settings)(saved.path, 'file')) {
-			if (saved.copyId) {
+			if (saved.copyId || reserved.has(saved.path)) {
+				// 上传响应丢失时，单文件计划只额外核对已预留的副本，不扫描无关文件。
 				const copy = await lookupTargetFile(options, state, saved.path);
-				if (copy.file) remote.snapshot.files[saved.path] = copy.file;
-			} else if (!reserved.has(saved.path) && !state.base[saved.path]) pending = saved.path;
+				const sibling = vault.getFileByPath(saved.path);
+				if (!copy.file || !sibling || copy.file.md5 !== saved.md5 ||
+					copy.file.id === target.id || (saved.copyId && saved.copyId !== copy.file.id) ||
+					state.base[saved.path]?.id !== saved.copyId || md5(await vault.readBinary(sibling)) !== saved.md5)
+					throw new Error('Conflict copy changed. Preview vault sync to review it.');
+				state.remoteNodes[copy.file.id] = copy.nodes[copy.nodes.length - 1]!;
+				remote.snapshot.files[saved.path] = copy.file;
+				if (!saved.copyId) plan.actions.push({
+					kind: 'converge', path: saved.path, remote: copy.file,
+					local: { ...file, path: saved.path, md5: saved.md5, mtime: sibling.stat.mtime, size: sibling.stat.size },
+				});
+			} else if (!state.base[saved.path]) pending = saved.path;
 		}
 		await reserveCopies(plan, vault, state, remote.snapshot, reserved, pending);
 	}

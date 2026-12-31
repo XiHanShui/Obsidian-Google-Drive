@@ -51,8 +51,14 @@ function decode(state: DiskState, receipt?: string): SyncState {
 		// 只重放本次接收已写完的行，保留原游标。最后一行可能因进程退出而截断。
 		if (lines[0] === state.revision) {
 			for (const line of lines.slice(1, -1)) {
-				const [path, id, mtime] = JSON.parse(line) as [string, string, number];
-				if (typeof path !== 'string' || typeof id !== 'string' || !Number.isFinite(mtime) ||
+				const record = JSON.parse(line) as [string] | [string, string, number];
+				const [path, id, mtime] = record;
+				// 仅写入了意向时，不能判断文件是否已创建后又被用户删除。留待双向预览处理。
+				if (record.length === 1 && typeof path === 'string') {
+					(state.receiptPaths ??= []).push(path);
+					continue;
+				}
+				if (typeof path !== 'string' || typeof id !== 'string' || typeof mtime !== 'number' || !Number.isFinite(mtime) ||
 					path in state.base) throw new Error('Invalid download record.');
 				state.base[path] = [id, mtime];
 			}
@@ -154,18 +160,22 @@ export class SyncStore {
 		await this.adapter.write(this.receiptPath, state.revision + '\n');
 		this.hasReceipt = true;
 		let pending = Promise.resolve();
-		return (entry: BaseEntry) => {
-			pending = pending.then(async () => {
-				check();
-				await this.adapter.append(this.receiptPath, JSON.stringify([entry.path, entry.id, entry.localMtime]) + '\n');
-			});
+		return (entry: BaseEntry | string) => {
+			// 卸载时也要写完已完成的回执，避免重试恢复本地已删除的文件。
+			const record = typeof entry === 'string' ? [entry] : [entry.path, entry.id, entry.localMtime];
+			pending = pending.then(() => this.adapter.append(this.receiptPath, JSON.stringify(record) + '\n'));
 			return pending;
 		};
 	}
 
+	private get previousPath() {
+		return this.statePath + '.previous';
+	}
+
 	async load(): Promise<SyncState> {
-		if (!(await this.adapter.exists(this.statePath))) return createEmptySyncState();
-		const disk = JSON.parse(await this.adapter.read(this.statePath)) as DiskState;
+		const path = await this.adapter.exists(this.statePath) ? this.statePath : this.previousPath;
+		if (path === this.previousPath && !await this.adapter.exists(path)) return createEmptySyncState();
+		const disk = JSON.parse(await this.adapter.read(path)) as DiskState;
 		this.hasReceipt = !!disk.pendingMerge && await this.adapter.exists(this.receiptPath);
 		const state = decode(disk, this.hasReceipt ? await this.adapter.read(this.receiptPath) : undefined);
 		// 小游标只对同一份快照生效，中断后宁可重放变更。
@@ -204,7 +214,20 @@ export class SyncStore {
 		}
 		check?.();
 		state.revision = Date.now().toString(36) + Math.random().toString(36).slice(2);
-		await this.adapter.write(this.statePath, encode(state));
+		// 不依赖适配器支持覆盖式重命名。替换中断时 load 仍能读到原快照和对应回执。
+		const staged = this.statePath + '.next';
+		await this.adapter.write(staged, encode(state));
+		check?.();
+		if (await this.adapter.exists(this.statePath)) {
+			if (await this.adapter.exists(this.previousPath)) await this.adapter.remove(this.previousPath);
+			await this.adapter.rename(this.statePath, this.previousPath);
+		}
+		await this.adapter.rename(staged, this.statePath);
+		try {
+			if (await this.adapter.exists(this.previousPath)) await this.adapter.remove(this.previousPath);
+		} catch {
+			this.log('warn', 'Could not remove the previous local index.');
+		}
 		if (this.hasReceipt) {
 			check?.();
 			try {

@@ -119,6 +119,7 @@ describe('runSync executor', () => {
 		await store.save(initialState);
 
 		const drive = {
+			getNode: async (id: string) => ({ ...initialState.remoteNodes[id], trashed: true }),
 			requireUnchanged: vi.fn(async () => undefined),
 			verifyFolderExists: vi.fn(async () => true),
 			listChanges: vi.fn(async () => ({

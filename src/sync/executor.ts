@@ -48,10 +48,8 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const unresolved = actions.flatMap(a => a.kind === 'conflict' && !a.receive && a.local.isConfig ? [a.path] : []);
 	const pending = new Set(unresolved);
 	for (const a of actions) if ('configResolution' in a && a.configResolution) pending.add(a.path);
-	if (!options.onlyFile && state.configConflicts?.length && !pending.size) {
-		delete state.configConflicts;
-		checkpoint.dirty = true;
-	}
+	// 未纳入本次比较的配置仍须保留上次的选择提示。
+	const deferred = state.configConflicts?.filter(path => !snapshot.files[path] || !remote.snapshot.files[path]) ?? [];
 	if (!actions.length) {
 		if (options.onlyFile) return finish('ok');
 		onProgress?.({ phase: 'saving', completed: 0, total: 0, detail: 'Saving sync state' });
@@ -70,7 +68,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
-	let received: ((entry: BaseEntry) => Promise<void>) | undefined;
+	let received: ((entry: BaseEntry | string) => Promise<void>) | undefined;
 	// 预留冲突副本路径。写入后丢失响应时，仅复用重新校验过的同一版本。
 	let reserved = false;
 	for (const act of actions) {
@@ -86,7 +84,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		check();
 	}
 	const folderCreated = () => { result.folderCreates++; };
-	const local = localFiles(app, snapshot, check, folderCreated);
+	const local = localFiles(app, snapshot, check, folderCreated, received);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
 	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget);
 	const byKind = <K extends SyncAction['kind']>(kind: K) =>
@@ -105,6 +103,9 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		} catch {
 			// Drive 和磁盘异常可能包含响应正文或凭据。只传递计划中的相对路径。
 			result.errors.push(path);
+			if (state.pendingMerge && (act.kind === 'download' || act.kind === 'localCreateFolder') &&
+				await adapter.exists(path).catch(() => true))
+				(state.receiptPaths ??= []).push(path);
 		}
 		if (!signal?.aborted)
 			onProgress?.({ phase: 'executing', completed: ++completed, total, detail: path });
@@ -282,7 +283,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	onProgress?.({ phase: 'saving', completed, total, detail: 'Saving sync state' });
 	const paused = options.pauseRequested?.() && completed < total;
 	if (pending.size) result.configConflicts = [...pending];
-	if (!options.onlyFile) state.configConflicts = result.configConflicts;
+	if (!options.onlyFile) {
+		const remaining = [...deferred, ...pending];
+		state.configConflicts = remaining.length ? remaining : undefined;
+	}
 	const { changesPageToken, lastSyncAt } = state;
 	if (!paused && !result.errors.length && !pending.size && !options.onlyFile) {
 		state.changesPageToken = checkpoint.token;
@@ -292,7 +296,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		await store.save(state, check);
 	} catch {
 		check();
-		// 写入可能已经截断索引。只补存已完成的动作，保留旧游标供下次重放。
+		// 索引替换未完成。只补存已完成的动作，保留旧游标供下次重放。
 		result.errors.push('Local index');
 		await store.save({ ...state, changesPageToken, lastSyncAt }, check);
 	}
