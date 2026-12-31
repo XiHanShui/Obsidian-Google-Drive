@@ -1,4 +1,4 @@
-import type { SyncAction, SyncResult } from '../types';
+import type { BaseEntry, SyncAction, SyncResult } from '../types';
 import { approvedSync, type SyncExecutorOptions } from './prepare';
 export type { SyncExecutorOptions } from './prepare';
 import { mapBySize, mapConcurrent } from '../utils/async';
@@ -69,10 +69,23 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
+	let received: ((entry: BaseEntry) => Promise<void>) | undefined;
+	if (state.pendingMerge) {
+		// 先落盘暂停标记和预留路径。即使下载期间卸载，下次也只复用内容校验通过的副本。
+		for (const act of actions) {
+			if (act.kind !== 'conflict' || !act.receive || !act.copyPath) continue;
+			const { id, md5, modifiedTime } = act.remote;
+			(state.recoveryCopies ??= {})[id] = { path: act.copyPath, md5, modifiedTime };
+		}
+		await store.save(state, check);
+		if (actions.some(a => a.kind === 'download' || a.kind === 'localCreateFolder'))
+			received = await store.beginReceipt(state, check);
+		check();
+	}
 	const folderCreated = () => { result.folderCreates++; };
 	const local = localFiles(app, snapshot, check, folderCreated);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
-	const transfer = transfers(state, drive, local, ensureRemote, check);
+	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget);
 	const byKind = <K extends SyncAction['kind']>(kind: K) =>
 		actions.filter((a): a is Extract<SyncAction, { kind: K }> => a.kind === kind);
 	let completed = unresolved.length;
@@ -124,6 +137,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				md5: '',
 				remoteModifiedTime: modifiedTime,
 			};
+			if (act.kind === 'localCreateFolder') await received?.(state.base[act.path]!);
 		});
 	}
 	await mapConcurrent(byKind('remoteCreateFolder'), 4, (act) =>
@@ -176,6 +190,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			attempt(act, async () => {
 				await transfer.download(act);
 				result.downloads++;
+				await received?.(state.base[act.path]!);
 			}),
 	);
 	await mapBySize(
@@ -187,8 +202,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			attempt(act, async () => {
 				if (act.receive) {
 					const path = await saveRecoveryCopy(app, drive, act.remote, check, act.copyPath);
-					const { id, md5, modifiedTime } = act.remote;
-					(state.recoveryCopies ??= {})[id] = { path, md5, modifiedTime };
 					result.downloads++;
 					result.conflicts.push(path);
 					return;

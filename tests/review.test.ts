@@ -35,7 +35,7 @@ function setup(local: Record<string, string> = {}, cloud: Record<string, string>
 		verifyFolderExists: vi.fn(async () => true),
 		getStartPageToken: vi.fn(async () => 'old'),
 		listChanges: vi.fn(async () => ({ changes: [], newStartPageToken: 'new' })),
-		listChildren: vi.fn(async () => Object.entries(cloud).map(([n, v]) => node(n, v))),
+		listChildren: vi.fn(async (_parent?: string) => Object.entries(cloud).map(([n, v]) => node(n, v))),
 		listSubtree: vi.fn(async () => Object.fromEntries(Object.entries(cloud).map(([n, v]) => [n, node(n, v)]))),
 		downloadFile: vi.fn(async (id: string) => bytes(cloud[id]!)),
 		requireUnchanged: vi.fn(async () => undefined),
@@ -279,6 +279,9 @@ it('reuses only a verified recovery version for the two-way copy, and invalidate
 	expect(merged).toMatchObject({ uploads: 2, downloads: 0, status: 'ok' });
 	expect(drive.downloadFile).not.toHaveBeenCalled();
 	expect(cloud[merged.conflicts[0]!]).toBe('theirs');
+	expect(await adapter.read(merged.conflicts[0]!)).toBe('theirs');
+	expect(await adapter.exists(recovery)).toBe(false);
+	expect(merged.movedItems).toBe(1);
 	expect(cloud.a).toBe('mine');
 });
 
@@ -310,4 +313,315 @@ it('retains a verified local conflict copy across a failed first upload without 
 	expect(await adapter.read(path)).toBe('theirs');
 	expect(await run()).toMatchObject({ status: 'ok', uploads: 2, downloads: 0 });
 	expect(cloud).toEqual({ 'a.md': 'mine', [path]: 'theirs' });
+});
+
+it('syncs a note independently and leaves the unreadable attachment pending for vault sync', async () => {
+	const { run, cloud, store, adapter, app, drive } = setup({ 'a.md': 'a', 'b.bin': 'b' });
+	await run();
+	const saved = await store.load();
+	await adapter.write('a.md', 'local');
+	await adapter.write('b.bin', 'pending');
+	const read = app.vault.readBinary.mockImplementation(file => {
+		if (file.path === 'b.bin') throw new Error('unreadable');
+		return adapter.readBinary(file.path);
+	});
+	expect(await run({ onlyFile: 'a.md' })).toMatchObject({ status: 'ok', uploads: 1 });
+	expect(cloud).toEqual({ 'a.md': 'local', 'b.bin': 'b' });
+	expect((await store.load()).lastSyncAt).toBe(saved.lastSyncAt);
+	expect(drive.listChanges).not.toHaveBeenCalled();
+	read.mockReset();
+	expect(await run()).toMatchObject({ uploads: 1 });
+	expect(cloud['b.bin']).toBe('pending');
+});
+
+it('uploads an untracked note but sends a possible local rename to vault review', async () => {
+	const { run, adapter, cloud } = setup({ 'old.md': 'original' });
+	await run();
+	await adapter.write('new.md', 'new note');
+	expect(await run({ onlyFile: 'new.md' })).toMatchObject({ status: 'ok', uploads: 1 });
+	await adapter.rename('old.md', 'renamed.md');
+	await expect(run({ onlyFile: 'renamed.md' })).rejects.toThrow(/preview/i);
+	expect(cloud).toEqual({ 'old.md': 'original', 'new.md': 'new note' });
+});
+
+it('does not replace a note if Drive changes revision during the download', async () => {
+	const { run, drive, cloud, adapter } = setup({ 'a.md': 'base' });
+	await run();
+	cloud['a.md'] = 'from Drive';
+	let version = '1';
+	drive.listChildren.mockImplementation(async () => [{ ...node('a.md', cloud['a.md']!), version }]);
+	drive.downloadFile.mockImplementation(async () => {
+		version = '2';
+		return bytes('from Drive');
+	});
+	expect(await run({ onlyFile: 'a.md' })).toMatchObject({ status: 'partial', downloads: 0 });
+	expect(await adapter.read('a.md')).toBe('base');
+});
+
+it('rechecks the destination before creating a new file when a duplicate arrives', async () => {
+	const { run, drive, adapter, cloud } = setup();
+	await run();
+	await adapter.write('draft.md', 'local draft');
+	drive.listChildren.mockResolvedValueOnce([]).mockResolvedValue([node('draft.md', 'remote draft')]);
+	expect(await run({ onlyFile: 'draft.md' })).toMatchObject({ status: 'partial', uploads: 0 });
+	expect(cloud).toEqual({});
+});
+
+it('keeps both edits and never overwrites an unindexed Drive conflict copy', async () => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'base' });
+	await run();
+	await adapter.write('a.md', 'local');
+	cloud['a.md'] = 'remote';
+	const time = new Date('2026-05-01T01:02:03Z');
+	vi.useFakeTimers({ now: time });
+	try {
+		let copy = '';
+		await run({ onlyFile: 'a.md', preview: true, review: async ({ plan }) => {
+			copy = plan.actions.find(a => a.kind === 'conflict')!.copyPath!;
+			return false;
+		} });
+		cloud[copy] = 'another file';
+		const result = await run({ onlyFile: 'a.md' });
+		expect(result).toMatchObject({ status: 'ok', uploads: 2, downloads: 1 });
+		expect(cloud[copy]).toBe('another file');
+		expect(cloud['a.md']).toBe('local');
+		expect(cloud[result.conflicts[0]!]).toBe('remote');
+		expect(await adapter.read(result.conflicts[0]!)).toBe('remote');
+		expect(drive.trashFile).not.toHaveBeenCalled();
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('blocks a missing checksum, lost access, duplicate target and paused or excluded selection', async () => {
+	const { run, drive, adapter, cloud, options } = setup({ 'a.md': 'base' });
+	await run();
+	await adapter.write('a.md', 'mine');
+	const onlyFile = 'a.md';
+	const original = node(onlyFile, 'base');
+	drive.listChildren.mockResolvedValueOnce([{ ...original, md5: '' }]);
+	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
+	drive.listChildren.mockResolvedValueOnce([]);
+	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
+	drive.listChildren.mockResolvedValueOnce([original, { ...original, id: 'other' }]);
+	await expect(run({ onlyFile })).rejects.toThrow(/ambiguous/i);
+	drive.requireUnchanged.mockRejectedValueOnce(new Error('access denied'));
+	await expect(run({ onlyFile })).rejects.toThrow(/access denied/i);
+	options.settings.pausedPaths = [onlyFile];
+	await expect(run({ onlyFile })).rejects.toThrow(/paused/i);
+	options.settings.pausedPaths = [];
+	options.settings.syncNotes = false;
+	await expect(run({ onlyFile })).rejects.toThrow(/excluded/i);
+	expect(cloud).toEqual({ 'a.md': 'base' });
+	expect(await adapter.read(onlyFile)).toBe('mine');
+});
+
+it('requires fresh approval for a changed Drive revision with unchanged metadata', async () => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'base' });
+	await run();
+	await adapter.write('a.md', 'edit');
+	let version = '1';
+	drive.listChildren.mockImplementation(async () => [{ ...node('a.md', 'base'), version }]);
+	expect(await run({ onlyFile: 'a.md', preview: true, review: async ({ changed }) => {
+		version = '2';
+		return changed ? false : 'sync';
+	} })).toMatchObject({ status: 'cancelled' });
+	expect(cloud['a.md']).toBe('base');
+});
+
+it('downloads only the selected nested note and stops for a folder move or local edit mid-download', async () => {
+	const onlyFile = 'notes/a.md';
+	const { run, drive, adapter, folders, store } = setup({ [onlyFile]: 'base' });
+	folders.add('notes');
+	const dir: RemoteNode = { ...node('notes', ''), type: 'folder', md5: '' };
+	const a = { ...node('a.md', 'base'), parentId: dir.id };
+	drive.listSubtree.mockResolvedValue({ notes: dir, 'a.md': a });
+	await run();
+	const change = { ...node('a.md', 'edit'), parentId: dir.id };
+	let current = change;
+	drive.listChildren.mockImplementation(async parent => parent === 'root' ? [dir] : [current]);
+	drive.downloadFile.mockResolvedValueOnce(bytes('edit'));
+	expect(await run({ onlyFile })).toMatchObject({ status: 'ok', downloads: 1 });
+	expect(await adapter.read(onlyFile)).toBe('edit');
+	const original = await store.load();
+	drive.listChildren.mockResolvedValueOnce([{ ...dir, name: 'moved' }]);
+	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
+	expect(await store.load()).toEqual(original);
+	current = a;
+	drive.downloadFile.mockImplementationOnce(async () => {
+		await adapter.write(onlyFile, 'concurrent');
+		return bytes('base');
+	});
+	expect(await run({ onlyFile })).toMatchObject({ status: 'partial', downloads: 0 });
+	expect(await adapter.read(onlyFile)).toBe('concurrent');
+	expect(drive.updateFile).not.toHaveBeenCalled();
+});
+
+it('cannot bypass the receive-only hold with a file-menu sync', async () => {
+	const { run, drive, store } = setup({ 'draft.md': 'private' }, { 'a.md': 'remote' });
+	await run({ review: async () => 'receive' });
+	await expect(run({ onlyFile: 'draft.md' })).rejects.toThrow(/setup/i);
+	expect((await store.load()).pendingMerge).toBe(true);
+	expect(drive.uploadFile).not.toHaveBeenCalled();
+});
+
+it.each(['copy', 'original'])('reuses the same conflict copy after a failed %s upload', async failure => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'base' });
+	await run();
+	const onlyFile = 'a.md';
+	await adapter.write(onlyFile, 'mine');
+	cloud[onlyFile] = 'remote';
+	if (failure === 'copy') drive.uploadFile.mockRejectedValueOnce(new Error('offline'));
+	else drive.updateFile.mockRejectedValueOnce(new Error('offline'));
+	const first = await run({ onlyFile });
+	expect(first.status).toBe('partial');
+	expect(cloud[onlyFile]).toBe('remote');
+	const copy = first.conflicts[0]!;
+	expect(await adapter.read(copy)).toBe('remote');
+	expect(await run({ onlyFile })).toMatchObject({ status: 'ok', downloads: 0, conflicts: [] });
+	expect(cloud).toEqual({ [onlyFile]: 'mine', [copy]: 'remote' });
+});
+
+it('retries only outstanding downloads after restart, preserving edits, deletions and drafts on device two', async () => {
+	const first = setup({ same: 'abc', both: 'remote', edited: 'original', removed: 'delete', missing: 'retry' });
+	await first.run();
+	const second = setup({ same: 'abc', both: 'mine', draft: 'private' }, first.cloud);
+	const { run, adapter, drive, files } = second;
+	let offline = true;
+	drive.downloadFile.mockImplementation(async id => {
+		if (id === 'missing' && offline) throw new Error('offline');
+		return bytes(first.cloud[id]!);
+	});
+	const receive = () => run({
+		store: new SyncStore(adapter as never, '.obsidian', 'test'),
+		review: async () => 'receive',
+	});
+	const partial = await receive();
+	expect(partial).toMatchObject({ status: 'partial', pendingMerge: true, downloads: 3 });
+	await adapter.write('edited', 'my edit');
+	files.delete('removed');
+	offline = false;
+	drive.downloadFile.mockClear();
+	expect(await receive()).toMatchObject({ status: 'ok', pendingMerge: true, downloads: 1 });
+	expect(await receive()).toMatchObject({ status: 'ok', pendingMerge: true, downloads: 0 });
+	expect(drive.downloadFile).toHaveBeenCalledExactlyOnceWith('missing');
+	expect(await adapter.read('missing')).toBe('retry');
+	expect(await adapter.read('edited')).toBe('my edit');
+	expect(await adapter.read('both')).toBe('mine');
+	expect(files.has('removed')).toBe(false);
+	expect((await adapter.list(RECOVERY_DIR)).files).toEqual(partial.conflicts);
+	expect((await run({ allowInitial: false })).status).toBe('cancelled');
+	expect(drive.createRootFolder).not.toHaveBeenCalled();
+	expect(drive.uploadFile).not.toHaveBeenCalled();
+	expect(drive.updateFile).not.toHaveBeenCalled();
+	expect(drive.trashFile).not.toHaveBeenCalled();
+	expect(first.cloud).toEqual({ same: 'abc', both: 'remote', edited: 'original', removed: 'delete', missing: 'retry' });
+});
+
+it('never re-creates deleted originals or their parent directories during receipt, even if Drive changes', async () => {
+	const { run, files, folders, drive, cloud } = setup({ conflict: 'mine' }, { conflict: 'theirs', known: 'old', child: 'old' });
+	const receive = () => run({ forceFullScan: true, review: async () => 'receive' });
+	const source = () => ({
+		conflict: node('conflict', cloud.conflict!), known: node('known', cloud.known!),
+		dir: { ...node('dir', ''), type: 'folder' as const, md5: '' },
+		child: { ...node('child', cloud.child!), parentId: 'dir' },
+	});
+	drive.listSubtree.mockImplementation(async () => source());
+	expect(await receive()).toMatchObject({ status: 'ok', downloads: 3 });
+	for (const path of ['conflict', 'known', 'dir/child']) files.delete(path);
+	folders.delete('dir');
+	cloud.child = cloud.known = 'updated';
+	drive.downloadFile.mockClear();
+	expect(await receive()).toMatchObject({ status: 'ok', downloads: 0, deletes: 0, folderCreates: 0 });
+	expect(drive.downloadFile).not.toHaveBeenCalled();
+	expect(folders.has('dir')).toBe(false);
+	for (const path of ['conflict', 'known', 'dir/child']) expect(files.has(path)).toBe(false);
+});
+
+it('holds automation even if unloaded mid-transfer and reuses the finished recovery file on restart', async () => {
+	const { run, drive, adapter } = setup({ a: 'mine', b: 'mine', draft: 'private' }, { a: 'first', b: 'second', note: 'original' });
+	const stop = new AbortController();
+	drive.downloadFile.mockImplementationOnce(async () => bytes('original'))
+		.mockImplementationOnce(async () => bytes('first')).mockImplementationOnce(async () => {
+			stop.abort(new Error('unloaded'));
+			throw new Error('unloaded');
+		});
+	await expect(run({ signal: stop.signal, review: async () => 'receive' })).rejects.toThrow('unloaded');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await adapter.read('note')).toBe('original');
+	await adapter.remove('note');
+	expect(await run({ store, allowInitial: false })).toMatchObject({ status: 'cancelled', pendingMerge: true });
+	expect(await run({ store, review: async () => 'receive' })).toMatchObject({ status: 'ok', downloads: 1 });
+	expect((await adapter.list(RECOVERY_DIR)).files).toHaveLength(2);
+	expect(await adapter.exists('note')).toBe(false);
+	expect(drive.uploadFile).not.toHaveBeenCalled();
+});
+
+it('rechecks configuration recovery copies and preserves modified copies without repeatedly downloading', async () => {
+	const path = '.obsidian/bookmarks.json';
+	const { run, options, drive, adapter, folders } = setup({ [path]: 'mine' }, { cfg: 'theirs' });
+	folders.add('.obsidian');
+	options.settings.syncConfigDir = true;
+	drive.listSubtree.mockResolvedValue({
+		settings: { ...node('.obsidian', ''), type: 'folder', md5: '', id: 'settings' },
+		cfg: { ...node('bookmarks.json', 'theirs'), id: 'cfg', parentId: 'settings' },
+	});
+	const receive = () => run({ review: async () => 'receive' });
+	const copy = (await receive()).conflicts[0]!;
+	expect(await adapter.read(copy)).toBe('theirs');
+	expect((await receive()).downloads).toBe(0);
+	await adapter.write(copy, 'my changes');
+	const fresh = (await receive()).conflicts[0]!;
+	expect(await adapter.read(fresh)).toBe('theirs');
+	expect((await receive()).downloads).toBe(0);
+	expect(await adapter.read(copy)).toBe('my changes');
+	expect(await adapter.read(path)).toBe('mine');
+	expect(drive.downloadFile).toHaveBeenCalledTimes(2);
+});
+
+it('remembers newly observed drafts on an idle retry so a later Drive addition cannot undo a local deletion', async () => {
+	const { run, adapter, files, cloud } = setup();
+	const receive = () => run({ review: async () => 'receive' });
+	await receive();
+	await adapter.write('private.md', 'unshared');
+	await receive();
+	files.delete('private.md');
+	cloud['private.md'] = 'from Drive';
+	expect(await run({ forceFullScan: true, review: async () => 'receive' })).toMatchObject({ downloads: 0 });
+	expect(files.has('private.md')).toBe(false);
+});
+
+it('keeps unverified downloads outstanding until Drive supplies a matching checksum', async () => {
+	const { run, drive, files } = setup({}, { a: 'actual' });
+	drive.listSubtree.mockResolvedValueOnce({ a: { ...node('a', 'actual'), md5: '' } })
+		.mockResolvedValueOnce({ a: { ...node('a', 'actual'), md5: '' } });
+	const receive = () => run({ review: async () => 'receive' });
+	expect(await receive()).toMatchObject({ status: 'partial', downloads: 0, pendingMerge: true });
+	expect(files.has('a')).toBe(false);
+	expect(await receive()).toMatchObject({ status: 'ok', downloads: 1, pendingMerge: true });
+});
+
+it('protects completed files when a parallel download is still in flight at unload', async () => {
+	const { run, drive, adapter } = setup({}, { first: 'done', slow: 'later' });
+	const stop = new AbortController();
+	let finish!: () => void;
+	const wait = new Promise<void>(resolve => { finish = resolve; });
+	drive.downloadFile.mockImplementation(async id => {
+		if (id === 'slow') await wait;
+		return bytes(id === 'slow' ? 'later' : 'done');
+	});
+	await expect(run({ signal: stop.signal, review: async () => 'receive', onProgress: p => {
+		if (p.phase === 'executing' && p.detail === 'first') {
+			stop.abort(new Error('unloaded'));
+			finish();
+		}
+	} })).rejects.toThrow('unloaded');
+	expect(await adapter.read('first')).toBe('done');
+	await adapter.remove('first');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	drive.downloadFile.mockClear();
+	expect(await run({ store, review: async () => 'receive' })).toMatchObject({ status: 'ok', downloads: 1 });
+	expect(drive.downloadFile).toHaveBeenCalledExactlyOnceWith('slow');
+	expect(await adapter.exists('first')).toBe(false);
+	expect(await adapter.read('slow')).toBe('later');
 });

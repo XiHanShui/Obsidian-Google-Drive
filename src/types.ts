@@ -101,6 +101,7 @@ export interface SyncState {
 	selection?: Pick<PluginSettings, 'syncNotes' | 'syncAttachments' | 'syncConfigDir' | 'configGroups' | 'ignorePatterns' | 'pausedPaths'>;
 	target?: SyncTarget;
 	pendingMerge?: boolean;
+	receiptPaths?: string[];
 	recoveryCopies?: Record<string, { path: string; md5: string; modifiedTime: string; copyId?: string }>;
 	revision?: string;
 	version: 1;

@@ -111,6 +111,7 @@ function host(files: Record<string, string> = {}) {
 			setMessage() {}
 		},
 		Modal: class {
+			constructor(public app: App) {}
 			contentEl = new Element();
 			setTitle(title: string) { messages.push(title); }
 			onOpen() {}
@@ -283,6 +284,7 @@ it('cancels setup, receives a note and holds automatic sync across reload until 
 	expect(cursors).toEqual([]);
 	expect(await adapter.read(statePath)).toBe(held);
 	await select('sync-now');
+	await select('Review two-way sync');
 	await select('Enable two-way sync');
 	const before = cursors.length;
 	await vi.advanceTimersByTimeAsync(180000);
@@ -876,6 +878,43 @@ it('keeps the parent and an excluded child when a directory disappears locally',
 	unload();
 });
 
+it('reviews retries and opens held recovery copies without sharing drafts until two-way approval', async () => {
+	const { load, select, adapter, messages, expand, requests, writes, drive, opened } = host({ 'note.md': 'mine', 'draft.md': 'private' });
+	const unload = await load();
+	await select('sync-now');
+	await select('Receive only');
+	await select('Confirm downloads');
+	const [copy] = (await adapter.list('GDrive recovery')).files;
+	unload();
+	const stop = await load();
+	await select('sync-now');
+	expect(messages.join(' ')).toContain('0 downloads remaining');
+	await select('Retry downloads');
+	await select('Confirm downloads');
+	await select('sync-now');
+	await select('View recovery copies');
+	await select(copy!);
+	expect(opened).toEqual([['tab', copy]]);
+	await select('sync-now');
+	await select('Review two-way sync');
+	expand();
+	expect(messages).toContain('draft.md');
+	expect(messages.join(' ')).toMatch(/Two-way sync · ↑ 3 +↓ 0.*Move recovery copy/);
+	await select('Close preview');
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(writes.size).toBe(0);
+	drive.allowUpload = true;
+	await select('sync-now');
+	await select('Review two-way sync');
+	await select('Enable two-way sync');
+	expect(writes.get('draft.md')).toBe('private');
+	expect(writes.get('note.md')).toBe('mine');
+	expect([...writes.values()].filter(value => value === 'abc')).toHaveLength(1);
+	expect(await adapter.exists(copy!)).toBe(false);
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
+	stop();
+});
+
 it('keeps an indefinite automatic pause on one device after reload and preserves trigger preferences', async () => {
 	const { load, select, listeners, settings, messages, cursors, adapter } = upgrade(true);
 	const stop = await load();
@@ -993,6 +1032,20 @@ it('keeps the automatic pause when expiry meets receive-only mode, without reque
 	expect(requests).toHaveLength(before);
 	expect(await adapter.read(statePath)).toBe(saved);
 	expect(cursors).toEqual([]);
+	await select('sync-now');
+	await select('Retry downloads');
+	await select('Confirm downloads');
+	const heldRequests = requests.length;
+	listeners.get('click')!();
+	await select('Review and resume');
+	expect(requests).toHaveLength(heldRequests);
+	await select('sync-now');
+	await select('Review two-way sync');
+	await select('Enable two-way sync');
+	const stillPaused = requests.length;
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(requests).toHaveLength(stillPaused);
 	stop();
 });
 
@@ -1213,4 +1266,31 @@ it('never applies a draft bookmark upload after switching to receive only', asyn
 	expect(writes.size).toBe(0);
 	expect(messages.at(-1)).toMatch(/Automatic sync paused/);
 	unload();
+});
+
+it('syncs a selected note past unrelated Drive duplicates without consuming the next edit or a stale account', async () => {
+	const { load, settings, select, panel, tree, messages, adapter, cursors, drive, writes, account, listeners } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.allowUpload = true;
+	tree.items.push(note, { ...note, id: 'a', name: 'duplicate.md' }, { ...note, id: 'b', name: 'duplicate.md' });
+	const stop = await load();
+	await adapter.write('pending.md', 'other edit');
+	listeners.get('modify')!({ path: 'pending.md' });
+	await adapter.write('note.md', 'edited');
+	await panel();
+	await select('Sync this file with Drive');
+	expect(messages).toContain('File synced · note.md');
+	expect([...writes.entries()]).toEqual([['note.md', 'edited']]);
+	expect(cursors).toEqual([]);
+	expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: 'current', lastSyncAt: 2000 });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(cursors).toEqual(['current']);
+	expect(writes.get('pending.md')).toBe('other edit');
+	await adapter.write('note.md', 'must stay local');
+	account.permissionId = 'other';
+	await panel();
+	await select('Sync this file with Drive');
+	expect(writes.get('note.md')).toBe('edited');
+	expect(messages.join(' ')).toMatch(/preview vault sync/i);
+	stop();
 });

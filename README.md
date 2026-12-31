@@ -43,7 +43,11 @@ Install the plugin on the new device. Use the same Google account, OAuth client,
 
 To transfer your credentials, select **Export JSON** on desktop. Send the JSON privately to your other device and select **Import JSON** there. Choose the file or paste the JSON, then select **Import**. On mobile, use a plugin export from a signed-in desktop. Select **Verify account**, check the access scope and folder, then select **Save connection** → **Check folder**. Verify the destination with **Open folder in Google Drive**. If you expected an existing folder and only see **Create folder and sync**, cancel and verify the account, access scope and folder name.
 
-Choose **Receive only** to review the file counts. Select **Confirm downloads** to receive missing files without uploading or deleting anything. Identical files are reused. If two versions differ, the Drive copy goes into the local **GDrive recovery** folder. Open it in the file explorer to inspect the copies. Automatic sync stays paused, including after a restart or a failed download. Select **Sync now** again, review local-only files, then choose **Enable two-way sync** when ready. Your configured triggers can then run again.
+Choose **Receive only → Confirm downloads** to download missing files without uploads or deletions. Identical files stay in place. When versions differ, Drive copies go into the excluded **GDrive recovery** folder. Automatic sync stays paused across restarts, failed downloads and closed previews. Select **Sync now** to see remaining downloads and choose an action.
+
+- **Retry downloads → Confirm downloads** fetches only outstanding items. It preserves local edits and known deletions, and skips verified recovery copies of the same revision.
+- **View recovery copies** opens a list of local copies. Select one to inspect it.
+- **Review two-way sync** shows local-only files, proposed Drive writes and deletions. For a normal conflict, the plugin moves a verified recovery copy beside the original and uploads it, then updates the Drive original with your local version. Edited recovery files stay in place. Only **Enable two-way sync** approves this plan and releases the receive-only hold.
 
 > [!WARNING]
 > The exported JSON contains your client secret and refresh token. Keep it out of your vault, public repositories, issue reports, and logs. Clear your clipboard after transferring it.
@@ -130,6 +134,7 @@ The plugin connects only to Google OAuth and Google Drive. It sends credentials 
 
 - `local-state.json` stores the account identifier, sync target, paths, file metadata, last shared state, and checkpoint.
 - `local-cursor.json` records where to resume reading Drive changes for a specific index revision.
+- During receipt, `local-receipt.log` temporarily records each completed path, Drive ID and local modification time. The next saved index absorbs these entries without advancing an incomplete sync checkpoint.
 
 ## How sync works
 

@@ -10,7 +10,9 @@ export async function cloudFile(options: SyncExecutorOptions, path: string) {
 	const { app, store, settings, pluginId } = options;
 	const filter = syncFilter(app.vault.configDir, pluginId, { ...settings, pausedPaths: [] });
 	if (!filter(path, 'file')) throw new Error('This file is excluded from sync.');
-	return (await lookupTargetFile(options, await store.load(), path)).file;
+	const { file } = await lookupTargetFile(options, await store.load(), path);
+	if (!file) throw new Error('Drive file missing. Preview vault sync.');
+	return file;
 }
 
 async function readCopy(drive: GoogleDriveClient, remote: RemoteFileEntry) {
