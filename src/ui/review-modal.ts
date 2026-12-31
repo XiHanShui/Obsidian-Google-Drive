@@ -47,6 +47,8 @@ class ReviewModal extends Modal {
 		const { plan, initial, root, pendingMerge } = data;
 		this.setTitle(initial ? 'Set up this vault' : 'Preview sync');
 		const note = (text: string) => el.createEl('p', { text });
+		if (data.resumePath) note('Resume on this device · ' + data.resumePath + '. Review all vault changes below. Closing keeps this path paused.');
+		if (data.missingBaseline) note('No shared version is available. Check the proposed original and any conflict copy before confirming.');
 		if (data.changed) note('Changes detected during review. Check the updated plan before continuing.');
 		note(data.folderName + ' · ' + data.remoteCount + ' visible Drive items');
 		if (root) folderLink(el, root);
@@ -91,7 +93,7 @@ class ReviewModal extends Modal {
 		const choose = (decision: Decision) => { this.done(decision); this.close(); };
 		const buttons = new Setting(el).addButton(b => b.setButtonText('Cancel').onClick(() => choose(false)));
 		if (initial && root) buttons.addButton(b => b.setButtonText('Receive only').setCta().onClick(() => choose('receive')));
-		const label = !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Merge both sides' : 'Sync now';
+		const label = data.resumePath ? 'Resume and sync' : !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Merge both sides' : 'Sync now';
 		buttons.addButton(b => {
 			b.setButtonText(label).onClick(() => choose(root ? 'sync' : 'create'));
 			if (summary.localDeletes + summary.remoteDeletes) b.setClass('mod-warning');

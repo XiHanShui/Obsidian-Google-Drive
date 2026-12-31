@@ -2,7 +2,7 @@ import type { App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
 import type { SyncStore } from '../state/sync-store';
 import type { PluginSettings, SyncPlan, SyncProgress, SyncState } from '../types';
-import { syncFilter } from '../utils/path';
+import { ancestorDirsOf, syncFilter } from '../utils/path';
 import { foldDirectoryMove } from './directory-moves';
 import { buildSyncPlan } from './planner';
 import { changedFiles } from './incremental';
@@ -18,6 +18,8 @@ export interface ReviewData {
 	pendingMerge: boolean;
 	remoteCount: number;
 	changed: boolean;
+	resumePath?: string;
+	missingBaseline?: boolean;
 }
 
 export interface SyncExecutorOptions {
@@ -29,6 +31,7 @@ export interface SyncExecutorOptions {
 	accountId: string;
 	allowInitial?: boolean;
 	preview?: boolean;
+	resumePath?: string;
 	onlyFile?: string;
 	review?: (data: ReviewData) => Promise<Decision>;
 	signal?: AbortSignal;
@@ -48,8 +51,26 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 	Object.setPrototypeOf(state.base, null);
 	check();
 	const initial = !state.rootFolderId;
-	if (options.onlyFile && (initial || state.pendingMerge)) throw new Error('Complete vault setup first.');
-	const filter = syncFilter(configDir, pluginId, settings);
+	const { resumePath } = options;
+	if ((options.onlyFile || resumePath) && (initial || state.pendingMerge)) throw new Error('Complete vault setup first.');
+	// 只保留筛选规则，不记录被忽略的本地文件名。重新纳入时也能识别从未建立基线的草稿。
+	const { syncNotes, syncAttachments, syncConfigDir, configGroups, ignorePatterns, pausedPaths } = settings;
+	const selection = { syncNotes, syncAttachments, syncConfigDir, configGroups, ignorePatterns, pausedPaths };
+	const previous = state.selection && JSON.stringify(state.selection) !== JSON.stringify(selection)
+		? syncFilter(configDir, pluginId, { ...settings, ...state.selection }) : undefined;
+	if (!options.onlyFile) state.selection = selection;
+	const returning = new Set<string>(resumePath ? [resumePath] : []);
+	const includes = syncFilter(configDir, pluginId, settings);
+	const protectedFolders = new Set<string>();
+	const filter = (path: string, type: 'file' | 'folder') => {
+		if (includes(path, type)) {
+			if (previous && (!options.onlyFile || options.onlyFile === path) && !previous(path, type)) returning.add(path);
+			return true;
+		}
+		for (const dir of ancestorDirsOf(path)) protectedFolders.add(dir);
+		return false;
+	};
+	if (resumePath && !filter(resumePath, 'file')) throw new Error('Include this path in your sync settings first.');
 	if (options.onlyFile && !filter(options.onlyFile, 'file')) throw new Error('File is paused or excluded.');
 	const vaultName = vault.getName();
 	onProgress?.({ phase: 'fetching', completed: 0, total: 1, detail: 'Fetching Drive changes' });
@@ -65,12 +86,21 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 		},
 		!!options.forceFullScan,
 		!!options.allowInitial,
+		filter,
 	);
 	check();
 	onProgress?.({ phase: 'scanning', completed: 0, total: 1, detail: 'Scanning local vault' });
+	const cached = options.forceFullScan || options.dirtyPaths === null
+		? {} : previous || resumePath ? { ...state.base } : state.base;
+	if (previous) {
+		for (const entry of Object.values(state.base)) {
+			if (!previous(entry.path, entry.type)) delete cached[entry.path];
+		}
+	}
+	if (resumePath) delete cached[resumePath];
 	const { snapshot, hashedCount, reusedCount } = await scanLocalVault(
 		vault,
-		options.forceFullScan || options.dirtyPaths === null ? {} : state.base,
+		cached,
 		filter,
 		settings.syncConfigDir,
 		options.onlyFile ? new Set([options.onlyFile]) : options.dirtyPaths ?? undefined,
@@ -78,10 +108,16 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 	store.log('info', 'Local scan: ' + reusedCount + ' cached, ' + hashedCount + ' hashed.');
 	check();
 	const subset =
-		!options.onlyFile && !checkpoint.dirty && !settings.syncConfigDir ? changedFiles(state, snapshot) : undefined;
+		!options.onlyFile && !resumePath && !checkpoint.dirty && !settings.syncConfigDir ? changedFiles(state, snapshot) : undefined;
 	const remote = subset
 		? { snapshot: subset.remote, protectedFolders: new Set<string>() }
 		: remoteTree(state, filter);
+	if (resumePath) {
+		if (!checkpoint.verified) await requireRoot(drive, state.rootFolderId);
+		const current = remote.snapshot.files[resumePath];
+		if (current) await drive.requireUnchanged(state.remoteNodes[current.id]!);
+		check();
+	}
 	const localView = subset?.local ?? snapshot;
 	for (const path of Object.keys(remote.snapshot.files)) {
 		if (snapshot.folders[path] || remote.snapshot.folders[path])
@@ -91,7 +127,15 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 		if (remote.snapshot.folders[path]) throw new Error('File and folder share path: ' + path);
 	}
 	onProgress?.({ phase: 'planning', completed: 0, total: 1, detail: 'Planning sync actions' });
-	const plan = buildSyncPlan(localView, subset?.base ?? state.base, remote.snapshot, {
+	// 排除项从三方视图一起移除，持久化基线仍保留最后一次共同版本。
+	const base = subset?.base ?? Object.create(null) as SyncState['base'];
+	if (!subset) {
+		for (const entry of Object.values(state.base)) {
+			if (filter(entry.path, entry.type)) base[entry.path] = entry;
+		}
+	}
+	for (const dir of protectedFolders) remote.protectedFolders.add(dir);
+	const plan = buildSyncPlan(localView, base, remote.snapshot, {
 		configDir,
 		protectedFolders: remote.protectedFolders,
 	});
@@ -107,7 +151,7 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 			throw new Error('Review the deletion in a full vault preview.');
 		plan.deletePreview = { local: [], remote: [] };
 	}
-	return { state, snapshot, checkpoint, plan, remote, initial };
+	return { state, snapshot, checkpoint, plan, remote, initial, returning: [...returning], resumePath };
 }
 
 type Prepared = Awaited<ReturnType<typeof prepareSync>>;
@@ -115,6 +159,8 @@ type Prepared = Awaited<ReturnType<typeof prepareSync>>;
 function reviewData(p: Prepared, changed: boolean): ReviewData {
 	return {
 		initial: p.initial, plan: p.plan, changed,
+		resumePath: p.resumePath,
+		missingBaseline: p.returning.some(path => !p.state.base[path]),
 		pendingMerge: !!p.state.pendingMerge,
 		root: p.state.rootFolderId, folderName: p.state.target!.folderName,
 		remoteCount: Object.keys(p.state.remoteNodes).length,
@@ -139,7 +185,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 	const count = local.length + remote.length;
 	const bulk = settings.massDeleteThreshold > 0 && count >= settings.massDeleteThreshold;
 	const directory = local.some(p => p.endsWith('/')) || remote.some(p => p.endsWith('/'));
-	const required = options.preview || current.initial || current.state.pendingMerge || bulk || directory;
+	const required = current.returning.length || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
 	if (!required) return current;
 	if (!review) return;
 	let changed = false;

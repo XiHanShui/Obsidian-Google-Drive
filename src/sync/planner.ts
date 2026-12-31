@@ -354,8 +354,10 @@ export function buildSyncPlan(
 
 	// 远端新建的空子目录和被过滤的子项也必须保护其祖先。
 	const protectedDirs = new Set(options.protectedFolders);
+	const movedFolders = new Set<string>();
 	for (const dir of Object.values(remote.folders)) {
 		if (base[dir.path]?.id !== dir.id) {
+			movedFolders.add(dir.id);
 			for (const parent of ancestorDirsOf(dir.path)) protectedDirs.add(parent);
 		}
 	}
@@ -378,7 +380,7 @@ export function buildSyncPlan(
 		}
 
 		if (!lDir && !rDir) {
-			if (bDir) folderBasePrunes.push({ kind: 'pruneBase', path: dirPath });
+			if (bDir && !protectedDirs.has(dirPath)) folderBasePrunes.push({ kind: 'pruneBase', path: dirPath });
 			continue;
 		}
 
@@ -416,6 +418,8 @@ export function buildSyncPlan(
 			// 本地有该目录、远端无：
 			const hasSurvivingLocal = dirsWithSurvivingLocalFiles.has(dirPath);
 			if (!hasSurvivingLocal && (bDir || dirsWithLocalRemovedFiles.has(dirPath))) {
+				// 改名沿用完整子树校验，防止将隐藏的本地文件一同移动。
+				if (protectedDirs.has(dirPath) && !(bDir && movedFolders.has(bDir.id))) continue;
 				// 远端删掉了这个文件夹，或远端删光/移走了其下全部文件，且本地无新文件 -> 彻底清理空目录
 				folderLocalRemovals.push({
 					kind: 'localRemoveEmptyDir',
