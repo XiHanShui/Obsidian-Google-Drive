@@ -1,6 +1,7 @@
 import { Modal, Setting, type App } from 'obsidian';
 import type { Decision, ReviewData } from '../sync/prepare';
-import type { SyncPlan } from '../types';
+import type { PluginSettings, SyncPlan } from '../types';
+import { affectedItems } from '../sync/effects';
 import { RECOVERY_DIR } from '../utils/path';
 
 export function folderLink(el: HTMLElement, root: string) {
@@ -26,10 +27,16 @@ export function previewGroups(plan: SyncPlan) {
 			continue;
 		}
 		switch (action.kind) {
-			case 'uploadCreate': add('Upload new', action.path); break;
+			case 'uploadCreate': add('Upload new to Drive', action.path); break;
 			case 'uploadUpdate': add('Update on Drive', action.path); break;
-			case 'download': add('Download', action.path); break;
-			case 'conflict': add(action.local.isConfig ? 'Configuration conflict' : 'Keep both', action.path); break;
+			case 'download': add(action.local ? 'Replace on this device' : 'Download new to this device', action.path); break;
+			case 'conflict':
+				if (action.receive) add('Save recovery copy', action.path + ' · Keep both originals. Save Drive version on this device → ' + action.copyPath);
+				else if (action.copyId) add('Keep both', action.path + ' · Keep local and update Drive. Already saved on both sides → ' + action.copyPath);
+				else if (action.copyPath) add('Keep both', action.path + ' · Keep local and update Drive. ' +
+					(action.reuse ? 'Reuse ' + action.reuse : 'Save Drive version') + ' on both sides → ' + action.copyPath);
+				else add('Configuration conflict · No overwrite', action.path);
+				break;
 			case 'remoteCreateFolder': add('Create folder on Drive', action.path); break;
 			case 'localCreateFolder': add('Create local folder', action.path); break;
 		}
@@ -37,8 +44,48 @@ export function previewGroups(plan: SyncPlan) {
 	return groups;
 }
 
+function showEffects(el: HTMLElement, plan: SyncPlan) {
+	const groups = previewGroups(plan);
+	if (groups.size) {
+		const list = el.createDiv({ cls: 'gdrive-modal-list' });
+		for (const [label, paths] of groups) {
+			const details = list.createEl('details');
+			details.createEl('summary', { text: label + ' · ' + paths.length });
+			details.ontoggle = () => {
+				if (!details.open || details.querySelector('ul')) return;
+				const ul = details.createEl('ul');
+				let start = 0;
+				const more = () => {
+					for (const text of paths.slice(start, start + 100)) ul.createEl('li', { text });
+					start += 100;
+					if (start < paths.length) {
+						const button = details.createEl('button', { text: 'Show more' });
+						button.onclick = () => { button.remove(); more(); };
+					}
+				};
+				more();
+			};
+		}
+	} else el.createEl('p', { text: 'No file changes.' });
+}
+
+function scheduleNotice(settings: PluginSettings, deletions: number) {
+	const triggers: string[] = [];
+	if (settings.autoSync) triggers.push(Math.max(3, settings.autoSyncDelaySec) + ' seconds after edits');
+	if (settings.syncOnFocus) triggers.push('on window focus');
+	if (settings.pollIntervalMin > 0) {
+		const minutes = Math.max(1, settings.pollIntervalMin);
+		triggers.push('every ' + minutes + (minutes === 1 ? ' minute' : ' minutes'));
+	}
+	if (settings.syncOnStartup) triggers.push('on startup');
+	if (!triggers.length) return 'Automatic sync is off.';
+	return 'Automatic sync can run ' + triggers.join(', ') + '.' +
+		(settings.autoSync ? ' Overdue edits can sync as soon as you close.' : '') +
+		(deletions ? ' A later sync may apply deletions.' : '');
+}
+
 class ReviewModal extends Modal {
-	constructor(app: App, private data: ReviewData, private done: (d: Decision) => void) {
+	constructor(app: App, private data: ReviewData, private settings: PluginSettings, private done: (d: Decision) => void) {
 		super(app);
 	}
 
@@ -53,45 +100,26 @@ class ReviewModal extends Modal {
 		note(data.folderName + ' · ' + data.remoteCount + ' visible Drive items');
 		if (root) folderLink(el, root);
 		else note('No matching folder is visible. To connect another device, cancel and check the account and folder name.');
-		if (initial && root) {
-			const matches = plan.actions.filter(a => a.kind === 'converge').length;
-			const downloads = plan.summary.downloads + plan.summary.conflicts;
-			const size = plan.actions.reduce((sum, action) =>
-				sum + (action.kind === 'download' || action.kind === 'conflict' ? action.remote.size : 0), 0);
-			note('Receive only · ' + downloads + ' files (' + Math.ceil(size / 1024) + ' KiB) · ' +
-				matches + ' identical · ' + plan.summary.uploads + ' local files skipped');
-			note('No uploads or deletions. Conflicting Drive copies go to “' + RECOVERY_DIR + '”. Automatic sync waits for your approval.');
+		note('Arrows count file transfers. Drive may use several API requests per transfer.');
+		if (data.receivePlan) {
+			const { summary, actions } = data.receivePlan;
+			const matches = actions.filter(a => a.kind === 'converge').length;
+			const size = actions.reduce((sum, a) => sum + (a.kind === 'download' || a.kind === 'conflict' ? a.remote.size : 0), 0);
+			note('Receive only · ↑ 0  ↓ ' + summary.downloads + ' (' + Math.ceil(size / 1024) + ' KiB) · ' +
+				affectedItems(data.receivePlan) + ' affected items · ' + matches + ' identical · ' + summary.skipped + ' skipped');
+			note('No Drive writes or deletions. Conflicting Drive copies go to “' + RECOVERY_DIR + '”. Automatic sync waits for your approval.');
+			showEffects(el, data.receivePlan);
 		}
 		if (pendingMerge) note('Automatic sync is paused. Enable two-way sync to apply these changes and resume your configured schedule.');
 		const { summary } = plan;
 		note('Two-way sync · ↑ ' + summary.uploads + '  ↓ ' + summary.downloads + '  · ' +
-			summary.moves + ' moves · ' + summary.conflicts + ' conflicts · ' +
+			affectedItems(plan) + ' affected items · ' + summary.moves + ' moves · ' + summary.conflicts + ' conflicts · ' +
 			(summary.localDeletes + summary.remoteDeletes) + ' deletions');
-		if (summary.conflicts) note('Two-way sync keeps the local original and saves the Drive version beside it. Configuration conflicts need manual review.');
-		const groups = previewGroups(plan);
-		if (groups.size) {
-			const list = el.createDiv({ cls: 'gdrive-modal-list' });
-			for (const [label, paths] of groups) {
-				const details = list.createEl('details');
-				details.createEl('summary', { text: label + ' · ' + paths.length });
-				details.ontoggle = () => {
-					if (!details.open || details.querySelector('ul')) return;
-					const ul = details.createEl('ul');
-					let start = 0;
-					const more = () => {
-						for (const text of paths.slice(start, start + 100)) ul.createEl('li', { text });
-						start += 100;
-						if (start < paths.length) {
-							const button = details.createEl('button', { text: 'Show more' });
-							button.onclick = () => { button.remove(); more(); };
-						}
-					};
-					more();
-				};
-			}
-		} else note('No file changes.');
+		showEffects(el, plan);
+		note('Closing this preview applies no changes.');
+		if (!initial && !pendingMerge) note(scheduleNotice(this.settings, summary.localDeletes + summary.remoteDeletes));
 		const choose = (decision: Decision) => { this.done(decision); this.close(); };
-		const buttons = new Setting(el).addButton(b => b.setButtonText('Cancel').onClick(() => choose(false)));
+		const buttons = new Setting(el).addButton(b => b.setButtonText(initial ? 'Cancel' : 'Close preview').onClick(() => choose(false)));
 		if (initial && root) buttons.addButton(b => b.setButtonText('Receive only').setCta().onClick(() => choose('receive')));
 		const label = data.resumePath ? 'Resume and sync' : !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Merge both sides' : 'Sync now';
 		buttons.addButton(b => {
@@ -104,10 +132,10 @@ class ReviewModal extends Modal {
 	onClose() { this.done(false); }
 }
 
-export function reviewSync(app: App, data: ReviewData, signal: AbortSignal): Promise<Decision> {
+export function reviewSync(app: App, data: ReviewData, signal: AbortSignal, settings: PluginSettings): Promise<Decision> {
 	return new Promise(resolve => {
 		const close = () => modal.close();
-		const modal = new ReviewModal(app, data, decision => {
+		const modal = new ReviewModal(app, data, settings, decision => {
 			signal.removeEventListener('abort', close);
 			resolve(decision);
 		});

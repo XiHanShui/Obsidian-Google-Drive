@@ -7,6 +7,8 @@ const MAX_PENDING = 512;
 
 export class SyncScheduler {
 	private editTimer?: number;
+	private editDeadline?: number;
+	private inFlightDeadline?: number;
 	private pollTimer?: number;
 	private pending = new Set<string>();
 	private overflow = false;
@@ -24,7 +26,8 @@ export class SyncScheduler {
 		const edited = (path: string, kind: 'file' | 'folder') => {
 			if (!plugin.settings.autoSync || !plugin.auth.hasCredentials() || !this.filter(path, kind)) return;
 			this.track(normalizeVaultPath(path));
-			if (!plugin.isBusy) this.schedule();
+			this.editDeadline = Date.now() + Math.max(3, plugin.settings.autoSyncDelaySec) * 1000;
+			if (!plugin.isBusy) this.schedule(this.editDeadline);
 		};
 		plugin.registerEvent(vault.on('create', (f) => edited(f.path, 'children' in f ? 'folder' : 'file')));
 		plugin.registerEvent(vault.on('modify', (f) => edited(f.path, 'file')));
@@ -66,6 +69,8 @@ export class SyncScheduler {
 
 	begin() {
 		window.clearTimeout(this.editTimer);
+		this.inFlightDeadline = this.editDeadline;
+		this.editDeadline = undefined;
 		const dirty = this.overflow ? null : this.pending;
 		this.pending = new Set();
 		this.overflow = false;
@@ -103,13 +108,16 @@ export class SyncScheduler {
 		}
 	}
 
-	finish(schedule = true) {
-		if (schedule && (this.pending.size || this.overflow) && this.plugin.settings.autoSync)
-			this.schedule();
+	finish(schedule = true, closedPreview = false) {
+		if (closedPreview && this.inFlightDeadline !== undefined) this.editDeadline = this.inFlightDeadline;
+		this.inFlightDeadline = undefined;
 		// 未提交的编辑在下次同步时仍要核对，不因失败自动无限重试。
 		if (this.inFlight === null) this.overflow = true;
 		for (const path of this.inFlight ?? []) this.track(path);
 		this.inFlight = undefined;
+		if (schedule && this.editDeadline !== undefined && (this.pending.size || this.overflow))
+			this.schedule(this.editDeadline);
+		else this.editDeadline = undefined;
 	}
 
 	private track(path: string) {
@@ -118,6 +126,8 @@ export class SyncScheduler {
 	}
 
 	private clearEdits() {
+		this.inFlightDeadline = undefined;
+		this.editDeadline = undefined;
 		window.clearTimeout(this.editTimer);
 		this.inFlight = undefined;
 		this.pending.clear();
@@ -129,12 +139,14 @@ export class SyncScheduler {
 		window.clearInterval(this.pollTimer);
 	}
 
-	private schedule() {
+	private schedule(deadline: number) {
 		window.clearTimeout(this.editTimer);
-		this.editTimer = window.setTimeout(
-			() => this.run(),
-			Math.max(3, this.plugin.settings.autoSyncDelaySec) * 1000,
-		);
+		this.editTimer = window.setTimeout(() => {
+			// 编辑触发的预览已消耗本次倒计时，关闭后不能再次触发自己。
+			if (this.plugin.isBusy) return;
+			this.editDeadline = undefined;
+			this.run();
+		}, Math.max(0, deadline - Date.now()));
 	}
 
 	private run() {

@@ -112,7 +112,7 @@ it('receives missing files and conflict copies only, and persists a hold until m
 		{ remote: 'remote', same: 'equal', both: 'remote edit' },
 	);
 	const result = await run({ review: async ({ plan }) => {
-		expect(previewGroups(plan).get('Keep both')).toEqual(['both']);
+		expect(previewGroups(plan).get('Keep both')?.[0]).toContain('both · Keep local and update Drive');
 		return 'receive';
 	} });
 	expect(result).toMatchObject({ uploads: 0, downloads: 2, deletes: 0, pendingMerge: true });
@@ -242,4 +242,71 @@ it('keeps both Drive copies when two folders contain a conflicting file with the
 	expect((await Promise.all(result.conflicts.map(path => adapter.read(path)))).sort()).toEqual(['first', 'second']);
 	expect(await adapter.read('x/a.md')).toBe('1');
 	expect(await adapter.read('y/a.md')).toBe('2');
+});
+
+it('separates new files from replacements in each direction', async () => {
+	const { run, adapter, cloud } = setup({ a: 'old', b: 'old' }, { a: 'old', b: 'old' });
+	await run();
+	await adapter.write('a', 'new local');
+	await adapter.write('c', 'new local');
+	cloud.b = 'new remote';
+	cloud.d = 'new remote';
+	await run({ forceFullScan: true, preview: true, review: async ({ plan }) => {
+		expect(previewGroups(plan)).toEqual(new Map([
+			['Upload new to Drive', ['c']], ['Update on Drive', ['a']],
+			['Download new to this device', ['d']], ['Replace on this device', ['b']],
+		]));
+		return false;
+	} });
+});
+
+it('reuses only a verified recovery version for the two-way copy, and invalidates approval if it changes', async () => {
+	const { run, drive, adapter, cloud } = setup({ a: 'mine' }, { a: 'theirs' });
+	const held = await run({ review: async () => 'receive' });
+	const recovery = held.conflicts[0]!;
+	drive.downloadFile.mockClear();
+	const cancelled = await run({ review: async ({ plan, changed }) => {
+		expect(plan.summary).toMatchObject({ uploads: 2, downloads: changed ? 1 : 0 });
+		if (changed) return false;
+		await adapter.write(recovery, 'changed');
+		return 'sync';
+	} });
+	expect(cancelled.status).toBe('cancelled');
+	expect(cloud).toEqual({ a: 'theirs' });
+	await adapter.write(recovery, 'theirs');
+	const merged = await run();
+	expect(merged).toMatchObject({ uploads: 2, downloads: 0, status: 'ok' });
+	expect(drive.downloadFile).not.toHaveBeenCalled();
+	expect(cloud[merged.conflicts[0]!]).toBe('theirs');
+	expect(cloud.a).toBe('mine');
+});
+
+it('reports completed transfers when the last conflict write fails and retries only the remaining update', async () => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	drive.updateFile.mockRejectedValueOnce(new Error('Offline'));
+	const partial = await run();
+	expect(partial).toMatchObject({ status: 'partial', uploads: 1, downloads: 1 });
+	const copy = partial.conflicts[0]!;
+	expect(await adapter.read(copy)).toBe('theirs');
+	expect(cloud[copy]).toBe('theirs');
+	expect(cloud['a.md']).toBe('theirs');
+	const retry = await run({ preview: true, review: async ({ plan }) => {
+		expect(plan.summary).toMatchObject({ uploads: 1, downloads: 0 });
+		return 'sync';
+	} });
+	expect(retry).toMatchObject({ status: 'ok', uploads: 1, downloads: 0 });
+	expect(drive.uploadFile).toHaveBeenCalledOnce();
+	expect(drive.downloadFile).toHaveBeenCalledOnce();
+	expect(cloud['a.md']).toBe('mine');
+});
+
+it('retains a verified local conflict copy across a failed first upload without duplicating it', async () => {
+	const { run, drive, cloud, adapter } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	drive.uploadFile.mockRejectedValueOnce(new Error('Offline'));
+	const partial = await run();
+	expect(partial).toMatchObject({ status: 'partial', uploads: 0, downloads: 1 });
+	const path = partial.conflicts[0]!;
+	expect(await adapter.read(path)).toBe('theirs');
+	expect(await run()).toMatchObject({ status: 'ok', uploads: 2, downloads: 0 });
+	expect(cloud).toEqual({ 'a.md': 'mine', [path]: 'theirs' });
 });
