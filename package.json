@@ -1,5 +1,5 @@
 {
-	"name": "obsidian-gdrive-sync",
+	"name": "gdrive-vault-sync-xhs",
 	"version": "0.1.0",
 	"description": "Fast, reliable Google Drive two-way sync for Obsidian using Drive Changes API and three-way state reconciliation.",
 	"main": "main.js",

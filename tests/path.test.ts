@@ -29,7 +29,7 @@ describe('path utilities', () => {
 	it('excludes .obsidian by default and enforces strict whitelist when enabled', () => {
 		const filterOff = createPathFilter({
 			configDir: '.obsidian',
-			pluginId: 'obsidian-gdrive-sync',
+			pluginId: 'gdrive-vault-sync-xhs',
 			syncConfigDir: false,
 			ignorePatterns: parseIgnorePatterns('private/**\n*.tmp\n# comment'),
 		});
@@ -42,7 +42,7 @@ describe('path utilities', () => {
 
 		const filterOn = createPathFilter({
 			configDir: '.obsidian',
-			pluginId: 'obsidian-gdrive-sync',
+			pluginId: 'gdrive-vault-sync-xhs',
 			syncConfigDir: true,
 			ignorePatterns: [],
 		});
@@ -57,13 +57,13 @@ describe('path utilities', () => {
 		}
 		// 硬编码保护：本插件自身目录在任何情况下都不允许同步
 		expect(
-			filterOn('.obsidian/plugins/obsidian-gdrive-sync/data.json', 'file'),
+			filterOn('.obsidian/plugins/gdrive-vault-sync-xhs/data.json', 'file'),
 		).toBe(false);
 		expect(
-			filterOn('.obsidian/plugins/obsidian-gdrive-sync/local-state.json', 'file'),
+			filterOn('.obsidian/plugins/gdrive-vault-sync-xhs/local-state.json', 'file'),
 		).toBe(false);
 		expect(
-			filterOn('.obsidian/plugins/obsidian-gdrive-sync', 'folder'),
+			filterOn('.obsidian/plugins/gdrive-vault-sync-xhs', 'folder'),
 		).toBe(false);
 	});
 });

@@ -10,9 +10,9 @@
 需要 Obsidian 1.6.6 或更高版本。建议先在桌面端完成授权和首次同步，再接入手机。
 
 1. 如果下载的是 GitHub 源码，请先按下方的[源码构建](#源码构建)步骤生成 `main.js`。如果已有插件安装包，直接解压即可。
-2. 在笔记库中创建 `.obsidian/plugins/obsidian-gdrive-sync/` 目录，将以下三个文件直接放入该目录。
+2. 在笔记库中创建 `.obsidian/plugins/gdrive-vault-sync-xhs/` 目录，将以下三个文件直接放入该目录。
    ```text
-   .obsidian/plugins/obsidian-gdrive-sync/
+   .obsidian/plugins/gdrive-vault-sync-xhs/
    ├── main.js
    ├── manifest.json
    └── styles.css

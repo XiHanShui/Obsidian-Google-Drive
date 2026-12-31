@@ -36,7 +36,7 @@ import { DEFAULT_SETTINGS, type SyncState, type RemoteNode, type PluginSettings 
 import { md5String } from '../src/utils/md5';
 
 const bytes = (text: string) => new TextEncoder().encode(text).buffer;
-const pluginId = 'obsidian-gdrive-sync';
+const pluginId = 'gdrive-vault-sync-xhs';
 const node = (id: string, name: string, parentId = 'root', body: string | null = 'old'): RemoteNode => ({
 	id,
 	name,

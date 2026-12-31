@@ -28,7 +28,7 @@ it('keeps automatic work opt-in, coalesces edits during a sync and clears timers
 				on: (event: string, fn: (file: { path: string }) => void) => listeners.set(event, fn),
 			},
 		},
-		manifest: { id: 'obsidian-gdrive-sync' },
+		manifest: { id: 'gdrive-vault-sync-xhs' },
 		auth: { hasCredentials: () => true },
 		isBusy: false,
 		triggerSync: vi.fn(),

@@ -42,7 +42,7 @@ describe('runSync executor', () => {
 		const store = new SyncStore(
 			env.adapter as never,
 			'.obsidian',
-			'obsidian-gdrive-sync',
+			'gdrive-vault-sync-xhs',
 		);
 
 		const initialState: SyncState = {
@@ -141,7 +141,7 @@ describe('runSync executor', () => {
 		const result = await runSync({
 			app: env.app as never,
 			accountId:'account',
-			pluginId: 'obsidian-gdrive-sync',
+			pluginId: 'gdrive-vault-sync-xhs',
 			drive,
 			store,
 			settings: { ...DEFAULT_SETTINGS },
@@ -165,7 +165,7 @@ describe('runSync executor', () => {
 		const store = new SyncStore(
 			env.adapter as never,
 			'.obsidian',
-			'obsidian-gdrive-sync',
+			'gdrive-vault-sync-xhs',
 		);
 		await store.save({
 			version: 1,
@@ -211,7 +211,7 @@ describe('runSync executor', () => {
 		const result = await runSync({
 			app: env.app as never,
 			accountId:'account',
-			pluginId: 'obsidian-gdrive-sync',
+			pluginId: 'gdrive-vault-sync-xhs',
 			drive,
 			store,
 			settings: { ...DEFAULT_SETTINGS, massDeleteThreshold: 2 },
@@ -230,7 +230,7 @@ describe('runSync executor', () => {
 		const store = new SyncStore(
 			env.adapter as never,
 			'.obsidian',
-			'obsidian-gdrive-sync',
+			'gdrive-vault-sync-xhs',
 		);
 		await store.save({
 			version: 1,
@@ -271,7 +271,7 @@ describe('runSync executor', () => {
 		const result = await runSync({
 			app: env.app as never,
 			accountId:'account',
-			pluginId: 'obsidian-gdrive-sync',
+			pluginId: 'gdrive-vault-sync-xhs',
 			drive,
 			store,
 			settings: { ...DEFAULT_SETTINGS },
@@ -287,7 +287,7 @@ describe('runSync executor', () => {
 		const store = new SyncStore(
 			env.adapter as never,
 			'.obsidian',
-			'obsidian-gdrive-sync',
+			'gdrive-vault-sync-xhs',
 		);
 		await store.save({
 			version: 1,
@@ -380,7 +380,7 @@ describe('runSync executor', () => {
 		const result = await runSync({
 			app: env.app as never,
 			accountId:'account',
-			pluginId: 'obsidian-gdrive-sync',
+			pluginId: 'gdrive-vault-sync-xhs',
 			drive,
 			store,
 			settings: { ...DEFAULT_SETTINGS },
@@ -400,7 +400,7 @@ describe('runSync executor', () => {
 		const store = new SyncStore(
 			env.adapter as never,
 			'.obsidian',
-			'obsidian-gdrive-sync',
+			'gdrive-vault-sync-xhs',
 		);
 		await store.save({
 			version: 1,
@@ -482,7 +482,7 @@ describe('runSync executor', () => {
 		const result = await runSync({
 			app: env.app as never,
 			accountId:'account',
-			pluginId: 'obsidian-gdrive-sync',
+			pluginId: 'gdrive-vault-sync-xhs',
 			drive,
 			store,
 			settings: { ...DEFAULT_SETTINGS, deviceName: 'mac' },
