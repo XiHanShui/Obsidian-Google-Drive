@@ -136,6 +136,7 @@ export function localFiles(
 	};
 
 	return {
+		exists: (path: string) => adapter.exists(path),
 		moveRecovery,
 		ensureLocalFolder,
 		writeLocalBinary,

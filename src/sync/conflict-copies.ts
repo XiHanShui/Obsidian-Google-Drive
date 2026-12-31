@@ -23,8 +23,8 @@ function sortedConflicts(plan: SyncPlan) {
 	return plan.actions.filter(a => a.kind === 'conflict').sort((a, b) => a.path.localeCompare(b.path));
 }
 
-export async function reserveRecoveryCopies(plan: SyncPlan, vault: Vault, date: Date) {
-	const actions: Conflict[] = [];
+export async function reserveRecoveryCopies(plan: SyncPlan, vault: Vault, date: Date, state: SyncState) {
+	const copies: Conflict[] = [];
 	const reserved = new Set<string>();
 	for (const action of sortedConflicts(plan)) {
 		if (action.reuse) continue;
@@ -34,9 +34,22 @@ export async function reserveRecoveryCopies(plan: SyncPlan, vault: Vault, date: 
 			path = numberedRecoveryPath(preferred, i);
 		}
 		reserved.add(path);
-		actions.push({ ...action, copyPath: path, receive: true });
+		copies.push({ ...action, copyPath: path, receive: true });
 	}
-	return actions;
+	return { copies, protectsOriginal: (id: string) => !!state.recoveryCopies?.[id] };
+}
+
+export function refreshRecoveryEvidence(state: SyncState, previous: SyncState['remoteNodes']) {
+	if (!state.recoveryCopies || previous === state.remoteNodes) return;
+	for (const [id, saved] of Object.entries(state.recoveryCopies)) {
+		if (saved.copyId || parentPathOf(saved.path) !== RECOVERY_DIR) continue;
+		const before = previous[id];
+		const after = state.remoteNodes[id];
+		// 版本号只存在于节点快照。失效时保留原件 ID，避免只接收重试重建已删除的原件。
+		if (!before || !after || before.version !== after.version || before.parentId !== after.parentId ||
+			before.name !== after.name || before.size !== after.size || before.md5 !== after.md5 || before.modifiedTime !== after.modifiedTime)
+			saved.md5 = '';
+	}
 }
 
 function matchingReservation(state: SyncState, version: Conflict['remote']) {
@@ -65,10 +78,14 @@ async function reusableCopy(
 	const saved = matchingReservation(state, version);
 	if (!saved) return;
 	const { path, copyId } = saved;
-	const recovery = !copyId && parentPathOf(path) === RECOVERY_DIR;
-	if (!recovery && parentPathOf(path) !== parentPathOf(action.path)) return;
-	if (!recovery && siblings && !siblings.includes(path, 'file')) return;
-	const sibling = siblings && !recovery && (copyId || siblings.paths.has(path)) ? await siblings.inspect(path) : undefined;
+	if (!copyId && parentPathOf(path) === RECOVERY_DIR) {
+		const stat = await vault.adapter.stat(path);
+		if (stat?.type !== 'file' || stat.size !== version.size || md5(await vault.adapter.readBinary(path)) !== version.md5) return;
+		return { path, recovery: true as const };
+	}
+	if (parentPathOf(path) !== parentPathOf(action.path)) return;
+	if (siblings && !siblings.includes(path, 'file')) return;
+	const sibling = siblings && (copyId || siblings.paths.has(path)) ? await siblings.inspect(path) : undefined;
 	const copy = sibling?.remote ?? remote.files[path];
 	const base = state.base[path];
 	const pending = plan.actions.find(a => a.kind === 'uploadCreate' && a.path === path && a.local.md5 === version.md5);
@@ -79,9 +96,9 @@ async function reusableCopy(
 		: !base && (!!sibling || plan.actions.some(a => a.kind === 'converge' && a.path === path)));
 	if (sibling && (!onBoth || sibling.local.md5 !== version.md5))
 		throw new Error('Conflict copy changed. Preview vault sync to review it.');
-	if (!onBoth && !localOnly && !recovery) return;
+	if (!onBoth && !localOnly) return;
 	if (!sibling && (!await vault.adapter.exists(path) || md5(await vault.adapter.readBinary(path)) !== version.md5)) return;
-	return { path, recovery, copyId: onBoth ? copy.id : undefined, pending, sibling };
+	return { path, recovery: false as const, copyId: onBoth ? copy.id : undefined, pending, sibling };
 }
 
 export async function planConflictCopies(
@@ -120,6 +137,7 @@ export async function planConflictCopies(
 export async function checkpointCopies(state: SyncState, actions: SyncAction[], save: () => Promise<void>) {
 	let changed = false;
 	const confirmed = new Map<string, string>();
+	const moves = new Map<string, string>();
 	for (const action of actions) {
 		if (action.kind !== 'conflict') continue;
 		const effect = conflictEffect(action);
@@ -129,10 +147,13 @@ export async function checkpointCopies(state: SyncState, actions: SyncAction[], 
 			confirmed.set(id, effect.copyId);
 			continue;
 		}
+		if (effect.mode === 'move') moves.set(id, effect.reuse);
 		(state.recoveryCopies ??= {})[id] = { path: effect.path, md5, modifiedTime };
 		changed = true;
 	}
 	if (changed || state.pendingMerge) await save();
+	// 预存新位置以防移动后立即卸载，但暂停或移动失败时仍保留原位置。
+	for (const [id, source] of moves) state.recoveryCopies![id]!.path = source;
 	// 丢失响应后认领的副本 ID 应与共同基线一起保存，即便执行阶段暂停。
 	for (const [id, copyId] of confirmed) state.recoveryCopies![id]!.copyId = copyId;
 }
@@ -168,7 +189,8 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 	const { path } = effect;
 	const reservations = state.recoveryCopies;
 	const reservation = reservations?.[remote.id];
-	if (!reservations || !reservation || reservation.path !== path) throw new Error('Conflict copy destination changed.');
+	const expected = effect.mode === 'move' ? effect.reuse : path;
+	if (!reservations || !reservation || reservation.path !== expected) throw new Error('Conflict copy destination changed.');
 	if (effect.mode === 'saved') {
 		if (verifyTarget) await local.verify(file.path);
 	} else {
@@ -181,9 +203,19 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 		if (verifyTarget) await verifyTarget(path);
 		else verifyCopyDestination(await drive.listChildren(remote.parentId), path);
 		await local.verify(file.path);
-		const stat = effect.mode === 'move' ? await local.moveRecovery(effect.reuse, path)
-			: effect.reuse ? { mtime, size: content.byteLength }
-				: await local.writeLocalBinary(path, content, mtime, false, true);
+		let stat = { mtime, size: content.byteLength };
+		if (effect.mode === 'move') {
+			try {
+				stat = await local.moveRecovery(effect.reuse, path);
+				reservation.path = path;
+			} catch (error) {
+				// 重命名可能已经生效，重试时仍须重新验证目标文件。
+				if (!await local.exists(effect.reuse)) reservation.path = path;
+				throw error;
+			}
+		} else if (!effect.reuse) {
+			stat = await local.writeLocalBinary(path, content, mtime, false, true);
+		}
 		result.moves += effect.moves;
 		result.movedItems += effect.moves;
 		if (effect.reuse !== path) result.conflicts.push(path);
