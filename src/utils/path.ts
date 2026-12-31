@@ -1,3 +1,5 @@
+import type { ConfigGroup, PluginSettings } from '../types';
+
 /**
  * Cross-platform path normalization (NFC), filtering, and naming helpers.
  */
@@ -17,7 +19,21 @@ const CONFIG_ROOT_WHITELIST = new Set([
 	'starred.json',
 ]);
 
-const CONFIG_SUBDIR_WHITELIST = new Set(['snippets', 'themes']);
+export const RECOVERY_DIR = 'GDrive recovery';
+
+export function syncFilter(configDir: string, pluginId: string, settings: PluginSettings) {
+	return createPathFilter({
+		configDir, pluginId,
+		syncConfigDir: settings.syncConfigDir,
+		configGroups: settings.configGroups,
+		syncNotes: settings.syncNotes,
+		syncAttachments: settings.syncAttachments,
+		pausedPaths: settings.pausedPaths,
+		ignorePatterns: parseIgnorePatterns(settings.ignorePatterns),
+	});
+}
+
+const recoveryName = RECOVERY_DIR.toLowerCase();
 
 const ALWAYS_IGNORED_SEGMENTS = new Set([
 	'.git',
@@ -74,6 +90,10 @@ export interface PathFilterOptions {
 	pluginId: string;
 	syncConfigDir: boolean;
 	ignorePatterns: string[];
+	configGroups?: ConfigGroup[];
+	syncNotes?: boolean;
+	syncAttachments?: boolean;
+	pausedPaths?: string[];
 }
 
 export function parseIgnorePatterns(raw: string): string[] {
@@ -96,6 +116,8 @@ function globToRegex(pattern: string): RegExp {
 export function createPathFilter(options: PathFilterOptions) {
 	const cfg = normalizeVaultPath(options.configDir);
 	const selfPluginPrefix = `${cfg}/plugins/${options.pluginId}`;
+	const paused = new Set(options.pausedPaths?.map(normalizeVaultPath));
+	const enabled = (key: ConfigGroup) => !options.configGroups || options.configGroups.includes(key);
 	const customRegexes = options.ignorePatterns.map(globToRegex);
 
 	/**
@@ -104,9 +126,10 @@ export function createPathFilter(options: PathFilterOptions) {
 	 */
 	return (rawPath: string, kind: 'file' | 'folder'): boolean => {
 		const path = normalizeVaultPath(rawPath);
-		if (!path) return false;
+		if (!path || paused.has(path)) return false;
 
 		const segments = path.split('/');
+		if (segments[0]?.toLowerCase() === recoveryName) return false;
 		if (segments.some((seg) => seg === '.' || seg === '..' || ALWAYS_IGNORED_SEGMENTS.has(seg))) {
 			return false;
 		}
@@ -122,25 +145,28 @@ export function createPathFilter(options: PathFilterOptions) {
 
 		if (path.toLowerCase().startsWith(cfg.toLowerCase() + '/') && !path.startsWith(cfg + '/')) return false;
 		if (path === cfg || path.startsWith(`${cfg}/`)) {
-			if (!options.syncConfigDir) return false;
+			if (!options.syncConfigDir || options.configGroups?.length === 0) return false;
 			if (path === cfg) return kind === 'folder';
 
 			const rel = path.slice(cfg.length + 1);
 			const relParts = rel.split('/');
 			const first = relParts[0] ?? '';
 
-			if (CONFIG_SUBDIR_WHITELIST.has(first)) {
-				return true;
-			}
+			if (first === 'snippets' || first === 'themes') return enabled(first);
 
 			if (relParts.length === 1 && kind === 'file') {
-				return CONFIG_ROOT_WHITELIST.has(first);
+				if (!CONFIG_ROOT_WHITELIST.has(first)) return false;
+				if (first === 'hotkeys.json') return enabled('hotkeys');
+				if (first === 'bookmarks.json' || first === 'starred.json') return enabled('bookmarks');
+				if (first === 'appearance.json') return enabled('appearance');
+				return enabled('preferences');
 			}
 
 			return false;
 		}
 
-		return true;
+		if (kind === 'folder') return options.syncNotes !== false || options.syncAttachments !== false;
+		return path.toLowerCase().endsWith('.md') ? options.syncNotes !== false : options.syncAttachments !== false;
 	};
 }
 
@@ -149,6 +175,14 @@ export function buildConflictPath(
 	deviceLabel: string,
 	now: Date = new Date(),
 ): string {
+	return copyPath(originalPath, 'conflict', deviceLabel, now);
+}
+
+export function recoveryPath(originalPath: string) {
+	return RECOVERY_DIR + '/' + copyPath(baseNameOf(originalPath), 'Drive', '', new Date());
+}
+
+function copyPath(originalPath: string, label: string, deviceLabel: string, now: Date) {
 	const normalized = normalizeVaultPath(originalPath);
 	const dir = parentPathOf(normalized);
 	const name = baseNameOf(normalized);
@@ -160,8 +194,8 @@ export function buildConflictPath(
 		.replace(/[^a-zA-Z0-9_-]+/g, '-')
 		.slice(0, 24);
 	const suffix = safeDevice
-		? ` (conflict ${safeDevice} ${stamp})`
-		: ` (conflict ${stamp})`;
+		? ` (${label} ${safeDevice} ${stamp})`
+		: ` (${label} ${stamp})`;
 
 	const dotIdx = name.lastIndexOf('.');
 	const conflictName =

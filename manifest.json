@@ -1,7 +1,7 @@
 {
 	"id": "gdrive-vault-sync-xhs",
 	"name": "GDrive Vault Sync",
-	"version": "0.1.0",
+	"version": "0.2.0",
 	"minAppVersion": "1.6.6",
 	"description": "Fast, reliable two-way Google Drive sync with three-way diff, MD5 deduplication, native rename, and safe conflict handling.",
 	"author": "Custom",

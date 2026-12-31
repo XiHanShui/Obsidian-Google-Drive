@@ -210,7 +210,7 @@ export class GoogleDriveClient {
 		throw new DriveApiError(`Google Drive API ${method} ${endpoint} exhausted retries.`, 503, '');
 	}
 
-	async findOrCreateRootFolder(vaultFolderName: string): Promise<string> {
+	async findRootFolder(vaultFolderName: string): Promise<string> {
 		const escapedName = escapeDriveQueryValue(vaultFolderName);
 
 		// 1. 优先按自定义 appProperties 定位（即使用户在 Drive 网页改名/移动了目录也能找到）
@@ -221,22 +221,13 @@ export class GoogleDriveClient {
 			return propResp[0].id;
 		}
 
-		// 2. 兜底按根目录同名文件夹查找并补写标记
 		const byNameQuery = `name='${escapedName}' and 'root' in parents and mimeType='${DRIVE_FOLDER_MIME}' and trashed=false`;
 		const nameResp = await this.listFilesByQuery(byNameQuery, 10);
 		if (nameResp.length > 1) throw new Error('Multiple Drive folders match this name.');
-		if (nameResp[0]?.id) {
-			const existingId = nameResp[0].id;
-			await this.request('PATCH', `drive/v3/files/${existingId}?fields=id`, {
-				contentType: 'application/json',
-				body: JSON.stringify({
-					appProperties: { obsidianGDriveSyncRoot: vaultFolderName },
-				}),
-			});
-			return existingId;
-		}
+		return nameResp[0]?.id ?? '';
+	}
 
-		// 3. 新建根目录
+	async createRootFolder(vaultFolderName: string): Promise<string> {
 		const id = await this.nextId();
 		const created = await this.request('POST', `drive/v3/files?fields=id`, {
 			createId: id,

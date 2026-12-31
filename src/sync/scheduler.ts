@@ -1,7 +1,7 @@
 import type GDriveVaultSyncPlugin from '../main';
 import type { SyncState } from '../types';
 import { md5 } from '../utils/md5';
-import { createPathFilter, normalizeVaultPath, parseIgnorePatterns } from '../utils/path';
+import { normalizeVaultPath, syncFilter } from '../utils/path';
 
 const MAX_PENDING = 512;
 
@@ -12,7 +12,7 @@ export class SyncScheduler {
 	private overflow = false;
 	private inFlight?: Set<string> | null;
 	private lastFocus = 0;
-	private filter!: ReturnType<typeof createPathFilter>;
+	private filter!: ReturnType<typeof syncFilter>;
 
 	constructor(private readonly plugin: GDriveVaultSyncPlugin) {}
 
@@ -53,12 +53,7 @@ export class SyncScheduler {
 
 	refresh() {
 		const { settings, app, manifest } = this.plugin;
-		this.filter = createPathFilter({
-			configDir: app.vault.configDir,
-			pluginId: manifest.id,
-			syncConfigDir: settings.syncConfigDir,
-			ignorePatterns: parseIgnorePatterns(settings.ignorePatterns),
-		});
+		this.filter = syncFilter(app.vault.configDir, manifest.id, settings);
 		window.clearInterval(this.pollTimer);
 		if (settings.pollIntervalMin > 0) {
 			this.pollTimer = window.setInterval(

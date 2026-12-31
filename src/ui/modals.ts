@@ -1,77 +1,6 @@
 import { App, Modal, Notice, Setting } from 'obsidian';
-import type { OAuthScopeMode, PluginSettings, SyncLogEntry, SyncPlan } from '../types';
-
-export class MassDeleteConfirmModal extends Modal {
-	private resolved = false;
-
-	constructor(
-		app: App,
-		private readonly plan: SyncPlan,
-		private readonly onResolve: (approved: boolean) => void,
-	) {
-		super(app);
-	}
-
-	onOpen(): void {
-		const { contentEl } = this;
-		contentEl.empty();
-
-		const total =
-			this.plan.deletePreview.local.length +
-			this.plan.deletePreview.remote.length;
-
-		this.setTitle('Confirm bulk deletion');
-		contentEl.createEl('p', {
-			text: `This sync will move ${total} item(s) to trash (${this.plan.deletePreview.local.length} local, ${this.plan.deletePreview.remote.length} on Google Drive). Review the list before continuing.`,
-		});
-
-		const listBox = contentEl.createDiv({ cls: 'gdrive-modal-list' });
-		const ul = listBox.createEl('ul');
-
-		const previewItems: string[] = [
-			...this.plan.deletePreview.local.map((p) => `[Local] ${p}`),
-			...this.plan.deletePreview.remote.map((p) => `[Drive] ${p}`),
-		];
-		const limit = 120;
-		for (const item of previewItems.slice(0, limit)) {
-			ul.createEl('li', { text: item });
-		}
-		if (previewItems.length > limit) {
-			ul.createEl('li', {
-				text: `...and ${previewItems.length - limit} more item(s)`,
-			});
-		}
-
-		new Setting(contentEl)
-			.addButton((btn) =>
-				btn.setButtonText('Cancel').onClick(() => {
-					this.finish(false);
-				}),
-			)
-			.addButton((btn) =>
-				btn
-					.setButtonText('Proceed with deletion')
-					.setClass("mod-warning")
-					.onClick(() => {
-						this.finish(true);
-					}),
-			);
-	}
-
-	onClose(): void {
-		if (!this.resolved) {
-			this.resolved = true;
-			this.onResolve(false);
-		}
-	}
-
-	private finish(approved: boolean): void {
-		if (this.resolved) return;
-		this.resolved = true;
-		this.onResolve(approved);
-		this.close();
-	}
-}
+import { parseCredentialJson, type CredentialImport, type ExportedCredentials } from '../drive/credentials';
+import type { PluginSettings, SyncLogEntry } from '../types';
 
 export class SyncLogModal extends Modal {
 	constructor(
@@ -121,20 +50,12 @@ export class SyncLogModal extends Modal {
 	}
 }
 
-interface ExportedCredentials {
-	clientId: string;
-	clientSecret: string;
-	refreshToken: string;
-	oauthScope?: OAuthScopeMode;
-	remoteFolderName?: string;
-}
-
 export class CredentialTransferModal extends Modal {
 	constructor(
 		app: App,
 		private readonly mode: 'export' | 'import',
 		private readonly settings: PluginSettings,
-		private readonly onImport: (data: ExportedCredentials) => Promise<void>,
+		private readonly onImport: (data: CredentialImport) => Promise<void>,
 	) {
 		super(app);
 	}
@@ -153,7 +74,7 @@ export class CredentialTransferModal extends Modal {
 				clientSecret: this.settings.clientSecret,
 				refreshToken: this.settings.refreshToken,
 				oauthScope: this.settings.oauthScope,
-				remoteFolderName: this.settings.remoteFolderName,
+				remoteFolderName: this.settings.remoteFolderName.trim() || this.app.vault.getName(),
 			};
 			const json = JSON.stringify(payload, null, 2);
 			const textarea = contentEl.createEl('textarea', {
@@ -178,53 +99,55 @@ export class CredentialTransferModal extends Modal {
 			return;
 		}
 
-		this.setTitle('Import credentials');
+		this.setTitle('Import JSON');
 		contentEl.createEl('p', {
-			text: 'Paste the credentials JSON exported from another device.',
+			text: 'A Google desktop client fills in the sign-in form. A plugin export restores the saved account, access scope and folder. Only use files you trust.',
+		});
+		const file = contentEl.createEl('input', {
+			attr: { type: 'file', accept: '.json,application/json', 'aria-label': 'Choose a JSON file' },
 		});
 		const textarea = contentEl.createEl('textarea', {
 			cls: 'gdrive-transfer-textarea',
-			attr: { placeholder: '{"clientId":"...","clientSecret":"...","refreshToken":"..."}' },
+			attr: { placeholder: 'Or paste JSON here', 'aria-label': 'Paste JSON', spellcheck: 'false' },
 		});
+		file.onchange = () => {
+			if (file.files?.length) textarea.value = '';
+		};
+		textarea.oninput = () => { file.value = ''; };
 
 		new Setting(contentEl)
-			.addButton((btn) =>
-				btn.setButtonText('Cancel').onClick(() => this.close()),
-			)
-			.addButton((btn) =>
-				btn
-					.setButtonText('Import')
-					.setCta()
-					.onClick(async () => {
-						try {
-							const parsed = JSON.parse(
-								textarea.value.trim(),
-							) as Partial<ExportedCredentials>;
-							if (
-								typeof parsed.clientId !== 'string' || !parsed.clientId.trim() ||
-								typeof parsed.clientSecret !== 'string' || !parsed.clientSecret.trim() ||
-								typeof parsed.refreshToken !== 'string' || !parsed.refreshToken.trim() ||
-								(parsed.oauthScope !== undefined && parsed.oauthScope !== 'drive' && parsed.oauthScope !== 'drive.file') ||
-								(parsed.remoteFolderName !== undefined && typeof parsed.remoteFolderName !== 'string')
-							) {
-								new Notice(
-									'Check the credentials, folder name and access scope.',
-								);
-								return;
-							}
-							await this.onImport({
-								clientId: parsed.clientId,
-								clientSecret: parsed.clientSecret,
-								refreshToken: parsed.refreshToken,
-								oauthScope: parsed.oauthScope,
-								remoteFolderName: parsed.remoteFolderName,
-							});
-							new Notice('Credentials imported.');
-							this.close();
-						} catch {
-							new Notice('Invalid JSON format.');
-						}
-					}),
-			);
+			.addButton((btn) => btn.setButtonText('Cancel').onClick(() => this.close()))
+			.addButton((btn) => btn.setButtonText('Import').setCta().onClick(async () => {
+				const selected = file.files?.[0];
+				if (!selected && !textarea.value.trim()) {
+					new Notice('Choose a JSON file or paste its contents.');
+					return;
+				}
+				if ((selected?.size ?? textarea.value.length) > 64 * 1024) {
+					new Notice('This file is too large. Choose a credentials file under 64 kilobytes.');
+					return;
+				}
+				btn.setDisabled(true);
+				try {
+					const text = selected ? await selected.text().catch(() => {
+						throw new Error('Could not read the selected file. Choose it again or paste the JSON.');
+					}) : textarea.value;
+					if (this.closed || selected !== file.files?.[0]) return;
+					const parsed = parseCredentialJson(text);
+					await this.onImport(parsed);
+					this.close();
+				} catch (error) {
+					if (!this.closed) new Notice(error instanceof Error ? error.message : 'Could not import credentials.');
+				} finally {
+					btn.setDisabled(false);
+				}
+			}));
+	}
+
+	private closed = false;
+
+	onClose() {
+		this.closed = true;
+		this.contentEl.empty();
 	}
 }

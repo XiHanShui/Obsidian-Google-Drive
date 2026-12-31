@@ -1,5 +1,7 @@
 export type OAuthScopeMode = 'drive.file' | 'drive';
 
+export type ConfigGroup = 'bookmarks' | 'hotkeys' | 'appearance' | 'themes' | 'snippets' | 'preferences';
+
 export interface PluginSettings {
 	clientId: string;
 	clientSecret: string;
@@ -19,6 +21,10 @@ export interface PluginSettings {
 	pollIntervalMin: number;
 	/** 是否同步 .obsidian 安全白名单配置（默认关闭） */
 	syncConfigDir: boolean;
+	syncNotes: boolean;
+	syncAttachments: boolean;
+	configGroups: ConfigGroup[];
+	pausedPaths: string[];
 	/** 额外忽略路径规则（每行一条，支持简单前缀和 * 通配） */
 	ignorePatterns: string;
 	/** 单次删除数量保护阈值（超过则弹窗确认，0 表示禁用） */
@@ -39,6 +45,10 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	autoSyncDelaySec: 15,
 	pollIntervalMin: 0,
 	syncConfigDir: false,
+	syncNotes: true,
+	syncAttachments: true,
+	configGroups: ['bookmarks', 'hotkeys', 'appearance', 'themes', 'snippets', 'preferences'],
+	pausedPaths: [],
 	ignorePatterns: '',
 	massDeleteThreshold: 20,
 	deviceName: '',
@@ -85,6 +95,7 @@ export interface SyncTarget {
 
 export interface SyncState {
 	target?: SyncTarget;
+	pendingMerge?: boolean;
 	revision?: string;
 	version: 1;
 	rootFolderId: string;
@@ -193,6 +204,7 @@ export interface SyncProgress {
 }
 
 export interface SyncResult {
+	pendingMerge?: boolean;
 	status: 'ok' | 'cancelled' | 'partial' | 'error';
 	uploads: number;
 	downloads: number;

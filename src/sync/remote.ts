@@ -91,8 +91,9 @@ export async function fetchRemote(
 			throw new Error(ROOT_ERROR);
 	} else {
 		if (!allowInitial) throw new Error('Run sync manually to bind this vault first.');
-		state.rootFolderId = await drive.findOrCreateRootFolder(target.folderName);
+		state.rootFolderId = await drive.findRootFolder(target.folderName);
 		state.target = target;
+		if (!state.rootFolderId) return { token: '', dirty: true, verified: false };
 	}
 	const root = state.rootFolderId;
 	let token: string;

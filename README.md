@@ -27,18 +27,22 @@ You'll need Obsidian 1.6.6 or later, a Google account, and your own Google OAuth
 
 ### Set up your first device
 
+On desktop, select the sync arrows in the left ribbon or **Connect Google Drive** in the status bar. The setup dialog includes links to Google Cloud. Opening it does not start sign-in or sync.
+
 1. In the [Google Cloud console](https://console.cloud.google.com/), enable the **Google Drive API** for your project and configure the OAuth consent screen. If the app is in testing, add your Google account as a test user if needed. Refresh tokens can expire while the app is in testing.
-2. Create a **Desktop app** OAuth client. Enter its client ID and client secret in the plugin settings on your computer.
-3. Under **Drive access scope**, keep the default `drive.file` for a folder managed by the plugin. See [Permissions and privacy](#permissions-and-privacy) if you also want to sync files added directly in Drive.
-4. Select **Sign in with Google** and authorize the plugin in your browser. The browser redirects to a temporary address on your computer at `127.0.0.1`. Return to Obsidian to check the result.
+2. Create a **Desktop app** OAuth client. Download its JSON file. In the setup dialog, select **Import JSON**, choose the file and select **Import**. You can also paste the JSON. This fills the client ID and secret without saving them or starting sign-in. Keep the file outside your vault.
+3. The default `drive.file` scope covers files managed by the plugin. You can change **Drive access scope** in plugin settings before signing in. See [Permissions and privacy](#permissions-and-privacy) if you also want to sync files added directly in Drive.
+4. Select **Sign in with Google** and keep the setup dialog open while you authorize in your browser. If the 10-minute window expires or you see `ERR_CONNECTION_REFUSED`, close the old browser tab and start sign-in again from Obsidian. The browser redirects to a temporary address on your computer at `127.0.0.1`. Return to Obsidian to check the result.
 5. Set **Remote folder name**. If you leave it blank, the plugin uses your vault name. Check the contents of any visible folder with that name at the root of Drive, as the plugin may reuse it.
-6. Select **Sync now**. The first sync combines files from both sides. A file deleted on one device can reappear if a copy still exists on the other side. Wait for this sync to finish before adding another device.
+6. Select **Sync now**. Review the folder and planned changes. Choose **Create folder and sync** for a new destination or **Merge both sides** to combine existing files. Merging can bring back files that still exist on one side. Wait for this sync to finish before adding another device.
 
 ### Add a phone or another computer
 
 Install the plugin on the new device. Use the same Google account, OAuth client, and Drive folder on every device. If your local vaults have different names, set **Remote folder name** to the same value on each device.
 
-To transfer your credentials, select **Export JSON** on desktop. Send the JSON privately to your other device and select **Import JSON** there. Verify the destination folder, then select **Sync now** on the new device.
+To transfer your credentials, select **Export JSON** on desktop. Send the JSON privately to your other device and select **Import JSON** there. Choose the file or paste the JSON, then select **Import**. A plugin export restores credentials, access scope and folder directly. On mobile, use a plugin export from a signed-in desktop. Select **Sync now** on the new device and check **Open folder in Google Drive**. If you expected an existing folder and only see **Create folder and sync**, cancel and verify the account, access scope and folder name.
+
+Choose **Receive only** to download missing files without uploading or deleting anything. Identical files are reused. If two versions differ, the Drive copy goes into the local **GDrive recovery** folder. Automatic sync stays paused, including after a restart or a failed download. Select **Sync now** again, review local-only files, then choose **Enable two-way sync** when ready. Your configured triggers can then run again.
 
 > [!WARNING]
 > The exported JSON contains your client secret and refresh token. Keep it out of your vault, public repositories, issue reports, and logs. Clear your clipboard after transferring it.
@@ -54,11 +58,19 @@ Automatic sync is off by default. Run the first sync manually on each device, th
 | **Auto sync after local edits** | After you stop editing for 15 seconds by default. You can set the delay to 3–300 seconds. |
 | **Background poll interval (minutes)** | Every 1–120 minutes. Set this to `0` to turn polling off. Timers may pause while the operating system suspends Obsidian. |
 
+### Preview, inspect and recover
+
+- **Preview sync** in settings or the command palette shows transfers, moves, conflicts and proposed deletions on each side. Expand a group for paths. Cancelling leaves files and the sync checkpoint unchanged. Confirmation runs another check and presents a changed plan again. Previously enabled timers continue after closing the preview.
+- **Check health** validates access, the local index, the visible folder tree and any saved change cursor. It reports conflicts and deletions without syncing or resetting the index. **Full rescan** applies changes.
+- Right-click a file to sync it alone, open it in Drive, view the current Drive version, or save a verified copy. Text previews up to 1 MiB open locally for supported formats. Larger files and other formats open in Drive. Single-file sync skips unrelated changes and refuses moves and deletions.
+- **GDrive recovery/** at the vault root is reserved for local copies and excluded from sync. Move a copy out to sync it. Recovery reads the current Drive version. It cannot retrieve a version already overwritten or trashed.
+- **Pause Drive sync for this path** excludes one exact path on this device. Renaming the file changes its path. Resume from the file menu or settings. Review both versions before resuming.
+
 ### Choose what to sync
 
-**Notes and attachments** sync by default. To exclude files, enter one vault-relative path or glob per line under **Additional ignore patterns**. For example, `private/**` excludes everything inside that folder, and `*.tmp` excludes temporary files at the vault root.
+**Notes and attachments** sync by default. Markdown notes and all other files have separate switches. To exclude files, enter one vault-relative path or glob per line under **Additional ignore patterns**. For example, `private/**` excludes everything inside that folder, and `*.tmp` excludes temporary files at the vault root.
 
-**Obsidian settings** stay local by default. Enable **Sync Obsidian configuration directory** to include selected preferences, themes, and CSS snippets. The plugin always excludes workspace files, the community plugin list, and all community plugin folders, including its own code, settings, and credentials.
+**Obsidian settings** stay local by default. Enable **Sync Obsidian configuration directory** to choose bookmarks, hotkeys, appearance, themes, CSS snippets and app preferences separately. The plugin always excludes workspace files, the community plugin list, and all community plugin folders, including its own code, settings, and credentials.
 
 ## Conflicts and deletion protection
 
@@ -70,7 +82,7 @@ Automatic sync is off by default. Run the first sync manually on each device, th
 | A folder was deleted | Checks its contents for unsynced changes and removes empty local folders deepest first. Local vault files follow Obsidian's trash preferences. |
 | A Drive item is no longer visible | Keeps the local copy if the item is missing or access was lost. A confirmed move to Drive trash can propagate to the item and its descendants. |
 
-By default, the plugin asks for confirmation before deleting **20 or more files and folders** in one sync. Each descendant counts, even when a single Drive operation moves the entire folder to trash. Adjust **Bulk deletion guard threshold** to change the limit. Set it to `0` to disable confirmation.
+By default, the plugin asks for confirmation before deleting **20 or more files and folders** in one sync. Each descendant counts, even when a single Drive operation moves the entire folder to trash. Adjust **Bulk deletion guard threshold** to change the limit. Set it to `0` to disable the count limit. Folder deletions always require confirmation.
 
 Ignored items, changes to a visible Drive folder during sync, or a failed prerequisite can block folder deletion. If the plugin detects a change during a transfer, it stops the affected operation. Another edit can still occur between the final check and the write, so keep an independent backup.
 
@@ -86,7 +98,7 @@ Start with **View log** in the plugin settings or **View sync log** in the comma
 | You changed the Google account, OAuth client, access scope, or folder name | Verify the new destination, select **Reset local index**, then select **Sync now**. Changing the scope clears the saved refresh token and requires signing in again. |
 | The local index is unreadable | Sync stops. Check both copies and your backup before deciding whether to reset the index. |
 
-**Reset local index** clears this device's connection to the sync target, the last shared state, and the Drive change cursor. It leaves local and Drive files in place. The next manual sync merges both sides again, which can bring back previously deleted files.
+**Reset local index** clears this device's connection to the sync target, the last shared state, and the Drive change cursor. It leaves local and Drive files in place. Review the next manual sync. Merging can bring back previously deleted files.
 
 ### Upgrading an existing index
 

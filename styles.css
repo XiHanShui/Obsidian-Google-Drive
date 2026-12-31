@@ -54,3 +54,16 @@
 	font-size: var(--font-ui-smaller);
 	margin-bottom: 12px;
 }
+
+.gdrive-modal-list summary {
+	cursor: pointer;
+	font-family: var(--font-interface);
+	font-weight: var(--font-semibold);
+	padding: 5px 0;
+}
+
+.gdrive-note {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+	user-select: text;
+}

@@ -75,7 +75,7 @@ function fixture(
 	const drive = {
 		requireUnchanged: vi.fn(async () => undefined),
 		verifyFolderExists: vi.fn(async () => true),
-		findOrCreateRootFolder: vi.fn(async () => 'new-root'),
+		findRootFolder: vi.fn(async () => 'new-root'),
 		getStartPageToken: async () => 'next',
 		listSubtree: async () => ({}),
 		listChanges: vi.fn(async () => ({
@@ -90,7 +90,7 @@ function fixture(
 		},
 		trashFile: vi.fn(async () => undefined),
 	};
-	const confirmMassDelete = vi.fn(async () => false);
+	const confirmMassDelete = vi.fn(async (_plan?: import('../src/types').SyncPlan) => false);
 	async function run(
 		settings: Partial<PluginSettings> = {},
 		options: Partial<SyncExecutorOptions> = {},
@@ -117,7 +117,12 @@ function fixture(
 			drive: drive as unknown as GoogleDriveClient,
 			pluginId,
 			settings: { ...DEFAULT_SETTINGS, ...settings },
-			confirmMassDelete,
+			review: async ({ plan }) => {
+				const count = plan.summary.localDeletes + plan.summary.remoteDeletes;
+				const threshold = settings.massDeleteThreshold ?? DEFAULT_SETTINGS.massDeleteThreshold;
+				if (threshold && count >= threshold && !await confirmMassDelete(plan)) return false;
+				return 'sync';
+			},
 			...options,
 		});
 	}
@@ -131,7 +136,7 @@ it('should preserve the note if root becomes unavailable and a different empty r
 		changes: [{ fileId: 'f', file: { id: 'f', name: 'a.md', mimeType: 'text/plain', trashed: true } }],
 	});
 	await expect(run()).rejects.toThrow(/folder unavailable/);
-	expect(drive.findOrCreateRootFolder).not.toHaveBeenCalled();
+	expect(drive.findRootFolder).not.toHaveBeenCalled();
 	expect(env.files.has('a.md')).toBe(true);
 });
 it('should confirm before trashing 100 notes under a single folder', async () => {
@@ -316,16 +321,18 @@ it('refuses a different account even with an unchanged root name', async () => {
 });
 
 it('checks local content again after the user reviews the deletion list', async () => {
-	const { env, drive, confirmMassDelete, run } = fixture({ 'a.md': 'old' });
+	const { env, drive, run } = fixture({ 'a.md': 'old' });
 	drive.listChanges.mockResolvedValue({
 		newStartPageToken: 'new',
 		changes: [{ fileId: 'f', file: { id: 'f', name: 'a.md', mimeType: 'text/plain', trashed: true } }],
 	});
-	confirmMassDelete.mockImplementation(async () => {
+	const review = vi.fn(async ({ changed }: { changed: boolean }) => {
+		if (changed) return false;
 		env.files.set('a.md', { content: bytes('new'), mtime: 1000 });
-		return true;
+		return 'sync' as const;
 	});
-	expect((await run({ massDeleteThreshold: 1 })).status).toBe('partial');
+	expect((await run({ massDeleteThreshold: 1 }, { review })).status).toBe('cancelled');
+	expect(review).toHaveBeenCalledTimes(2);
 	expect(await env.adapter.read('a.md')).toBe('new');
 });
 
@@ -384,7 +391,7 @@ it('does not auto-bind an empty index or silently replace a damaged one', async 
 	await expect(sync()).rejects.toThrow(/manually/);
 	await env.adapter.write(store.getStateFilePath(), '{');
 	await expect(sync()).rejects.toThrow();
-	expect(drive.findOrCreateRootFolder).not.toHaveBeenCalled();
+	expect(drive.findRootFolder).not.toHaveBeenCalled();
 });
 
 it.each([false, true])(
@@ -398,7 +405,7 @@ it.each([false, true])(
 		const nodes: Record<string, RemoteNode> = {};
 		const changes: DriveChangeItem[] = [];
 		const drive = {
-			findOrCreateRootFolder: async () => 'root',
+			findRootFolder: async () => 'root',
 			verifyFolderExists: async () => true,
 			getStartPageToken: async () => String(changes.length),
 			listChanges: async (token: string) => ({
@@ -430,6 +437,7 @@ it.each([false, true])(
 				store: stores[device]!,
 				settings: DEFAULT_SETTINGS,
 				allowInitial: true,
+				review: async () => 'sync',
 			});
 			expect(result.errors).toEqual([]);
 			return result;

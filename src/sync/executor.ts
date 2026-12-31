@@ -1,49 +1,23 @@
-import type { App } from 'obsidian';
-import type { GoogleDriveClient } from '../drive/client';
-import type { SyncStore } from '../state/sync-store';
-import type {
-	PluginSettings,
-	SyncAction,
-	SyncPlan,
-	SyncProgress,
-	SyncResult,
-	SyncState,
-} from '../types';
+import type { SyncAction, SyncResult } from '../types';
+import { approvedSync, type SyncExecutorOptions } from './prepare';
+export type { SyncExecutorOptions } from './prepare';
 import { mapBySize, mapConcurrent } from '../utils/async';
-import { baseNameOf, createPathFilter, parentPathOf, parseIgnorePatterns } from '../utils/path';
-import { foldDirectoryMove, renameDirectory } from './directory-moves';
+import { baseNameOf, parentPathOf } from '../utils/path';
+import { renameDirectory } from './directory-moves';
 import { trashRemote } from './deletions';
 import { remoteFolders } from './folders';
 import { localFiles } from './local';
-import { buildSyncPlan } from './planner';
-import { changedFiles } from './incremental';
-import { fetchRemote, remoteTree, requireRoot } from './remote';
-import { scanLocalVault } from './scanner';
+import { requireRoot } from './remote';
 import { rememberFile, transfers } from './transfers';
-
-export interface SyncExecutorOptions {
-	app: App;
-	pluginId: string;
-	drive: GoogleDriveClient;
-	store: SyncStore;
-	settings: PluginSettings;
-	accountId: string;
-	allowInitial?: boolean;
-	signal?: AbortSignal;
-	forceFullScan?: boolean;
-	dirtyPaths?: ReadonlySet<string> | null;
-	onCommitted?: (base: SyncState['base']) => Promise<void> | undefined;
-	onProgress?: (progress: SyncProgress) => void;
-	confirmMassDelete?: (plan: SyncPlan) => Promise<boolean>;
-}
+import { saveRecoveryCopy } from './recovery';
 
 export async function runSync(options: SyncExecutorOptions): Promise<SyncResult> {
 	const started = Date.now();
-	const { app, drive, store, settings, pluginId, accountId, onProgress, confirmMassDelete, signal } =
+	const { app, drive, store, settings, onProgress, signal } =
 		options;
 	const check = () => signal?.throwIfAborted();
 	const { vault } = app;
-	const { configDir, adapter } = vault;
+	const { adapter } = vault;
 	const result: SyncResult = {
 		status: 'ok',
 		uploads: 0,
@@ -59,63 +33,21 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		status,
 		durationMs: Date.now() - started,
 	});
-	const state = await store.load();
-	// 路径来自用户文件名，不能与 Object 原型上的键混淆。
-	Object.setPrototypeOf(state.base, null);
+	const prepared = await approvedSync(options);
+	if (prepared === 'paused') return { ...finish('cancelled'), pendingMerge: true };
+	if (!prepared) return finish('cancelled');
 	check();
-	const filter = createPathFilter({
-		configDir,
-		pluginId,
-		syncConfigDir: settings.syncConfigDir,
-		ignorePatterns: parseIgnorePatterns(settings.ignorePatterns),
-	});
-	const vaultName = vault.getName();
-	onProgress?.({ phase: 'fetching', completed: 0, total: 1, detail: 'Fetching Drive changes' });
-	const checkpoint = await fetchRemote(
-		state,
-		drive,
-		{
-			vaultName,
-			accountId,
-			clientId: settings.clientId,
-			scope: settings.oauthScope,
-			folderName: settings.remoteFolderName.trim() || vaultName,
-		},
-		!!options.forceFullScan,
-		!!options.allowInitial,
-	);
-	check();
-	onProgress?.({ phase: 'scanning', completed: 0, total: 1, detail: 'Scanning local vault' });
-	const { snapshot, hashedCount, reusedCount } = await scanLocalVault(
-		vault,
-		options.forceFullScan || options.dirtyPaths === null ? {} : state.base,
-		filter,
-		settings.syncConfigDir,
-		options.dirtyPaths ?? undefined,
-	);
-	store.log('info', 'Local scan: ' + reusedCount + ' cached, ' + hashedCount + ' hashed.');
-	check();
-	const subset =
-		!checkpoint.dirty && !settings.syncConfigDir ? changedFiles(state, snapshot) : undefined;
-	const remote = subset
-		? { snapshot: subset.remote, protectedFolders: new Set<string>() }
-		: remoteTree(state, filter);
-	const localView = subset?.local ?? snapshot;
-	for (const path of Object.keys(remote.snapshot.files)) {
-		if (snapshot.folders[path] || remote.snapshot.folders[path])
-			throw new Error('File and folder share path: ' + path);
+	const { state, plan, snapshot, checkpoint, remote } = prepared;
+	if (state.pendingMerge) {
+		result.pendingMerge = true;
+		// 首次接收仅允许新增本地内容。即使中断，自动同步也不能上传本地独有文件。
+		plan.actions = plan.actions.filter(a =>
+			['download', 'converge', 'convergeFolder', 'localCreateFolder', 'conflict'].includes(a.kind),
+		);
 	}
-	for (const path of Object.keys(localView.files)) {
-		if (remote.snapshot.folders[path]) throw new Error('File and folder share path: ' + path);
-	}
-	onProgress?.({ phase: 'planning', completed: 0, total: 1, detail: 'Planning sync actions' });
-	const plan = buildSyncPlan(localView, subset?.base ?? state.base, remote.snapshot, {
-		configDir,
-		protectedFolders: remote.protectedFolders,
-	});
-	if (!subset) foldDirectoryMove(plan, state, snapshot, remote.snapshot, remote.protectedFolders);
 	const { actions, deletePreview } = plan;
 	if (!actions.length) {
+		if (options.onlyFile) return finish('ok');
 		state.lastSyncAt = Date.now();
 		state.changesPageToken = checkpoint.token;
 		check();
@@ -126,9 +58,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	}
 
 	const deletes = deletePreview.local.length + deletePreview.remote.length;
-	if (settings.massDeleteThreshold > 0 && deletes >= settings.massDeleteThreshold) {
-		if (!(await confirmMassDelete?.(plan))) return finish('cancelled');
-	}
 	check();
 	const parallelCheck =
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
@@ -239,9 +168,16 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	await mapBySize(
 		byKind('conflict'),
 		(a) => Math.max(a.local.size, a.remote.size),
-		2,
+		// 不同目录的同名文件可能同时恢复到同一个本地目录。
+		state.pendingMerge ? 1 : 2,
 		(act) =>
 			attempt(act, async () => {
+				if (state.pendingMerge) {
+					const path = await saveRecoveryCopy(app, drive, act.remote, check);
+					result.downloads++;
+					result.conflicts.push(path);
+					return;
+				}
 				const copy = await transfer.conflict(act.local, act.remote, settings.deviceName);
 				result.conflicts.push(copy);
 				result.uploads += 2;
@@ -311,11 +247,11 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 
 	check();
 	onProgress?.({ phase: 'saving', completed, total, detail: 'Saving sync state' });
-	if (!result.errors.length) {
+	if (!result.errors.length && !options.onlyFile) {
 		state.changesPageToken = checkpoint.token;
 		state.lastSyncAt = Date.now();
 	}
 	await store.save(state, check);
-	if (!result.errors.length && !signal?.aborted) await options.onCommitted?.(state.base);
+	if (!result.errors.length && !options.onlyFile && !signal?.aborted) await options.onCommitted?.(state.base);
 	return finish(result.errors.length ? 'partial' : 'ok');
 }

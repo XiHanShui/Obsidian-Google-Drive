@@ -6,12 +6,15 @@ import { runSync } from './sync/executor';
 import {
 	DEFAULT_SETTINGS,
 	type PluginSettings,
-	type SyncPlan,
 	type SyncProgress,
 	type SyncResult,
 } from './types';
-import { MassDeleteConfirmModal, SyncLogModal } from './ui/modals';
+import type { DesktopClient, ExportedCredentials } from './drive/credentials';
+import { CredentialTransferModal, SyncLogModal } from './ui/modals';
+import { DriveSetupModal } from './ui/setup-modal';
 import { GDriveSettingTab } from './ui/settings-tab';
+import { reviewSync } from './ui/review-modal';
+import { registerTools, showTool, type Tool } from './ui/file-tools';
 import { SyncScheduler } from './sync/scheduler';
 
 export default class GDriveVaultSyncPlugin extends Plugin {
@@ -19,6 +22,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	auth!: GoogleAuthManager;
 	store!: SyncStore;
 
+	private setup?: DriveSetupModal;
+	private settingsTab!: GDriveSettingTab;
 	private ribbonEl: HTMLElement | null = null;
 	private statusBarEl: HTMLElement | null = null;
 	private active?: AbortController;
@@ -59,7 +64,9 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		);
 		this.register(() => this.auth.dispose());
 
-		this.addSettingTab(new GDriveSettingTab(this.app, this));
+		this.settingsTab = new GDriveSettingTab(this.app, this);
+		this.addSettingTab(this.settingsTab);
+		registerTools(this);
 
 		this.ribbonEl = this.addRibbonIcon('refresh-cw', 'Sync vault with Google Drive', () => {
 			void this.triggerSync({ manual: true });
@@ -68,7 +75,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		if (Platform.isDesktopApp) {
 			this.statusBarEl = this.addStatusBarItem();
 			this.statusBarEl.addClass('gdrive-status-bar');
-			this.statusBarEl.setText('Drive: Idle');
+			this.updateConnectionStatus();
 			this.registerDomEvent(this.statusBarEl, 'click', () => {
 				void this.triggerSync({ manual: true });
 			});
@@ -111,6 +118,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 	onunload(): void {
 		this.disposed = true;
+		this.setup?.close();
 		this.cancelSync();
 		this.scheduler?.stop();
 	}
@@ -130,6 +138,63 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		}
 	}
 
+	openSetup(client?: DesktopClient) {
+		if (this.disposed) return;
+		if (this.setup) {
+			if (client) this.setup.fillClient(client);
+			return;
+		}
+		this.setup = new DriveSetupModal(this, () => {
+			this.setup = undefined;
+		}, client);
+		this.setup.open();
+	}
+
+	importCredentials(done?: () => void) {
+		const modal = new CredentialTransferModal(this.app, 'import', this.settings, async (result) => {
+			if (this.disposed) return;
+			if (result.kind === 'google') {
+				if (!Platform.isDesktopApp) {
+					throw new Error('Sign in on desktop first, then import the JSON exported by the plugin.');
+				}
+				this.openSetup(result.data);
+				return;
+			}
+			try {
+				await this.applyCredentials(result.data);
+			} catch {
+				throw new Error('Could not save credentials. Check local storage and try again.');
+			}
+			new Notice('Credentials restored. Check your sync folder before syncing.');
+			done?.();
+		});
+		modal.open();
+		return modal;
+	}
+
+	async applyCredentials(data: ExportedCredentials) {
+		if (this.disposed) return;
+		const next = {
+			clientId: data.clientId.trim(),
+			clientSecret: data.clientSecret.trim(),
+			refreshToken: data.refreshToken.trim(),
+			oauthScope: data.oauthScope ?? 'drive.file',
+			remoteFolderName: data.remoteFolderName?.trim() ?? '',
+		};
+		this.cancelSync();
+		await this.saveData({ ...this.settings, ...next, settingsVersion: 2 });
+		if (this.disposed) return;
+		this.auth.clearCachedAccessToken();
+		Object.assign(this.settings, next);
+		this.scheduler?.refresh();
+		this.updateConnectionStatus();
+		this.settingsTab.redrawIfOpen();
+	}
+
+	updateConnectionStatus() {
+		this.statusBarEl?.setText(this.auth.hasCredentials() ? 'Drive: Idle' : 'Connect Google Drive');
+	}
+
 	async saveSettings(): Promise<void> {
 		if (this.disposed) return;
 		this.cancelSync();
@@ -147,12 +212,31 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.statusBarEl.toggleClass('is-conflict', state === 'conflict');
 	}
 
-	async triggerSync(opts: { manual: boolean; forceFullScan?: boolean }): Promise<SyncResult | null> {
+	async togglePaused(path: string) {
+		if (this.isBusy || this.disposed) {
+			new Notice('Wait for sync to finish.');
+			return;
+		}
+		const previous = this.settings.pausedPaths;
+		const resume = previous.includes(path);
+		this.settings.pausedPaths = resume ? previous.filter(p => p !== path) : [...previous, path];
+		try {
+			await this.saveSettings();
+			this.settingsTab.redrawIfOpen();
+			new Notice(resume ? 'Sync resumed for ' + path : 'Sync paused for ' + path);
+		} catch {
+			this.settings.pausedPaths = previous;
+			this.scheduler?.refresh();
+			new Notice('Unable to save the paused path.');
+		}
+	}
+
+	async triggerSync(opts: {
+		manual: boolean; forceFullScan?: boolean; preview?: boolean; onlyFile?: string; tool?: Tool;
+	}): Promise<SyncResult | null> {
 		if (this.disposed) return null;
 		if (!this.auth.hasCredentials()) {
-			if (opts.manual) {
-				new Notice('Google Drive credentials are not configured yet. Open plugin settings to sign in.');
-			}
+			if (opts.manual) this.openSetup();
 			return null;
 		}
 
@@ -163,10 +247,11 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		const controller = new AbortController();
 		this.active = controller;
 		const { signal } = controller;
-		const dirtyPaths = this.scheduler?.begin();
-		this.setStatus('GDrive: Syncing...', 'syncing');
+		const dirtyPaths = opts.tool || opts.onlyFile ? undefined : this.scheduler?.begin();
+		const inspecting = opts.tool || opts.preview;
+		this.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
 
-		const progressNotice = opts.manual ? new Notice('Syncing with Google Drive...', 0) : null;
+		const progressNotice = opts.manual ? new Notice(inspecting ? 'Checking Google Drive…' : 'Syncing with Google Drive...', 0) : null;
 
 		const handleProgress = (p: SyncProgress) => {
 			if (p.phase === 'executing' && p.total > 0) {
@@ -181,29 +266,45 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		try {
 			const accountId = await this.auth.getAccountId();
 			signal.throwIfAborted();
-			const result = await runSync({
-				accountId,
-				signal,
-				allowInitial: opts.manual,
-				dirtyPaths,
-				onCommitted: (base) => this.scheduler?.reconcile(base),
-				app: this.app,
-				pluginId: this.manifest.id,
+			const context = {
+				accountId, signal, app: this.app, pluginId: this.manifest.id,
 				drive: new GoogleDriveClient(this.auth, signal),
-				store: this.store,
-				settings: { ...this.settings },
+				store: this.store, settings: { ...this.settings },
+			};
+			if (opts.tool) {
+				await showTool(context, opts.tool);
+				signal.throwIfAborted();
+				this.setStatus('Drive: Idle', 'idle');
+				return null;
+			}
+			const result = await runSync({
+				...context, dirtyPaths,
+				allowInitial: opts.manual,
+				preview: opts.preview,
+				onlyFile: opts.onlyFile,
+				onCommitted: (base) => this.scheduler?.reconcile(base),
 				forceFullScan: opts.forceFullScan,
 				onProgress: handleProgress,
-				confirmMassDelete: (plan: SyncPlan) =>
-					new Promise<boolean>((resolve) => {
-						const modal = new MassDeleteConfirmModal(this.app, plan, resolve);
-						signal.addEventListener('abort', () => modal.close(), { once: true });
-						modal.open();
-					}),
+				review: (data) => {
+					progressNotice?.hide();
+					this.setStatus('Drive: Review', 'idle');
+					return reviewSync(this.app, data, signal);
+				},
 			});
 
 			signal.throwIfAborted();
-			this.handleSyncResult(result, opts.manual);
+			if (opts.manual) this.settingsTab.redrawIfOpen();
+			if (result.pendingMerge) {
+				this.setStatus('Drive: Review required', 'idle');
+				if (opts.manual) new Notice(result.errors.length
+					? 'Some downloads failed. Check the log. Automatic sync remains paused.'
+					: 'Automatic sync paused. Select sync to review and enable two-way sync.', 8000);
+				return result;
+			}
+			if (opts.onlyFile && result.status === 'ok' && !result.conflicts.length) {
+				this.setStatus('Drive: Idle', 'idle');
+				new Notice('File synced · ' + opts.onlyFile);
+			} else this.handleSyncResult(result, opts.manual);
 			return result;
 		} catch (err) {
 			if (signal.aborted) {
@@ -215,7 +316,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			this.setStatus('GDrive: Sync error', 'error');
 
 			if (err instanceof AuthError && err.isFatal) {
-				new Notice('Google Drive authentication failed. Please re-sign in via plugin settings.', 8000);
+				if (opts.manual) this.openSetup();
+				else new Notice('Google Drive sign-in expired. Select sync to reconnect.', 8000);
 			} else if (opts.manual) {
 				new Notice(`Google Drive sync failed: ${message}`, 6000);
 			}

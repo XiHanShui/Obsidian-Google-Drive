@@ -10,7 +10,7 @@ const SCOPE_URLS: Record<OAuthScopeMode, string> = {
 };
 
 const REFRESH_BUFFER_MS = 60_000;
-const AUTH_TIMEOUT_MS = 180_000;
+export const AUTH_TIMEOUT_MINUTES = 10;
 
 interface TokenResponse {
 	access_token: string;
@@ -360,8 +360,12 @@ export class GoogleAuthManager {
 
 			this.cancelLogin = () => finish(new Error('Google sign-in cancelled.'));
 			const timer = window.setTimeout(() => {
-				finish(new AuthError('Google OAuth timed out after 3 minutes. Please try again.', 408, false));
-			}, AUTH_TIMEOUT_MS);
+				finish(new AuthError(
+					`Sign-in timed out after ${AUTH_TIMEOUT_MINUTES} minutes. Close the old browser tab and select “Sign in with Google” again in Obsidian.`,
+					408,
+					false,
+				));
+			}, AUTH_TIMEOUT_MINUTES * 60_000);
 
 			server.listen(0, '127.0.0.1', () => {
 				if (settled) return;

@@ -139,6 +139,7 @@ describe('runSync executor', () => {
 		} as unknown as GoogleDriveClient;
 
 		const result = await runSync({
+			review: async () => 'sync',
 			app: env.app as never,
 			accountId:'account',
 			pluginId: 'gdrive-vault-sync-xhs',
@@ -207,7 +208,7 @@ describe('runSync executor', () => {
 			})),
 		} as unknown as GoogleDriveClient;
 
-		const confirmMassDelete = vi.fn(async () => false);
+		const confirmMassDelete = vi.fn(async () => false as const);
 		const result = await runSync({
 			app: env.app as never,
 			accountId:'account',
@@ -215,7 +216,7 @@ describe('runSync executor', () => {
 			drive,
 			store,
 			settings: { ...DEFAULT_SETTINGS, massDeleteThreshold: 2 },
-			confirmMassDelete,
+			review: confirmMassDelete,
 		});
 
 		expect(result.status).toBe('cancelled');
@@ -378,6 +379,7 @@ describe('runSync executor', () => {
 		} as unknown as GoogleDriveClient;
 
 		const result = await runSync({
+			review: async () => 'sync',
 			app: env.app as never,
 			accountId:'account',
 			pluginId: 'gdrive-vault-sync-xhs',

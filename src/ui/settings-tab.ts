@@ -8,6 +8,8 @@ import {
 	type SettingDefinitionRender,
 } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
+import type { ConfigGroup } from '../types';
+import { folderLink } from './review-modal';
 import { CredentialTransferModal, SyncLogModal } from './modals';
 
 export class GDriveSettingTab extends PluginSettingTab {
@@ -32,6 +34,10 @@ export class GDriveSettingTab extends PluginSettingTab {
 		}
 	}
 
+	redrawIfOpen() {
+		if (this.containerEl?.isConnected) this.redraw();
+	}
+
 	private redraw() {
 		if (requireApiVersion('1.13.0')) this.update();
 		else this.renderLegacy();
@@ -45,6 +51,9 @@ export class GDriveSettingTab extends PluginSettingTab {
 			rows.push({ name, desc, render });
 		};
 		row('Sync status', '', (s) => {
+			if (!plugin.auth.hasCredentials()) {
+				s.addButton((b) => b.setButtonText('Connect Google Drive').setCta().onClick(() => plugin.openSetup()));
+			}
 			void this.diagnostics(s).catch(() =>
 				s.setDesc('Cannot read the index. Review the target before resetting.'),
 			);
@@ -77,9 +86,16 @@ export class GDriveSettingTab extends PluginSettingTab {
 					);
 			},
 		);
+		row('Review sync', 'Inspect both sides before making changes. Health checks never apply changes.', (s) => {
+			s.addButton(b => b.setButtonText('Preview sync').onClick(() => {
+				void plugin.triggerSync({ manual: true, preview: true });
+			})).addButton(b => b.setButtonText('Check health').onClick(() => {
+				void plugin.triggerSync({ manual: true, tool: { kind: 'health' } });
+			}));
+		});
 		row(
 			'Reset local index',
-			'Forget the binding and sync history. Check the account and folder first. The next manual sync merges both sides and can restore deleted notes.',
+			'Forget the binding and sync history. Check the account and folder first. Review the next manual sync before merging both sides.',
 			(s) => {
 				s.addButton((b) => {
 					b.setClass('mod-warning');
@@ -108,6 +124,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 						t.setValue(settings[key]).onChange(async (value) => {
 							plugin.auth.clearCachedAccessToken();
 							settings[key] = value.trim();
+							plugin.updateConnectionStatus();
 							await plugin.saveSettings();
 						});
 					}),
@@ -129,6 +146,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 							plugin.auth.clearCachedAccessToken();
 							settings.oauthScope = value;
 							settings.refreshToken = '';
+							plugin.updateConnectionStatus();
 							await plugin.saveSettings();
 							this.redraw();
 						}),
@@ -145,10 +163,12 @@ export class GDriveSettingTab extends PluginSettingTab {
 							.setButtonText('Sign in with Google')
 							.setCta()
 							.onClick(async () => {
+								if (!settings.clientId || !settings.clientSecret) return plugin.openSetup();
 								plugin.cancelSync();
 								b.setDisabled(true);
 								try {
 									await plugin.auth.authorizeDesktop();
+									plugin.updateConnectionStatus();
 									new Notice('Signed in. Check your sync folder before syncing.');
 									this.redraw();
 								} catch (error) {
@@ -166,8 +186,8 @@ export class GDriveSettingTab extends PluginSettingTab {
 			'refreshToken',
 		);
 		row(
-			'Transfer credentials across devices',
-			'Exported JSON includes the client secret and refresh token. Only transfer it privately to a trusted device.',
+			'Import or export credentials',
+			'Import a Google desktop client or a plugin export. Exported credentials include the client secret and refresh token. Keep them private.',
 			(s) => {
 				s.addButton((b) =>
 					b
@@ -176,18 +196,9 @@ export class GDriveSettingTab extends PluginSettingTab {
 							new CredentialTransferModal(this.app, 'export', settings, async () => undefined).open(),
 						),
 				).addButton((b) =>
-					b.setButtonText('Import JSON').onClick(() =>
-						new CredentialTransferModal(this.app, 'import', settings, async (data) => {
-							plugin.auth.clearCachedAccessToken();
-							settings.clientId = data.clientId.trim();
-							settings.clientSecret = data.clientSecret.trim();
-							settings.refreshToken = data.refreshToken.trim();
-							settings.oauthScope = data.oauthScope ?? 'drive.file';
-							settings.remoteFolderName = data.remoteFolderName?.trim() ?? '';
-							await plugin.saveSettings();
-							this.redraw();
-						}).open(),
-					),
+					b.setButtonText('Import JSON').onClick(() => {
+						plugin.importCredentials();
+					}),
 				);
 			},
 		);
@@ -222,7 +233,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 		);
 		const toggle = (
 			name: string,
-			key: 'autoSync' | 'syncOnFocus' | 'syncOnStartup' | 'syncConfigDir',
+			key: 'autoSync' | 'syncOnFocus' | 'syncOnStartup' | 'syncConfigDir' | 'syncNotes' | 'syncAttachments',
 			desc = 'Automatically upload, download and propagate deletions on both sides.',
 		) => {
 			row(
@@ -233,6 +244,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 						t.setValue(settings[key]).onChange(async (value) => {
 							settings[key] = value;
 							await plugin.saveSettings();
+							if (key === 'syncConfigDir') this.redraw();
 						}),
 					),
 			);
@@ -278,11 +290,35 @@ export class GDriveSettingTab extends PluginSettingTab {
 			0,
 			120,
 		);
+		toggle('Sync Markdown notes', 'syncNotes', 'Include .md files on this device.');
+		toggle('Sync attachments and other files', 'syncAttachments', 'Include images, PDFs, canvases and other non-Markdown files.');
 		toggle(
 			'Sync Obsidian configuration directory',
 			'syncConfigDir',
 			'Include selected settings, themes and snippets. Excludes all community plugin folders, credentials of this plugin and workspace files.',
 		);
+		if (settings.syncConfigDir) {
+			const groups: Record<ConfigGroup, string> = {
+				bookmarks: 'Bookmarks and starred items', hotkeys: 'Hotkeys',
+				appearance: 'Appearance settings', themes: 'Themes', snippets: 'CSS snippets',
+				preferences: 'App and core plugin preferences',
+			};
+			for (const key of Object.keys(groups) as ConfigGroup[]) {
+				row(groups[key], '', s => {
+					s.addToggle(t => t.setValue(settings.configGroups.includes(key)).onChange(async enabled => {
+						settings.configGroups = enabled
+							? [...settings.configGroups, key]
+							: settings.configGroups.filter(group => group !== key);
+						await plugin.saveSettings();
+					}));
+				});
+			}
+		}
+		for (const path of settings.pausedPaths) {
+			row('Paused path', path, s => {
+				s.addButton(b => b.setButtonText('Resume').onClick(() => plugin.togglePaused(path)));
+			});
+		}
 		row(
 			'Additional ignore patterns',
 			'Enter one vault-relative path or glob per line.',
@@ -299,7 +335,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 		);
 		number(
 			'Bulk deletion guard threshold',
-			'Confirm before deleting this many files and folders, including descendants. Set 0 to disable.',
+			'Confirm before deleting this many files and folders, including descendants. Set 0 to disable the count limit. Folder deletions always require confirmation.',
 			'massDeleteThreshold',
 			0,
 			10000,
@@ -310,7 +346,8 @@ export class GDriveSettingTab extends PluginSettingTab {
 	private async diagnostics(s: Setting) {
 		const state = await this.plugin.store.load();
 		const last = state.lastSyncAt ? new Date(state.lastSyncAt).toLocaleString() : 'Never';
-		const account = this.plugin.auth.hasCredentials() ? 'Configured' : 'Not configured';
+		const account = state.pendingMerge ? 'Automatic sync paused until you approve two-way sync'
+			: this.plugin.auth.hasCredentials() ? 'Configured' : 'Not configured';
 		s.setDesc(
 			[
 				account,
@@ -319,5 +356,9 @@ export class GDriveSettingTab extends PluginSettingTab {
 				'Last sync: ' + last,
 			].join(' · '),
 		);
+		if (state.rootFolderId) {
+			s.descEl.createEl('br');
+			folderLink(s.descEl, state.rootFolderId);
+		}
 	}
 }
