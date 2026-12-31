@@ -285,10 +285,13 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				onCommitted: (base) => this.scheduler?.reconcile(base),
 				forceFullScan: opts.forceFullScan,
 				onProgress: handleProgress,
-				review: (data) => {
+				review: async (data) => {
 					progressNotice?.hide();
 					this.setStatus('Drive: Review', 'idle');
-					return reviewSync(this.app, data, signal);
+					const decision = await reviewSync(this.app, data, signal);
+					if (decision && await this.auth.getAccountId(true) !== accountId)
+						throw new Error('Google account changed. Preview again.');
+					return decision;
 				},
 			});
 
@@ -296,9 +299,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			if (opts.manual) this.settingsTab.redrawIfOpen();
 			if (result.pendingMerge) {
 				this.setStatus('Drive: Review required', 'idle');
-				if (opts.manual) new Notice(result.errors.length
-					? 'Some downloads failed. Check the log. Automatic sync remains paused.'
-					: 'Automatic sync paused. Select sync to review and enable two-way sync.', 8000);
+				if (opts.manual) new Notice(`↑${result.uploads} ↓${result.downloads} · ${result.skipped} skipped · ${result.errors.length} failed. ` +
+					'Automatic sync paused. Select sync to review and enable two-way sync.', 8000);
 				return result;
 			}
 			if (opts.onlyFile && result.status === 'ok' && !result.conflicts.length) {
@@ -344,7 +346,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		if (result.conflicts.length > 0 && result.status !== 'partial') {
 			this.setStatus(`GDrive: ${result.conflicts.length} conflict(s)`, 'conflict');
 			new Notice(
-				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. Check your vault or sync log.`,
+				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. ↑${result.uploads} ↓${result.downloads}. Check your vault or sync log.`,
 				8000,
 			);
 			return;
@@ -354,7 +356,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			this.setStatus(`GDrive: ${result.errors.length} error(s)`, 'error');
 			if (manual) {
 				new Notice(
-					`Sync finished with ${result.errors.length} error(s). Checkpoint was kept for safe retry.`,
+					`↑${result.uploads} ↓${result.downloads} · ${result.errors.length} failed. Checkpoint was kept for safe retry.`,
 					6000,
 				);
 			}

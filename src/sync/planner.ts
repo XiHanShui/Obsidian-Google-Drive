@@ -1,3 +1,4 @@
+import { summarize } from './effects';
 import type {
 	BaseEntry,
 	LocalSnapshot,
@@ -7,12 +8,15 @@ import type {
 } from '../types';
 import {
 	ancestorDirsOf,
+	buildConflictPath,
 	isConfigPath,
 	pathDepth,
 } from '../utils/path';
 
 export interface PlanOptions {
 	configDir: string;
+	deviceName?: string;
+	copyDate?: Date;
 	protectedFolders?: Set<string>;
 }
 
@@ -141,6 +145,7 @@ export function buildSyncPlan(
 			if (localChanged && !remoteChanged) {
 				otherFileActions.push({
 					kind: 'uploadUpdate',
+					remote: rFile,
 					path,
 					fileId: rFile.id,
 					local: lFile,
@@ -149,6 +154,7 @@ export function buildSyncPlan(
 				otherFileActions.push({
 					kind: 'download',
 					path,
+					local: lFile,
 					remote: rFile,
 					isConfig: cfg,
 				});
@@ -157,6 +163,7 @@ export function buildSyncPlan(
 				otherFileActions.push({
 					kind: 'conflict',
 					path,
+					copyPath: cfg ? undefined : buildConflictPath(path, options.deviceName ?? '', options.copyDate),
 					local: lFile,
 					remote: rFile,
 				});
@@ -473,25 +480,6 @@ export function buildSyncPlan(
 		...finalRemoteFileTrashes.map((act) => act.path),
 	];
 
-	const summary = {
-		uploads:
-			finalUploadCreates.length +
-			otherFileActions.filter((a) => a.kind === 'uploadUpdate').length,
-		downloads: otherFileActions.filter((a) => a.kind === 'download').length,
-		moves: localMoves.length + remoteMoves.length,
-		conflicts: otherFileActions.filter((a) => a.kind === 'conflict').length,
-		localDeletes: localDeletePreview.length,
-		remoteDeletes: remoteDeletePreview.length,
-		folderCreates: folderCreatesLocal.length + folderCreatesRemote.length,
-		emptyDirRemovals: folderLocalRemovals.length,
-	};
-
-	return {
-		actions,
-		summary,
-		deletePreview: {
-			local: localDeletePreview.sort(),
-			remote: remoteDeletePreview.sort(),
-		},
-	};
+	const deletePreview = { local: localDeletePreview.sort(), remote: remoteDeletePreview.sort() };
+	return { actions, summary: summarize(actions, deletePreview), deletePreview };
 }

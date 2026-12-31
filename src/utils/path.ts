@@ -178,8 +178,8 @@ export function buildConflictPath(
 	return copyPath(originalPath, 'conflict', deviceLabel, now);
 }
 
-export function recoveryPath(originalPath: string) {
-	return RECOVERY_DIR + '/' + copyPath(baseNameOf(originalPath), 'Drive', '', new Date());
+export function recoveryPath(originalPath: string, date = new Date()) {
+	return RECOVERY_DIR + '/' + copyPath(baseNameOf(originalPath), 'Drive', '', date);
 }
 
 function copyPath(originalPath: string, label: string, deviceLabel: string, now: Date) {

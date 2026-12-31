@@ -4,6 +4,7 @@ import type { SyncStore } from '../state/sync-store';
 import type { PluginSettings, SyncPlan, SyncProgress, SyncState } from '../types';
 import { syncFilter } from '../utils/path';
 import { foldDirectoryMove } from './directory-moves';
+import { receiveOnly, reserveCopies } from './effects';
 import { buildSyncPlan } from './planner';
 import { changedFiles } from './incremental';
 import { fetchRemote, remoteTree, requireRoot } from './remote';
@@ -12,6 +13,7 @@ import { scanLocalVault } from './scanner';
 export type Decision = 'receive' | 'sync' | 'create' | false;
 export interface ReviewData {
 	plan: SyncPlan;
+	receivePlan?: SyncPlan;
 	folderName: string;
 	root: string;
 	initial: boolean;
@@ -38,7 +40,7 @@ export interface SyncExecutorOptions {
 	onProgress?: (progress: SyncProgress) => void;
 }
 
-export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncState) {
+export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncState, copyDate = new Date()) {
 	const { app, store, settings, pluginId, drive, accountId, onProgress, signal } = options;
 	const check = () => signal?.throwIfAborted();
 	const { vault } = app;
@@ -92,7 +94,7 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 	}
 	onProgress?.({ phase: 'planning', completed: 0, total: 1, detail: 'Planning sync actions' });
 	const plan = buildSyncPlan(localView, subset?.base ?? state.base, remote.snapshot, {
-		configDir,
+		configDir, deviceName: settings.deviceName, copyDate,
 		protectedFolders: remote.protectedFolders,
 	});
 	if (!subset) foldDirectoryMove(plan, state, snapshot, remote.snapshot, remote.protectedFolders);
@@ -107,14 +109,16 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 			throw new Error('Review the deletion in a full vault preview.');
 		plan.deletePreview = { local: [], remote: [] };
 	}
-	return { state, snapshot, checkpoint, plan, remote, initial };
+	await reserveCopies(plan, vault, state, remote.snapshot);
+	const receivePlan = initial && state.rootFolderId ? await receiveOnly(plan, vault, copyDate) : undefined;
+	return { state, snapshot, checkpoint, plan, receivePlan, remote, initial };
 }
 
 type Prepared = Awaited<ReturnType<typeof prepareSync>>;
 
 function reviewData(p: Prepared, changed: boolean): ReviewData {
 	return {
-		initial: p.initial, plan: p.plan, changed,
+		initial: p.initial, plan: p.plan, receivePlan: p.receivePlan, changed,
 		pendingMerge: !!p.state.pendingMerge,
 		root: p.state.rootFolderId, folderName: p.state.target!.folderName,
 		remoteCount: Object.keys(p.state.remoteNodes).length,
@@ -127,6 +131,7 @@ function signature(data: Prepared) {
 	return JSON.stringify([
 		state.rootFolderId, state.revision, state.target, state.pendingMerge,
 		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
+		data.receivePlan?.actions.map(a => JSON.stringify(a)).sort(),
 	]);
 }
 
@@ -134,7 +139,8 @@ export async function approvedSync(options: SyncExecutorOptions) {
 	const { drive, review, signal, settings } = options;
 	const saved = await options.store.load();
 	if (saved.pendingMerge && !options.allowInitial) return 'paused' as const;
-	let current = await prepareSync(options, saved);
+	const copyDate = new Date();
+	let current = await prepareSync(options, saved, copyDate);
 	const { local, remote } = current.plan.deletePreview;
 	const count = local.length + remote.length;
 	const bulk = settings.massDeleteThreshold > 0 && count >= settings.massDeleteThreshold;
@@ -149,7 +155,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 		signal?.throwIfAborted();
 		if (!decision) return;
 		const before = signature(current);
-		current = await prepareSync({ ...options, dirtyPaths: null });
+		current = await prepareSync({ ...options, dirtyPaths: null }, undefined, copyDate);
 		signal?.throwIfAborted();
 		if (before !== signature(current)) {
 			changed = true;
@@ -166,8 +172,11 @@ export async function approvedSync(options: SyncExecutorOptions) {
 		} else if (decision === 'create' || (decision === 'receive' && !initial)) {
 			throw new Error('The sync target changed. Preview again.');
 		}
-		if (decision === 'receive') state.pendingMerge = true;
-		else if (state.pendingMerge) {
+		if (decision === 'receive') {
+			if (!current.receivePlan) throw new Error('Preview downloads again.');
+			state.pendingMerge = true;
+			current.plan = current.receivePlan;
+		} else if (state.pendingMerge) {
 			delete state.pendingMerge;
 			checkpoint.dirty = true;
 		}

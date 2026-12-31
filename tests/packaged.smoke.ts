@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -19,7 +20,7 @@ afterEach(() => vi.useRealTimers());
 
 function host(files: Record<string, string> = {}) {
 	vi.useFakeTimers();
-	const { app, adapter } = createInMemoryEnv(files, []);
+	const { app, adapter, folders } = createInMemoryEnv(files, []);
 	const commands = new Map<string, () => void>();
 	const listeners = new Map<string, (event?: { path: string }) => void>();
 	const buttons = new Map<string, () => void>();
@@ -27,8 +28,12 @@ function host(files: Record<string, string> = {}) {
 	const cursors: string[] = [];
 	const unexpected: string[] = [];
 	const requests: string[] = [];
+	const details: Element[] = [];
+	const writes = new Map<string, string>();
+	const remote = { ...note };
+	const account = { permissionId: 'account' };
 	const settings = {
-		settingsVersion: 2, clientId: 'demo', clientSecret: 'sample', refreshToken: 'fixture',
+		settingsVersion: 2, syncConfigDir: false, clientId: 'demo', clientSecret: 'sample', refreshToken: 'fixture',
 		remoteFolderName: 'Demo', oauthScope: 'drive.file', ignorePatterns: 'private.md',
 		autoSync: true, autoSyncDelaySec: 12, pollIntervalMin: 3, syncOnFocus: true, syncOnStartup: true,
 	};
@@ -41,12 +46,17 @@ function host(files: Record<string, string> = {}) {
 	Object.assign(app, { workspace: { on, onLayoutReady: (fn: () => void) => fn() } });
 
 	class Element {
+		open = false;
+		ontoggle?: () => void;
+		querySelector() { return null; }
 		toggleClass() {}
 		addClass() {}
 		setText(text: string) { messages.push(text); }
 		createEl(_tag: string, options?: { text?: string }) {
 			if (options?.text) messages.push(options.text);
-			return new Element();
+			const child = new Element();
+			if (_tag === 'details') details.push(child);
+			return child;
 		}
 		createDiv() { return new Element(); }
 	}
@@ -83,7 +93,7 @@ function host(files: Record<string, string> = {}) {
 			setTitle(title: string) { messages.push(title); }
 			onOpen() {}
 			onClose() {}
-			open() { buttons.clear(); this.onOpen(); }
+			open() { buttons.clear(); details.length = 0; this.onOpen(); }
 			close() { buttons.clear(); this.onClose(); }
 		},
 		Setting: class {
@@ -104,17 +114,30 @@ function host(files: Record<string, string> = {}) {
 			}
 			if (method === 'GET') {
 				switch (pathname) {
-					case '/drive/v3/about': return ok({ user: { permissionId: 'account' } });
+					case '/drive/v3/about': return ok({ user: account });
+					case '/drive/v3/files/generateIds': return ok({ ids: ['copy'] });
 					case '/drive/v3/files':
-						return ok({ files: searchParams.get('q')?.includes('appProperties') ? [{ id: 'folder' }] : [note] });
+						return ok({ files: searchParams.get('q')?.includes('appProperties') ? [{ id: 'folder' }]
+							: remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents") ? [remote]
+							: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
 					case '/drive/v3/files/folder': return ok({ id: 'folder', mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/note': return searchParams.get('alt') === 'media'
-						? { status: 200, arrayBuffer: new TextEncoder().encode('abc').buffer } : ok(note);
+						? { status: 200, arrayBuffer: new TextEncoder().encode('abc').buffer } : ok(remote);
 					case '/drive/v3/changes/startPageToken': return ok({ startPageToken: 'initial' });
 					case '/drive/v3/changes':
 						cursors.push(searchParams.get('pageToken')!);
 						return ok({ changes: [], newStartPageToken: 'next' });
 				}
+			}
+			if ((method === 'POST' && pathname === '/upload/drive/v3/files') ||
+				(method === 'PATCH' && pathname === '/upload/drive/v3/files/note')) {
+				const parts = new TextDecoder().decode(body as ArrayBuffer).split('\r\n\r\n');
+				const metadata = JSON.parse(parts[1]!.split('\r\n')[0]!) as { name?: string; id?: string };
+				const content = parts[2]!.split('\r\n--')[0]!;
+				const name = metadata.name ?? remote.name;
+				writes.set(name, content);
+				return ok({ ...remote, id: metadata.id ?? remote.id, name, size: String(content.length),
+					md5Checksum: createHash('md5').update(content).digest('hex') });
 			}
 			unexpected.push(method + ' ' + pathname);
 			return { status: 400, json: {} };
@@ -153,7 +176,13 @@ function host(files: Record<string, string> = {}) {
 		action!();
 		await flush();
 	}
-	return { load, select, adapter, requests, cursors, settings, messages, listeners };
+	const expand = () => {
+		for (const item of details) {
+			item.open = true;
+			item.ontoggle?.();
+		}
+	};
+	return { load, select, adapter, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 it('cancels setup, receives a note and holds automatic sync across reload until explicit approval', async () => {
@@ -247,5 +276,108 @@ it('previews an offline edit after upgrade without merging or advancing the chec
 	expect(await adapter.read('note.md')).toBe('edited offline before upgrade');
 	expect(await adapter.read(statePath)).toBe(snapshot);
 	expect(await adapter.read(cursorPath)).toBe(cursor);
+	stop();
+});
+
+it('shows the two-way conflict transfers and uses the exact copy name approved in preview', async () => {
+	const { load, select, adapter, messages, expand, requests, writes } = host({ 'note.md': 'mine' });
+	const stop = await load();
+	await select('preview-sync');
+	expand();
+	expect(messages.join(' ')).toMatch(/Two-way sync · ↑ 2 +↓ 1/);
+	const effect = messages.find(text => text.startsWith('note.md · Keep local and update Drive'));
+	const copy = effect?.split(' → ')[1];
+	expect(copy).toMatch(/^note \(conflict .+\)\.md$/);
+	await vi.advanceTimersByTimeAsync(3000);
+	await select('Merge both sides');
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
+	expect([...writes]).toEqual([[copy, 'abc'], ['note.md', 'mine']]);
+	expect(await adapter.read('note.md')).toBe('mine');
+	expect(await adapter.read(copy!)).toBe('abc');
+	expect(messages.at(-1)).toContain('↑2 ↓1');
+	stop();
+});
+
+it('receives only a reviewed local recovery copy, skipping local drafts and all Drive writes', async () => {
+	const { load, select, adapter, messages, expand, requests, writes } = host({ 'note.md': 'mine', 'draft.md': 'local' });
+	const stop = await load();
+	await select('preview-sync');
+	expand();
+	expect(messages.join(' ')).toMatch(/Receive only · ↑ 0 +↓ 1/);
+	const effect = messages.find(text => text.startsWith('note.md · Keep both originals'));
+	const copy = effect?.split(' → ')[1];
+	expect(copy).toMatch(/^GDrive recovery\/note \(Drive .+\)\.md$/);
+	await vi.advanceTimersByTimeAsync(3000);
+	await select('Receive only');
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
+	expect(writes.size).toBe(0);
+	expect(await adapter.read('note.md')).toBe('mine');
+	expect(await adapter.read(copy!)).toBe('abc');
+	expect(messages.at(-1)).toContain('↑0 ↓1 · 1 skipped');
+	stop();
+});
+
+it('leaves both configuration originals intact with a visible unresolved conflict', async () => {
+	const path = '.obsidian/bookmarks.json';
+	const { load, select, adapter, messages, expand, requests, writes, settings, remote, folders } = host({ [path]: 'mine' });
+	settings.syncConfigDir = true;
+	folders.add('.obsidian');
+	remote.name = 'bookmarks.json';
+	remote.parents = ['config'];
+	const stop = await load();
+	await select('preview-sync');
+	expand();
+	expect(messages.join(' ')).toMatch(/Two-way sync · ↑ 0 +↓ 0/);
+	expect(messages.join(' ')).toMatch(/Configuration conflict · No overwrite.*\.obsidian\/bookmarks.json/);
+	await select('Merge both sides');
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
+	expect(writes.size).toBe(0);
+	expect(await adapter.read(path)).toBe('mine');
+	expect(messages.at(-1)).toContain('↑0 ↓0 · 1 failed');
+	stop();
+});
+
+it('counts identical files separately from affected paths and transfers nothing', async () => {
+	const { load, select, messages, requests, writes } = host({ 'note.md': 'abc' });
+	const stop = await load();
+	await select('preview-sync');
+	expect(messages.join(' ')).toMatch(/1 identical/);
+	expect(messages.join(' ')).toMatch(/Two-way sync · ↑ 0 +↓ 0 .*0 affected/);
+	await select('Merge both sides');
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
+	expect(writes.size).toBe(0);
+	stop();
+});
+
+it('invalidates approval if the signed-in account changed during preview', async () => {
+	const { load, select, adapter, messages, requests, account } = host();
+	const stop = await load();
+	await select('preview-sync');
+	account.permissionId = 'different';
+	await select('Merge both sides');
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
+	expect(await adapter.exists('note.md')).toBe(false);
+	expect(await adapter.exists(statePath)).toBe(false);
+	expect(messages.at(-1)).toMatch(/account changed/i);
+	stop();
+});
+
+it('requires fresh review when the copy destination becomes occupied before confirmation', async () => {
+	const { load, select, adapter, messages, expand, requests, writes } = host({ 'note.md': 'mine' });
+	const stop = await load();
+	await select('preview-sync');
+	expand();
+	const path = messages.find(text => text.startsWith('note.md · Keep local and update Drive'))!.split(' → ')[1]!;
+	await adapter.write(path, 'unrelated');
+	messages.length = 0;
+	await select('Merge both sides');
+	expand();
+	expect(messages.join(' ')).toContain('Changes detected during review');
+	expect(messages.find(text => text.startsWith('note.md · Keep local and update Drive'))!.split(' → ')[1]).not.toBe(path);
+	await select('Cancel');
+	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
+	expect(writes.size).toBe(0);
+	expect(await adapter.read(path)).toBe('unrelated');
+	expect(await adapter.exists(statePath)).toBe(false);
 	stop();
 });
