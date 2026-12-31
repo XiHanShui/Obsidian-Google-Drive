@@ -9,16 +9,19 @@ import {
 import type GDriveVaultSyncPlugin from '../main';
 import type { ConfigGroup } from '../types';
 import { pauseLabel } from './pause-modal';
-import { folderLink } from './review-modal';
+import { matchesTarget } from '../sync/remote';
+import { folderLink, scheduleSummary } from './review-modal';
 import { CredentialTransferModal, SyncLogModal } from './modals';
 
 type Page = 'Automatic triggers' | 'Sync content' | 'Paused paths' | 'Connection' | 'Maintenance';
 
 export class GDriveSettingTab extends PluginSettingTab {
 	private page?: Page;
+	private pauseRow?: Setting;
 
 	hide() {
 		this.page = undefined;
+		this.pauseRow = undefined;
 		super.hide();
 	}
 
@@ -47,7 +50,12 @@ export class GDriveSettingTab extends PluginSettingTab {
 		if (this.containerEl?.isConnected) this.redraw();
 	}
 
+	updatePauseLabel(label: string) {
+		this.pauseRow?.setDesc(label);
+	}
+
 	private navigate(page?: Page) {
+		this.pauseRow = undefined;
 		this.page = page;
 		this.redraw();
 		this.containerEl.scrollTop = 0;
@@ -72,7 +80,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 				void this.diagnostics(s).catch(() => s.setDesc('Cannot read the index. Review the target before resetting.'));
 			});
 			if (connected) {
-				row('Sync actions', 'Sync sends included files and paths to Google Drive. Edits and deletions apply on both sides.', s => {
+				row('Sync actions', 'Two-way sync sends included files and paths to Google Drive and applies deletions on both sides.', s => {
 					s.addButton(b => b.setButtonText('Sync now').setCta().onClick(() => {
 						void plugin.triggerSync({ manual: true });
 					})).addButton(b => b.setButtonText('Preview sync').onClick(() => {
@@ -81,6 +89,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 				});
 				const pause = settings.automaticPause;
 				row('Automatic sync', pause ? pauseLabel(pause) : 'Pause on this device without changing triggers.', s => {
+					this.pauseRow = s;
 					s.addButton(b => b.setButtonText(pause ? 'Review and resume' : 'Pause automatic sync').onClick(() => {
 						if (pause) void plugin.triggerSync({ manual: true, resumeAutomatic: true });
 						else plugin.openAutomaticSync();
@@ -302,18 +311,32 @@ export class GDriveSettingTab extends PluginSettingTab {
 	private async diagnostics(s: Setting) {
 		const state = await this.plugin.store.load();
 		const last = state.lastSyncAt ? new Date(state.lastSyncAt).toLocaleString() : 'Never';
-		const account = state.pendingMerge ? 'Automatic sync paused until you approve two-way sync'
-			: this.plugin.auth.hasCredentials() ? 'Configured' : 'Not configured';
-		s.setDesc(
-			[
-				account,
-				...(state.configConflicts ?? []).map(path => 'Preview sync to review ' + preference(path)),
-				'Drive folder ID: ' + (state.rootFolderId || 'Unbound'),
-				'Indexed: ' + Object.keys(state.base).length,
-				'Last sync: ' + last,
-			].join(' · '),
-		);
-		if (state.rootFolderId) {
+		const { settings, auth } = this.plugin;
+		const vaultName = this.app.vault.getName();
+		const bound = state.target && matchesTarget(state, {
+			vaultName, folderName: settings.remoteFolderName.trim() || vaultName,
+			scope: settings.oauthScope, clientId: settings.clientId, accountId: state.target.accountId,
+		});
+		const connected = auth.hasCredentials();
+		const status = [connected ? 'Connected' : 'Disconnected'];
+		if (!connected) status.push('Connect Google Drive to set up sync.');
+		else if (!bound) status.push(state.rootFolderId
+			? 'Check your account and folder in Connection before syncing.'
+			: 'Select Preview sync to verify the folder and set up this vault.');
+		else {
+			status.push('Saved binding · ' + vaultName + ' → ' + state.target!.folderName);
+			if (state.pendingMerge) status.push('Receive only. Automatic sync paused. Select Sync now to retry downloads or review two-way sync.');
+			else {
+				status.push('Two-way sync');
+				if (!settings.automaticPause) status.push(scheduleSummary(settings));
+			}
+		}
+		status.push('Last success · ' + last);
+		for (const path of state.configConflicts ?? []) status.push('Preview sync to review ' + preference(path));
+		const failure = this.plugin.store.getLastFailure();
+		if (failure) status.push('Last failure · ' + failure);
+		s.setDesc(status.join(' · '));
+		if (bound && connected) {
 			s.descEl.createEl('br');
 			folderLink(s.descEl, state.rootFolderId);
 		}

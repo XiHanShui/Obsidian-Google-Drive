@@ -215,7 +215,9 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 	updateConnectionStatus() {
 		if (this.settings.automaticPause) {
-			this.statusBarEl?.setText('Drive: ' + pauseLabel(this.settings.automaticPause));
+			const label = pauseLabel(this.settings.automaticPause);
+			this.settingsTab.updatePauseLabel(label);
+			this.statusBarEl?.setText('Drive: ' + label);
 			return;
 		}
 		this.statusBarEl?.setText(this.auth.hasCredentials() ? 'Drive: Idle' : 'Connect Google Drive');

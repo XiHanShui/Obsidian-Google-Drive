@@ -109,7 +109,7 @@ function host(files: Record<string, string> = {}) {
 			unload() { this.onunload(); this.cleanup.forEach(clean => clean()); }
 		},
 		requireApiVersion: () => true,
-		PluginSettingTab: class { containerEl = {}; update() {} },
+		PluginSettingTab: class { constructor(public app: App) {} containerEl = {}; update() {} },
 		Notice: class {
 			constructor(text: string, duration?: number) {
 				messages.push(text);
@@ -136,6 +136,8 @@ function host(files: Record<string, string> = {}) {
 			close() { buttons.clear(); this.onClose(); }
 		},
 		Setting: class {
+			descEl = new Element();
+			setDesc(text: string) { messages.push(text); return this; }
 			label = '';
 			addButton(render: (button: this) => void) { render(this); return this; }
 			setButtonText(label: string) { this.label = label; return this; }
@@ -275,6 +277,16 @@ function host(files: Record<string, string> = {}) {
 		row!.render(new obsidian.Setting() as never);
 		await select(label);
 	}
+	async function overview() {
+		const start = messages.length;
+		buttons.clear();
+		for (const row of settingsTab.getSettingDefinitions()) {
+			if (typeof row.desc === 'string') messages.push(row.desc);
+			row.render(new obsidian.Setting() as never);
+		}
+		await flush();
+		return [...messages.slice(start), ...buttons.keys()].join(' ');
+	}
 	const expand = () => {
 		for (const item of details) {
 			item.open = true;
@@ -295,11 +307,11 @@ function host(files: Record<string, string> = {}) {
 		await flush();
 		return [...buttons.keys()];
 	}
-	return { platform: obsidian.Platform, progress, active, driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	return { platform: obsidian.Platform, overview, progress, active, driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 it('cancels setup, receives a note and holds automatic sync across reload until explicit approval', async () => {
-	const { load, select, adapter, requests, cursors, messages } = host({ 'private.md': 'local' });
+	const { load, overview, select, adapter, requests, cursors, messages } = host({ 'private.md': 'local' });
 	const unload = await load();
 	await select('preview-sync');
 	await select('Cancel');
@@ -316,6 +328,9 @@ it('cancels setup, receives a note and holds automatic sync across reload until 
 	await vi.advanceTimersByTimeAsync(180000);
 	expect(cursors).toEqual([]);
 	expect(await adapter.read(statePath)).toBe(held);
+	const page = await overview();
+	expect(page).toMatch(/Receive only.*Sync now.*review two-way sync/i);
+	expect(page).not.toContain('Automatic sync can run');
 	await select('sync-now');
 	await select('Review two-way sync');
 	await select('Enable two-way sync');
@@ -1010,15 +1025,21 @@ it('offers a 15 minute automatic pause from review, holds one deletion on cancel
 });
 
 it('restores triggers after an overdue one hour automatic pause without transferring a paused path', async () => {
-	const { load, settings, setting, select, messages, requests, cursors, adapter, listeners } = upgrade(true);
+	const { load, overview, settings, setting, select, messages, requests, cursors, adapter, listeners } = upgrade(true);
 	Object.assign(settings, { pausedPaths: ['note.md'] });
 	const stop = await load();
 	await setting('Automatic sync', 'Pause automatic sync');
 	await select('Pause for 1 hour');
 	await adapter.write('note.md', 'paused draft');
+	expect(await overview()).toMatch(/60 min until review/i);
+	messages.length = 0;
 	await vi.advanceTimersByTimeAsync(3540000);
 	expect(cursors).toHaveLength(1);
 	expect(messages.at(-1)).toMatch(/1 min until review/i);
+	expect(messages).toContain('Paused · 1 min until review');
+	const page = await overview();
+	expect(page).toMatch(/1 min until review.*Review and resume/);
+	expect(page).not.toContain('Automatic sync can run');
 	stop();
 	await vi.advanceTimersByTimeAsync(61000);
 	messages.length = 0;
@@ -1532,7 +1553,7 @@ it('shows a private partial receipt after restart and retries only the pending e
 });
 
 it('keeps authorization responses out of failed checks, notices and the saved log', async () => {
-	const { settings, drive, load, select, messages, adapter, cursor, snapshot } = upgrade(true);
+	const { settings, drive, load, overview, select, messages, adapter, cursor, snapshot } = upgrade(true);
 	settings.syncOnStartup = false;
 	drive.failedPath = '/drive/v3/changes';
 	const stop = await load();
@@ -1544,6 +1565,10 @@ it('keeps authorization responses out of failed checks, notices and the saved lo
 	stop();
 	messages.length = 0;
 	const unload = await load();
+	const page = await overview();
+	expect(page).toMatch(/last failure.*sync failed.*preview sync/i);
+	expect(page).not.toMatch(/fixture|raw response/i);
+	messages.length = 0;
 	await select('open-sync-log');
 	expect(messages.join(' ')).toMatch(/sync failed.*preview sync/i);
 	expect(messages.join(' ')).not.toMatch(/fixture|raw response/i);
@@ -1707,5 +1732,23 @@ it('includes edits beyond the tracking limit when the queue fills during review'
 	expand();
 	expect(messages.join(' ')).toMatch(/Changes detected during review.*Update on Drive · 1.*513.md/);
 	await select('Close preview');
+	stop();
+});
+
+it.each([true, false])('shows the saved binding and active triggers without fetching Drive on desktop = %s', async desktop => {
+	const { platform, settings, overview, adapter, snapshot, cursor, requests, load } = upgrade(true);
+	platform.isDesktopApp = desktop;
+	Object.assign(settings, { syncOnStartup: false, autoSync: false, autoSyncDelaySec: 27 });
+	const stop = await load();
+	const page = await overview();
+	expect(page).toMatch(/Connected.*TestVault.*Demo.*Two-way/i);
+	expect(page).toContain('Last success · ' + new Date(2000).toLocaleString());
+	expect(page).toContain('Open folder in Google Drive');
+	expect(page).toMatch(/window focus.*every 3 minutes/);
+	expect(page).toMatch(/Sync now.*Preview sync/);
+	expect(page).not.toMatch(/after edits|on startup|fixture|sample|Import JSON|Export JSON/);
+	expect(requests).toEqual([]);
+	expect(await adapter.read(statePath)).toBe(snapshot);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
 	stop();
 });

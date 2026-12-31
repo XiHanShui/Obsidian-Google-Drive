@@ -97,7 +97,7 @@ function showEffects(el: HTMLElement, plan: SyncPlan) {
 	} else el.createEl('p', { text: 'No file changes.' });
 }
 
-function scheduleNotice(settings: PluginSettings, deletions: number) {
+export function scheduleSummary(settings: PluginSettings, previewDeletions?: number) {
 	const triggers: string[] = [];
 	if (settings.autoSync) triggers.push(Math.max(3, settings.autoSyncDelaySec) + ' seconds after edits');
 	if (settings.syncOnFocus) triggers.push('on window focus');
@@ -107,9 +107,11 @@ function scheduleNotice(settings: PluginSettings, deletions: number) {
 	}
 	if (settings.syncOnStartup) triggers.push('on startup');
 	if (!triggers.length) return 'Automatic sync is off.';
-	return 'Automatic sync can run ' + triggers.join(', ') + '.' +
+	const summary = 'Automatic sync can run ' + triggers.join(', ') + '.';
+	if (previewDeletions === undefined) return summary;
+	return summary +
 		(settings.autoSync ? ' Overdue edits can sync as soon as you close.' : '') +
-		(deletions ? ' A later sync may apply deletions.' : '');
+		(previewDeletions ? ' A later sync may apply deletions.' : '');
 }
 
 class ReviewModal extends Modal {
@@ -252,7 +254,7 @@ class ReviewModal extends Modal {
 		note('Closing this preview applies no changes.');
 		if (this.settings.automaticPause) note(pauseLabel(this.settings.automaticPause) +
 			(this.resumeAutomatic ? '. Closing keeps automatic sync paused.' : '. Syncing once keeps automatic sync paused.'));
-		else if (!initial && !pendingMerge) note(scheduleNotice(this.settings, summary.localDeletes + summary.remoteDeletes));
+		else if (!initial && !pendingMerge) note(scheduleSummary(this.settings, summary.localDeletes + summary.remoteDeletes));
 		const label = this.resumeAutomatic ? 'Sync and resume' : data.resumePath ? 'Resume and sync' : !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Confirm merge' : 'Sync now';
 		buttons().addButton(b => {
 			b.setButtonText(label).onClick(() => choose(!root ? 'create' : this.choices.size ? { config: this.choices } : 'sync'));

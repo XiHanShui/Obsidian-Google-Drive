@@ -14,7 +14,7 @@ const buttons = new Map<string, () => Promise<void>>();
 const fileInput = { files: [] as File[], value: '' };
 const pasteInput = { value: '', type: '' };
 const values = new Map<string, string>();
-const fields = new Map<string, (value: string | boolean) => void>();
+const fields = new Map<string, (value: string | boolean) => void | Promise<void>>();
 vi.mock('obsidian', () => ({
 	Plugin: class {
 		constructor(public app: App, public manifest: PluginManifest) {}
@@ -73,7 +73,7 @@ vi.mock('obsidian', () => ({
 		setButtonText(label: string) { return this.setName(label); }
 		setCta() { return this; }
 		setDisabled(value: boolean) { disabled.set(this.label, value); return this; }
-		onChange(handler: (value: string | boolean) => void) { fields.set(this.label, handler); }
+		onChange(handler: (value: string | boolean) => void | Promise<void>) { fields.set(this.label, handler); }
 		onClick(handler: () => Promise<void>) { buttons.set(this.label, handler); return this; }
 	},
 }));
@@ -122,8 +122,8 @@ it('keeps edits in the dialog on failure and saves only after explicit sign-in w
 		.mockRejectedValueOnce(new Error('Denied'))
 		.mockResolvedValueOnce('token');
 	await plugin.triggerSync({ manual: true });
-	fields.get('Client ID')!(' example ');
-	fields.get('Client secret')!(' secret ');
+	await fields.get('Client ID')!(' example ');
+	await fields.get('Client secret')!(' secret ');
 	expect(authorize).not.toHaveBeenCalled();
 	await buttons.get('Sign in with Google')!();
 	expect(plugin.settings.clientId).toBe('');
@@ -141,8 +141,8 @@ it('keeps edits in the dialog on failure and saves only after explicit sign-in w
 it('discards a pending sign-in when unloaded', async () => {
 	vi.spyOn(GoogleAuthManager.prototype, 'authorizeDesktop').mockResolvedValue('late');
 	await plugin.triggerSync({ manual: true });
-	fields.get('Client ID')!('example');
-	fields.get('Client secret')!('secret');
+	await fields.get('Client ID')!('example');
+	await fields.get('Client secret')!('secret');
 	const pending = buttons.get('Sign in with Google')!();
 	plugin.onunload();
 	await pending;
@@ -254,7 +254,7 @@ it('keeps the signed-in account active while drafting a permission change from s
 	expect(fields.has('Client secret')).toBe(false);
 	await buttons.get('Connection')!();
 	await buttons.get('Reconnect Google Drive')!();
-	fields.get('Drive access scope')!('drive');
+	await fields.get('Drive access scope')!('drive');
 	expect(messages.join(' ')).toMatch(/full access.*all files/i);
 	expect(plugin.settings).toMatchObject({ oauthScope: 'drive.file', refreshToken: 'saved' });
 	expect(plugin.auth.hasCredentials()).toBe(true);
