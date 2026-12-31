@@ -47,6 +47,7 @@ function host(files: Record<string, string> = {}) {
 		emptyFolder: false, onDownload: () => {}, inaccessible: false,
 	};
 	const tree = {
+		media: new Map<string, string>(), interrupt: '',
 		wait: undefined as Promise<void> | undefined, items: [] as DriveApiFile[], trash: [] as string[], changes: [] as DriveChangeItem[], deny: '',
 	};
 	const settings = {
@@ -102,7 +103,10 @@ function host(files: Record<string, string> = {}) {
 				commands.set(id, callback);
 				this.register(() => commands.delete(id));
 			}
-			addRibbonIcon() { return new Element(); }
+			addRibbonIcon(_icon: string, title: string, action: () => void) {
+				this.register(on(title, action));
+				return new Element();
+			}
 			addStatusBarItem() { return new Element(); }
 			addSettingTab(tab: typeof settingsTab) { settingsTab = tab; }
 			onunload() {}
@@ -176,8 +180,10 @@ function host(files: Record<string, string> = {}) {
 				if (query.includes('in parents') && !query.includes('appProperties'))
 					return ok({ files: tree.items.filter(f => !f.trashed && query.includes("'" + f.parents![0] + "' in parents")) });
 				const item = tree.items.find(f => pathname === '/drive/v3/files/' + f.id);
-				if (item && method === 'GET' && searchParams.get('alt') === 'media')
-					return media(item.id === 'second' ? 'def' : 'abc');
+				if (item && method === 'GET' && searchParams.get('alt') === 'media') {
+					if (tree.interrupt === item.id) return { status: 403, text: 'Download denied' };
+					return media(tree.media.get(item.name) ?? (item.id === 'second' ? 'def' : 'abc'));
+				}
 				if (item && method === 'GET') return ok(item);
 				if (item && method === 'PATCH' && body === '{"trashed":true}') {
 					if (item.id === tree.deny) return { status: 404, text: 'File not found' };
@@ -265,7 +271,7 @@ function host(files: Record<string, string> = {}) {
 		};
 	}
 	async function select(label: string) {
-		const action = commands.get(label) ?? buttons.get(label);
+		const action = commands.get(label) ?? buttons.get(label) ?? listeners.get(label);
 		expect(action, label + ' · ' + messages.join(' / ')).toBeDefined();
 		action!();
 		await flush();
@@ -1615,8 +1621,8 @@ it('bounds and redacts failed paths after a restart and clears the saved summary
 	last();
 });
 
-it('confirms 337 tracked notes without reading unchanged bodies', async () => {
-	const { select, stop, vault, driveIO, adapter, messages } = await trackedNotes();
+it('reuses 337 tracked notes and verifies all bodies when confirmation spans a tracking gap', async () => {
+	const { load, select, stop, vault, driveIO, adapter, messages } = await trackedNotes();
 	const measure = async (command: string) => {
 		vault.readBinary.mockClear();
 		adapter.readBinary.mockClear();
@@ -1638,6 +1644,11 @@ it('confirms 337 tracked notes without reading unchanged bodies', async () => {
 	});
 	expect(messages.at(-1)).toMatch(/up to date/i);
 	stop();
+	const unload = await load();
+	await select('preview-sync');
+	const afterReload = await measure('Sync now');
+	expect(afterReload).toEqual({ reads: 337, requests: 3, sent: 0, received: 164 });
+	unload();
 });
 
 it('rechecks same-stat edits with edit sync off and shows the same operations as a full rescan', async () => {
@@ -1751,4 +1762,85 @@ it.each([true, false])('shows the saved binding and active triggers without fetc
 	expect(await adapter.read(statePath)).toBe(snapshot);
 	expect(await adapter.read(cursorPath)).toBe(cursor);
 	stop();
+});
+
+it('sends a ribbon edit from one store and reviews replacements separately from new downloads on another', async () => {
+	const a = upgrade(true);
+	a.settings.syncOnStartup = false;
+	a.drive.allowUpload = true;
+	const stop = await a.load();
+	await a.adapter.write('note.md', 'def');
+	await a.select('Sync vault with Google Drive');
+	expect(a.uploads).toEqual(['def']);
+	const saved = await a.adapter.read(statePath);
+	stop();
+
+	const b = upgrade(true);
+	b.settings.syncOnStartup = false;
+	b.platform.isDesktopApp = false;
+	const incoming = { ...note, name: 'new.md', id: 'incoming' };
+	const update = { ...note, version: '2', md5Checksum: '4ed9407630eb1000c0f6b63842defa7d' };
+	b.tree.items.push(update, incoming);
+	b.tree.changes.push(...b.tree.items.map(file => ({ fileId: file.id, file })));
+	b.tree.media = a.writes;
+	const unload = await b.load();
+	await b.select('preview-sync');
+	b.expand();
+	expect(b.messages.join(' ')).toMatch(/Replace on this device · 1.*note.md/);
+	expect(b.messages.join(' ')).toMatch(/Download new to this device · 1.*new.md/);
+	expect(await b.adapter.read('note.md')).toBe('abc');
+	expect(await b.adapter.exists('new.md')).toBe(false);
+	await b.select('Sync now');
+	expect(await b.adapter.read('note.md')).toBe('def');
+	expect(await b.adapter.read('new.md')).toBe('abc');
+	expect(b.requests.filter(r => r.includes('alt=media'))).toHaveLength(2);
+	expect(b.driveIO.every(io => io.method === 'GET')).toBe(true);
+	expect(await a.adapter.read(statePath)).toBe(saved);
+	expect(await a.adapter.exists('new.md')).toBe(false);
+	unload();
+});
+
+it('closes a single deletion preview without a write and keeps the next focus sync eligible', async () => {
+	const { stop, select, tree, listeners, messages } = await removedFiles(1);
+	await select('preview-sync');
+	expect(messages).toContain('Trash on Drive · 1 file, 0 folders');
+	expect(messages.join(' ')).toMatch(/automatic sync can run.*focus/i);
+	await select('Close preview');
+	expect(tree.trash).toEqual([]);
+	listeners.get('focus')!();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(tree.trash).toEqual(['id0']);
+	stop();
+});
+
+it('retries just one interrupted download after reload while the other note and private draft stay local', async () => {
+	const { load, select, requests, adapter, tree, driveIO, messages } = host({ 'draft.md': 'private' });
+	const missing = { ...note, id: 'other', name: 'other.md' };
+	tree.items.push(note, missing);
+	tree.interrupt = missing.id;
+	const stop = await load();
+	await select('sync-now');
+	await select('Receive only');
+	await select('Confirm downloads');
+	expect(messages.at(-1)).toMatch(/1 failed/);
+	expect(await adapter.read('note.md')).toBe('abc');
+	expect(await adapter.exists('other.md')).toBe(false);
+	stop();
+
+	tree.interrupt = '';
+	requests.length = 0;
+	const unload = await load();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(requests.filter(r => r.includes('/files') || r.includes('/changes'))).toEqual([]);
+	await adapter.write('note.md', 'offline edit');
+	await select('sync-now');
+	expect(messages.join(' ')).toMatch(/1 downloads? remaining/);
+	await select('Retry downloads');
+	await select('Confirm downloads');
+	expect(requests.filter(r => r.includes('alt=media'))).toEqual(['/drive/v3/files/other?alt=media']);
+	expect(await adapter.read('other.md')).toBe('abc');
+	expect(await adapter.read('note.md')).toBe('offline edit');
+	expect(await adapter.read('draft.md')).toBe('private');
+	expect(driveIO.every(io => io.method === 'GET')).toBe(true);
+	unload();
 });
