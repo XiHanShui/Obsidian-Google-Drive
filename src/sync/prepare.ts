@@ -1,3 +1,4 @@
+import { type ConfigChoices, compareConfig, resolveConfig } from './config-conflicts';
 import type { App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
 import type { SyncStore } from '../state/sync-store';
@@ -11,8 +12,9 @@ import { fetchRemote, remoteTree, requireRoot } from './remote';
 import { prepareFile } from './single-file';
 import { scanLocalVault } from './scanner';
 
-export type Decision = 'receive' | 'sync' | 'create' | false;
+export type Decision = { config: ConfigChoices } | 'receive' | 'sync' | 'create' | false;
 export interface ReviewData {
+	compareConfig: (path: string) => ReturnType<typeof compareConfig>;
 	plan: SyncPlan;
 	receivePlan?: SyncPlan;
 	folderName: string;
@@ -163,6 +165,10 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 			if (filter(entry.path, entry.type)) base[entry.path] = entry;
 		}
 	}
+	// 任一端回退到旧基线也不代表用户同意用另一端覆盖。
+	for (const path of state.configConflicts ?? []) {
+		if (localView.files[path]?.isConfig && remote.snapshot.files[path]) delete base[path];
+	}
 	for (const dir of protectedFolders) remote.protectedFolders.add(dir);
 	const plan = buildSyncPlan(localView, base, remote.snapshot, {
 		configDir, deviceName: settings.deviceName, copyDate,
@@ -183,8 +189,9 @@ async function verifyReviewRoot(drive: GoogleDriveClient, { state, checkpoint }:
 	checkpoint.verified = true;
 }
 
-function reviewData(p: Prepared, changed: boolean): ReviewData {
+function reviewData(p: Prepared, changed: boolean, options: SyncExecutorOptions): ReviewData {
 	return {
+		compareConfig: path => compareConfig(options, p.plan, path),
 		resumePath: p.resumePath,
 		missingBaseline: p.returning.some(path => !p.state.base[path]),
 		initial: p.initial, plan: p.plan, receivePlan: p.receivePlan, changed,
@@ -249,7 +256,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 	let changed = false;
 	for (;;) {
 		signal?.throwIfAborted();
-		const decision = await review(reviewData(current, changed));
+		const decision = await review(reviewData(current, changed, options));
 		signal?.throwIfAborted();
 		if (!decision) return;
 		const before = signature(current);
@@ -285,6 +292,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 			delete state.receiptPaths;
 			checkpoint.dirty = true;
 		}
+		if (typeof decision === 'object') current.plan = resolveConfig(current.plan, decision.config);
 		return current;
 	}
 }

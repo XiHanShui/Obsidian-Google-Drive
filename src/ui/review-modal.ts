@@ -1,3 +1,4 @@
+import { type ConfigChoices, preference, resolveConfig } from '../sync/config-conflicts';
 import type GDriveVaultSyncPlugin from '../main';
 import { pauseChoices, pauseLabel } from './pause-modal';
 import { Modal, Notice, Setting, TFile } from 'obsidian';
@@ -112,6 +113,33 @@ function scheduleNotice(settings: PluginSettings, deletions: number) {
 }
 
 class ReviewModal extends Modal {
+	private choices: ConfigChoices = new Map();
+	private closed = false;
+
+	private async compare(path: string, back: () => void) {
+		const el = this.contentEl;
+		el.empty();
+		this.setTitle(preference(path));
+		const status = el.createEl('p', { text: 'Reading both versions…' });
+		try {
+			const versions = await this.data.compareConfig(path);
+			if (this.closed) return;
+			status.setText('Choose which version to keep. Nothing changes until you confirm the sync.');
+			el.createEl('h4', { text: 'This device' });
+			el.createEl('pre', { text: versions.local });
+			el.createEl('h4', { text: 'Drive' });
+			el.createEl('pre', { text: versions.drive });
+			el.createEl('p', { text: 'Use this device to replace the cloud original. Use the cloud version to replace this device’s file. No backup copy will be created.' });
+			new Setting(el)
+				.addButton(b => b.setButtonText('Use this device').onClick(() => { this.choices.set(path, 'local'); back(); }))
+				.addButton(b => b.setButtonText('Use cloud version').onClick(() => { this.choices.set(path, 'drive'); back(); }));
+		} catch {
+			if (this.closed) return;
+			status.setText('Cannot verify both versions. Close and preview again to check for changes.');
+		}
+		new Setting(el).addButton(b => b.setButtonText('Leave unresolved').onClick(() => { this.choices.delete(path); back(); }));
+	}
+
 	constructor(private plugin: GDriveVaultSyncPlugin, private data: ReviewData, private settings: PluginSettings,
 		private resumeAutomatic: boolean, private done: (d: Decision) => void) {
 		super(plugin.app);
@@ -124,7 +152,8 @@ class ReviewModal extends Modal {
 	private render(mode?: 'receive' | 'sync' | 'copies') {
 		const { contentEl: el, data } = this;
 		el.empty();
-		const { plan, initial, root, pendingMerge } = data;
+		const { initial, root, pendingMerge } = data;
+		const plan = resolveConfig(data.plan, this.choices);
 		const choose = (decision: Decision) => { this.done(decision); this.close(); };
 		this.setTitle(initial ? 'Set up this vault' : 'Preview sync');
 		const note = (text: string) => el.createEl('p', { text });
@@ -138,7 +167,7 @@ class ReviewModal extends Modal {
 			if (initial && !data.remoteCount) note('Existing folder with no visible items. Check your access before continuing.');
 		} else note(`No matching folder is visible for “${data.folderName}”. If you expected one, cancel and check the account, access and folder name.`);
 		if (initial) {
-			const count = (kind: string) => plan.actions.filter(a => a.kind === kind).length;
+			const count = (kind: string) => data.plan.actions.filter(a => a.kind === kind).length;
 			note(`Files: ${count('converge')} identical · ${count('download')} missing locally · ${count('uploadCreate')} local-only · ${count('conflict')} conflicting`);
 			if (root && !mode) {
 				note('Choose a mode to review its changes before syncing.');
@@ -213,19 +242,26 @@ class ReviewModal extends Modal {
 			affectedItems(plan) + ' affected items · ' + summary.moves + ' moves · ' + summary.conflicts + ' conflicts · ' +
 			(summary.localDeletes + summary.remoteDeletes) + ' deletions');
 		showEffects(el, plan);
+		for (const action of data.plan.actions) {
+			if (action.kind !== 'conflict' || !action.local.isConfig) continue;
+			const { path } = action;
+			const choice = this.choices.get(path);
+			note(preference(path) + ' · ' + (choice === 'local' ? 'Replace on Drive' : choice === 'drive' ? 'Replace on this device' : 'Keep both unchanged'));
+			new Setting(el).addButton(b => b.setButtonText('Compare versions').onClick(() => this.compare(path, () => this.render(mode))));
+		}
 		note('Closing this preview applies no changes.');
 		if (this.settings.automaticPause) note(pauseLabel(this.settings.automaticPause) +
 			(this.resumeAutomatic ? '. Closing keeps automatic sync paused.' : '. Syncing once keeps automatic sync paused.'));
 		else if (!initial && !pendingMerge) note(scheduleNotice(this.settings, summary.localDeletes + summary.remoteDeletes));
 		const label = this.resumeAutomatic ? 'Sync and resume' : data.resumePath ? 'Resume and sync' : !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Confirm merge' : 'Sync now';
 		buttons().addButton(b => {
-			b.setButtonText(label).onClick(() => choose(root ? 'sync' : 'create'));
+			b.setButtonText(label).onClick(() => choose(!root ? 'create' : this.choices.size ? { config: this.choices } : 'sync'));
 			if (summary.localDeletes + summary.remoteDeletes) b.setClass('mod-warning');
 			else b.setCta();
 		});
 	}
 
-	onClose() { this.done(false); }
+	onClose() { this.closed = true; this.done(false); }
 }
 
 export function reviewSync(plugin: GDriveVaultSyncPlugin, data: ReviewData, signal: AbortSignal, settings: PluginSettings, resumeAutomatic = false): Promise<Decision> {

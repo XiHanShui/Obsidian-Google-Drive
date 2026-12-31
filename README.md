@@ -88,11 +88,13 @@ When time runs out, or you choose **Review and resume**, the plugin checks for p
 
 ## Conflicts and deletion protection
 
+**Compare versions** reads both files without changing either. Choose **Use this device** to replace the Drive original or **Use cloud version** to replace the local file. Check the updated transfer counts and confirm the sync. No backup is created by this choice. Changed versions need a new review. **Leave unresolved** lets other work proceed while both originals stay in place. Pending preferences remain visible after restart. Background sync skips these conflicts without downloading copies or prompting again.
+
 | What happened | How the plugin handles it |
 | --- | --- |
 | Two devices made different edits to the same note | Keeps the local version and saves the Drive version as a conflict copy. Set **Device label** to help identify copies. |
 | One device deleted a file while another edited it offline | Keeps the edited version and syncs it to the other side. |
-| Two versions of a configuration file conflict | Stops processing that file so you can compare the versions manually. |
+| Two versions of a configuration file conflict | Keeps both originals. Open **Preview sync → Compare versions** beside the affected preference, such as **Bookmarks**. |
 | A folder was deleted | Checks its contents for unsynced changes and removes empty local folders deepest first. Local vault files follow Obsidian's trash preferences. |
 | A Drive item is no longer visible | Keeps the local copy if the item is missing or access was lost. A confirmed move to Drive trash can propagate to the item and its descendants. |
 

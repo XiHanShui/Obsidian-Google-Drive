@@ -1,3 +1,4 @@
+import { preference } from '../sync/config-conflicts';
 import {
 	requireApiVersion,
 	App,
@@ -276,6 +277,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 		s.setDesc(
 			[
 				account,
+				...(state.configConflicts ?? []).map(path => 'Preview sync to review ' + preference(path)),
 				'Drive folder ID: ' + (state.rootFolderId || 'Unbound'),
 				'Indexed: ' + Object.keys(state.base).length,
 				'Last sync: ' + last,
