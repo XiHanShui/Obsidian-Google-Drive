@@ -34,7 +34,10 @@ function host(files: Record<string, string> = {}) {
 	const remote = { ...note };
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
-	const drive = { allowUpload: false, failUpload: false };
+	const drive = {
+		allowUpload: false, failUpload: false, tagged: true, byName: [] as string[], empty: false,
+		folderName: 'Renamed library', created: [] as string[],
+	};
 	const settings = {
 		settingsVersion: 2, syncConfigDir: false, clientId: 'demo', clientSecret: 'sample', refreshToken: 'fixture',
 		remoteFolderName: 'Demo', oauthScope: 'drive.file', ignorePatterns: 'private.md',
@@ -49,6 +52,7 @@ function host(files: Record<string, string> = {}) {
 	Object.assign(app, { workspace: { on, onLayoutReady: (fn: () => void) => fn() } });
 
 	class Element {
+		empty() { buttons.clear(); details.length = 0; }
 		open = false;
 		ontoggle?: () => void;
 		querySelector() { return null; }
@@ -116,15 +120,23 @@ function host(files: Record<string, string> = {}) {
 				if (params.get('client_id') === 'demo' && params.get('client_secret') === 'sample' &&
 					params.get('refresh_token') === 'fixture') return ok({ access_token: 'sample', expires_in: 3600 });
 			}
+			if (method === 'POST' && pathname === '/drive/v3/files' && typeof body === 'string') {
+				const { name, id } = JSON.parse(body) as { name: string; id: string };
+				drive.created.push(name);
+				return ok({ id });
+			}
 			if (method === 'GET') {
 				switch (pathname) {
 					case '/drive/v3/about': return ok({ user: account });
 					case '/drive/v3/files/generateIds': return ok({ ids: ['copy'] });
 					case '/drive/v3/files':
-						return ok({ files: searchParams.get('q')?.includes('appProperties') ? [{ id: 'folder' }]
-							: remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents") ? [remote]
+						if (searchParams.get('q')?.includes('appProperties')) return ok({ files: drive.tagged ? [{ id: 'folder' }] : [] });
+						if (searchParams.get('q')?.includes("'root' in parents")) return ok({ files: drive.byName.map(id => ({ id })) });
+						if (drive.empty) return ok({ files: [] });
+						return ok({ files: remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents") ? [remote]
 							: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
-					case '/drive/v3/files/folder': return ok({ id: 'folder', mimeType: 'application/vnd.google-apps.folder' });
+					case '/drive/v3/files/copy': return ok({ id: 'copy', name: 'Demo', mimeType: 'application/vnd.google-apps.folder' });
+					case '/drive/v3/files/folder': return ok({ id: 'folder', name: drive.folderName, mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/note': return searchParams.get('alt') === 'media'
 						? { status: 200, arrayBuffer: new TextEncoder().encode('abc').buffer } : ok(remote);
 					case '/drive/v3/changes/startPageToken': return ok({ startPageToken: 'initial' });
@@ -200,6 +212,7 @@ it('cancels setup, receives a note and holds automatic sync across reload until 
 	expect(await adapter.exists('note.md')).toBe(false);
 	await select('sync-now');
 	await select('Receive only');
+	await select('Confirm downloads');
 	expect(await adapter.read('note.md')).toBe('abc');
 	const held = await adapter.read(statePath);
 	unload();
@@ -328,13 +341,14 @@ it('shows the two-way conflict transfers and uses the exact copy name approved i
 	drive.allowUpload = true;
 	const stop = await load();
 	await select('preview-sync');
+	await select('Merge both sides');
 	expand();
 	expect(messages.join(' ')).toMatch(/Two-way sync · ↑ 2 +↓ 1/);
 	const effect = messages.find(text => text.startsWith('note.md · Keep local and update Drive'));
 	const copy = effect?.split(' → ')[1];
 	expect(copy).toMatch(/^note \(conflict .+\)\.md$/);
 	await vi.advanceTimersByTimeAsync(3000);
-	await select('Merge both sides');
+	await select('Confirm merge');
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
 	expect([...writes]).toEqual([[copy, 'abc'], ['note.md', 'mine']]);
 	expect(await adapter.read('note.md')).toBe('mine');
@@ -347,18 +361,23 @@ it('receives only a reviewed local recovery copy, skipping local drafts and all 
 	const { load, select, adapter, messages, expand, requests, writes } = host({ 'note.md': 'mine', 'draft.md': 'local' });
 	const stop = await load();
 	await select('preview-sync');
+	expect(messages.join(' ')).toMatch(/TestVault.*account.*Renamed library.*1 visible Drive item/);
+	await select('Receive only');
 	expand();
+	expect(messages.join(' ')).not.toMatch(/Two-way sync ·|Keep local and update Drive/);
+	expect(messages.join(' ')).toMatch(/0 identical.*0 missing.*1 local-only.*1 conflicting/);
 	expect(messages.join(' ')).toMatch(/Receive only · ↑ 0 +↓ 1/);
 	const effect = messages.find(text => text.startsWith('note.md · Keep both originals'));
 	const copy = effect?.split(' → ')[1];
 	expect(copy).toMatch(/^GDrive recovery\/note \(Drive .+\)\.md$/);
 	await vi.advanceTimersByTimeAsync(3000);
-	await select('Receive only');
+	await select('Confirm downloads');
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
 	expect(writes.size).toBe(0);
 	expect(await adapter.read('note.md')).toBe('mine');
 	expect(await adapter.read(copy!)).toBe('abc');
 	expect(messages.at(-1)).toContain('↑0 ↓1 · 1 skipped');
+	expect(messages.at(-1)).toMatch(/GDrive recovery.*Sync now.*review.*two-way/);
 	stop();
 });
 
@@ -371,10 +390,11 @@ it('leaves both configuration originals intact with a visible unresolved conflic
 	remote.parents = ['config'];
 	const stop = await load();
 	await select('preview-sync');
+	await select('Merge both sides');
 	expand();
 	expect(messages.join(' ')).toMatch(/Two-way sync · ↑ 0 +↓ 0/);
 	expect(messages.join(' ')).toMatch(/Configuration conflict · No overwrite.*\.obsidian\/bookmarks.json/);
-	await select('Merge both sides');
+	await select('Confirm merge');
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
 	expect(writes.size).toBe(0);
 	expect(await adapter.read(path)).toBe('mine');
@@ -386,9 +406,10 @@ it('counts identical files separately from affected paths and transfers nothing'
 	const { load, select, messages, requests, writes } = host({ 'note.md': 'abc' });
 	const stop = await load();
 	await select('preview-sync');
+	await select('Merge both sides');
 	expect(messages.join(' ')).toMatch(/1 identical/);
 	expect(messages.join(' ')).toMatch(/Two-way sync · ↑ 0 +↓ 0 .*0 affected/);
-	await select('Merge both sides');
+	await select('Confirm merge');
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
 	expect(writes.size).toBe(0);
 	stop();
@@ -398,8 +419,9 @@ it('invalidates approval if the signed-in account changed during preview', async
 	const { load, select, adapter, messages, requests, account } = host();
 	const stop = await load();
 	await select('preview-sync');
-	account.permissionId = 'different';
 	await select('Merge both sides');
+	account.permissionId = 'different';
+	await select('Confirm merge');
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
 	expect(await adapter.exists('note.md')).toBe(false);
 	expect(await adapter.exists(statePath)).toBe(false);
@@ -411,10 +433,12 @@ it('requires fresh review when the copy destination becomes occupied before conf
 	const { load, select, adapter, messages, expand, requests, writes } = host({ 'note.md': 'mine' });
 	const stop = await load();
 	await select('preview-sync');
+	await select('Merge both sides');
 	expand();
 	const path = messages.find(text => text.startsWith('note.md · Keep local and update Drive'))!.split(' → ')[1]!;
 	await adapter.write(path, 'unrelated');
 	messages.length = 0;
+	await select('Confirm merge');
 	await select('Merge both sides');
 	expand();
 	expect(messages.join(' ')).toContain('Changes detected during review');
@@ -527,5 +551,45 @@ it('preserves the edit deadline across focus review without reopening after the 
 	await select('Close preview');
 	await vi.advanceTimersByTimeAsync(90000);
 	expect(cursors).toHaveLength(2);
+	stop();
+});
+
+it('stops when the app marker and the folder name resolve to different destinations', async () => {
+	const { load, select, messages, drive, adapter } = host();
+	drive.byName = ['another'];
+	const stop = await load();
+	await select('sync-now');
+	expect(messages.join(' ')).toMatch(/multiple Drive folders.*rename/i);
+	expect(drive.created).toEqual([]);
+	expect(await adapter.exists(statePath)).toBe(false);
+	stop();
+});
+
+it('rechecks a new destination and never creates over a newly visible empty library', async () => {
+	const { load, select, messages, drive, adapter } = host();
+	drive.tagged = false;
+	const stop = await load();
+	await select('sync-now');
+	expect(messages.join(' ')).toContain('No matching folder is visible');
+	await select('Cancel');
+	expect(drive.created).toEqual([]);
+	await select('sync-now');
+	drive.empty = true;
+	drive.byName = ['folder'];
+	drive.folderName = 'Demo';
+	await select('Create folder and sync');
+	expect(messages.join(' ')).toMatch(/Changes detected.*Demo.*0 visible Drive items.*Existing folder/);
+	await select('Receive only');
+	drive.folderName = 'Renamed during review';
+	await select('Confirm downloads');
+	expect(messages.join(' ')).toMatch(/Changes detected.*Renamed during review/);
+	await select('Cancel');
+	expect(await adapter.exists(statePath)).toBe(false);
+	expect(drive.created).toEqual([]);
+	drive.byName = [];
+	await select('sync-now');
+	await select('Create folder and sync');
+	expect(drive.created).toEqual(['Demo']);
+	expect(await adapter.exists(statePath)).toBe(true);
 	stop();
 });

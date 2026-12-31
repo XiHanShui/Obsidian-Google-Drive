@@ -31,16 +31,17 @@
 2. 创建类型为 **桌面应用（Desktop app）** 的 OAuth 客户端，下载 JSON 文件并保存在笔记库外。在引导窗口点击 **Import JSON**，选择文件或粘贴内容，点击 **Import**。插件会自动填入客户端 ID 和密钥，此时不会保存凭据或启动登录。
 3. 建议保留默认权限 `drive.file`。如需更改，请在登录前打开插件设置中的 **Drive access scope**。两种权限的区别见[权限与隐私](#权限与隐私)。
 4. 点击 **Sign in with Google**，保持引导窗口打开，在 10 分钟内完成浏览器授权。如果超时或出现 `ERR_CONNECTION_REFUSED`，关闭旧标签页，从 Obsidian 重新发起登录。浏览器会回到本机临时地址 `127.0.0.1`，请返回 Obsidian 查看授权结果。
-5. 设置 **Remote folder name**（云端文件夹名称）。留空时使用当前笔记库名称。如果 Drive 根目录下已有可见的同名文件夹，插件可能直接使用它。首次同步前请核对其中的内容。
-6. 手动点击 **Sync now**。检查目录和变更清单。新建云端库选 **Create folder and sync**，合并已有文件选 **Merge both sides**。合并时，仅一端保留的旧文件可能重新出现。等待同步完成后，再添加其他设备。
+5. 核对已验证的 Google 账号 ID 和 **Remote folder name**（云端文件夹名称）。留空时使用本地笔记库名。点击 **Save connection → Check folder**，插件只比较两端内容，不会创建、标记或同步目录。选择 **Later** 后，可通过 **Sync now** 继续。
+6. 核对本地笔记库、Drive 中的实际目录名和可见条目数。即使目录为空，也请通过 **Open folder in Google Drive** 确认目标。遇到重名目录或无法访问已绑定目录时，先处理重名或恢复访问权限。
+7. 未找到可见目录时，只有确定要新建云端库才选 **Create folder and sync**。已有目录可选 **Merge both sides** 查看上传、下载和冲突清单，核对后选 **Confirm merge**。合并时，仅一端保留的旧文件可能重新出现。等待同步完成后再添加其他设备。
 
 ### 添加手机或另一台电脑
 
 在新设备上安装插件，使用相同的 Google 账号、OAuth 客户端和云端文件夹名称。如果两台设备的本地笔记库名称不同，请显式填写相同的 **Remote folder name**。
 
-可以在桌面端点击 **Export JSON**，通过私密渠道将凭据传到自己的设备，再点击 **Import JSON**，选择文件或粘贴内容并点击 **Import**。插件导出的 JSON 会直接恢复凭据、权限范围和云端文件夹名称。手机端请使用已登录的桌面插件导出的 JSON。在新设备上点击 **Sync now**，通过 **Open folder in Google Drive** 核对目录。如果已有云端库，却只看到 **Create folder and sync**，请先取消，检查账号、权限范围和目录名。
+可以在桌面端点击 **Export JSON**，通过私密渠道将凭据传到自己的设备，再点击 **Import JSON**，选择文件或粘贴内容并点击 **Import**。手机端请使用已登录的桌面插件导出的 JSON。点击 **Verify account**，核对权限范围和云端文件夹名称后选 **Save connection → Check folder**，通过 **Open folder in Google Drive** 核对目录。如果已有云端库，却只看到 **Create folder and sync**，请先取消，检查账号、权限范围和目录名。
 
-建议先选 **Receive only**。插件只下载缺失文件，复用内容相同的文件，不上传也不删除。同名但内容不同的云端版本会存入本地 **GDrive recovery** 目录。自动同步保持暂停，重启或部分下载失败后仍然有效。之后再次点击 **Sync now**，核对本地独有文件，确认后选 **Enable two-way sync**。已设置的自动同步规则随之恢复。
+建议先选 **Receive only** 查看文件数量，核对后选 **Confirm downloads**。插件只下载缺失文件，复用内容相同的文件，不上传也不删除。同名但内容不同的云端版本会存入本地 **GDrive recovery** 目录，可在文件列表中打开检查。自动同步保持暂停，重启或部分下载失败后仍然有效。之后再次点击 **Sync now**，核对本地独有文件，确认后选 **Enable two-way sync**。已设置的自动同步规则随之恢复。
 
 > [!WARNING]
 > 导出的 JSON 包含客户端密钥和刷新令牌。请勿将它放进笔记库、公开仓库、问题反馈或日志中。使用后请清理剪贴板中的凭据。

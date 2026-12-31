@@ -225,6 +225,10 @@ it('restores a plugin export on mobile but refuses desktop client files', async 
 	await buttons.get('Verify account')!();
 	await buttons.get('Save connection')!();
 	expect(plugin.settings).toMatchObject(exported);
+	expect(messages.join(' ')).toMatch(/Books.*verified-id/);
+	expect(values.get('Remote folder name')).toBe('Notes');
+	expect(buttons.has('Check folder')).toBe(true);
+	await buttons.get('Later')!();
 	expect(plugin.saveData).toHaveBeenCalledOnce();
 	expect(requestUrl).toHaveBeenCalledTimes(2);
 });

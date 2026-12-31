@@ -15,7 +15,7 @@ import { DriveSetupModal } from './ui/setup-modal';
 import { GDriveSettingTab } from './ui/settings-tab';
 import { reviewSync } from './ui/review-modal';
 import { registerTools, showTool, type Tool } from './ui/file-tools';
-import { normalizeVaultPath } from './utils/path';
+import { normalizeVaultPath, RECOVERY_DIR } from './utils/path';
 import { SyncScheduler } from './sync/scheduler';
 
 export default class GDriveVaultSyncPlugin extends Plugin {
@@ -293,7 +293,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			if (result.pendingMerge) {
 				this.setStatus('Drive: Review required', 'idle');
 				if (opts.manual) new Notice(`↑${result.uploads} ↓${result.downloads} · ${result.skipped} skipped · ${result.errors.length} failed. ` +
-					'Automatic sync paused. Select sync to review and enable two-way sync.', 8000);
+					(result.conflicts.length ? `Open “${RECOVERY_DIR}” in the file explorer to inspect Drive copies. ` : '') +
+					'Automatic sync paused. Select Sync now to review two-way sync before enabling it.', 10000);
 				return result;
 			}
 			if (opts.onlyFile && result.status === 'ok' && !result.conflicts.length) {

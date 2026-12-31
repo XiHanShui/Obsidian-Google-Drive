@@ -15,6 +15,8 @@ export interface ReviewData {
 	plan: SyncPlan;
 	receivePlan?: SyncPlan;
 	folderName: string;
+	accountId: string;
+	vaultName: string;
 	root: string;
 	initial: boolean;
 	pendingMerge: boolean;
@@ -166,7 +168,8 @@ function reviewData(p: Prepared, changed: boolean): ReviewData {
 		missingBaseline: p.returning.some(path => !p.state.base[path]),
 		initial: p.initial, plan: p.plan, receivePlan: p.receivePlan, changed,
 		pendingMerge: !!p.state.pendingMerge,
-		root: p.state.rootFolderId, folderName: p.state.target!.folderName,
+		root: p.state.rootFolderId, folderName: p.checkpoint.folderName ?? p.state.target!.folderName,
+		accountId: p.state.target!.accountId, vaultName: p.state.target!.vaultName,
 		remoteCount: Object.keys(p.state.remoteNodes).length,
 	};
 }
@@ -175,7 +178,7 @@ function reviewData(p: Prepared, changed: boolean): ReviewData {
 function signature(data: Prepared) {
 	const { state, plan } = data;
 	return JSON.stringify([
-		state.rootFolderId, state.revision, state.target, state.pendingMerge,
+		state.rootFolderId, state.revision, state.target, state.pendingMerge, data.checkpoint.folderName,
 		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
 		data.receivePlan?.actions.map(a => JSON.stringify(a)).sort(),
 	]);

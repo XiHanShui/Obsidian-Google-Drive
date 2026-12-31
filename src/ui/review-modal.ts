@@ -90,26 +90,55 @@ class ReviewModal extends Modal {
 	}
 
 	onOpen() {
+		this.render();
+	}
+
+	private render(mode?: 'receive' | 'sync') {
 		const { contentEl: el, data } = this;
+		el.empty();
 		const { plan, initial, root, pendingMerge } = data;
+		const choose = (decision: Decision) => { this.done(decision); this.close(); };
 		this.setTitle(initial ? 'Set up this vault' : 'Preview sync');
 		const note = (text: string) => el.createEl('p', { text });
 		if (data.resumePath) note('Resume on this device · ' + data.resumePath + '. Review all vault changes below. Closing keeps this path paused.');
 		if (data.missingBaseline) note('No shared version is available. Check the proposed original and any conflict copy before confirming.');
 		if (data.changed) note('Changes detected during review. Check the updated plan before continuing.');
-		note(data.folderName + ' · ' + data.remoteCount + ' visible Drive items');
-		if (root) folderLink(el, root);
-		else note('No matching folder is visible. To connect another device, cancel and check the account and folder name.');
+		if (initial) note(`Local vault: ${data.vaultName} · Google account ID: ${data.accountId}`);
+		if (root) {
+			note(`Drive folder: ${data.folderName} · ${data.remoteCount} visible Drive items`);
+			folderLink(el, root);
+			if (initial && !data.remoteCount) note('Existing folder with no visible items. Check your access before continuing.');
+		} else note(`No matching folder is visible for “${data.folderName}”. If you expected one, cancel and check the account, access and folder name.`);
+		if (initial) {
+			const count = (kind: string) => plan.actions.filter(a => a.kind === kind).length;
+			note(`Files: ${count('converge')} identical · ${count('download')} missing locally · ${count('uploadCreate')} local-only · ${count('conflict')} conflicting`);
+			if (root && !mode) {
+				note('Choose a mode to review its changes before syncing.');
+				new Setting(el)
+					.addButton(b => b.setButtonText('Cancel').onClick(() => choose(false)))
+					.addButton(b => b.setButtonText('Receive only').setCta().onClick(() => this.render('receive')))
+					.addButton(b => b.setButtonText('Merge both sides').onClick(() => this.render('sync')));
+				return;
+			}
+		}
 		note('Arrows count file transfers. Drive may use several API requests per transfer.');
-		if (data.receivePlan) {
+		const buttons = () => {
+			const row = new Setting(el).addButton(b => b.setButtonText(initial ? 'Cancel' : 'Close preview').onClick(() => choose(false)));
+			if (mode) row.addButton(b => b.setButtonText('Back').onClick(() => this.render()));
+			return row;
+		};
+		if (mode === 'receive' && data.receivePlan) {
 			const { summary, actions } = data.receivePlan;
-			const matches = actions.filter(a => a.kind === 'converge').length;
 			const size = actions.reduce((sum, a) => sum + (a.kind === 'download' || a.kind === 'conflict' ? a.remote.size : 0), 0);
 			note('Receive only · ↑ 0  ↓ ' + summary.downloads + ' (' + Math.ceil(size / 1024) + ' KiB) · ' +
-				affectedItems(data.receivePlan) + ' affected items · ' + matches + ' identical · ' + summary.skipped + ' skipped');
-			note('No Drive writes or deletions. Conflicting Drive copies go to “' + RECOVERY_DIR + '”. Automatic sync waits for your approval.');
+				affectedItems(data.receivePlan) + ' affected items · ' + summary.skipped + ' skipped');
+			note('Keep local drafts and matching files. No Drive writes or deletions. Conflicting Drive copies go to “' + RECOVERY_DIR + '”. Automatic sync waits for your approval.');
 			showEffects(el, data.receivePlan);
+			buttons().addButton(b => b.setButtonText('Confirm downloads').setCta().onClick(() => choose('receive')));
+			return;
 		}
+		if (initial) note(root ? 'Merge both sides uploads local-only files and downloads missing files. Review conflicts below.'
+			: 'Create this folder on Drive and upload the included local files.');
 		if (pendingMerge) note('Automatic sync is paused. Enable two-way sync to apply these changes and resume your configured schedule.');
 		const { summary } = plan;
 		note('Two-way sync · ↑ ' + summary.uploads + '  ↓ ' + summary.downloads + '  · ' +
@@ -118,14 +147,11 @@ class ReviewModal extends Modal {
 		showEffects(el, plan);
 		note('Closing this preview applies no changes.');
 		if (!initial && !pendingMerge) note(scheduleNotice(this.settings, summary.localDeletes + summary.remoteDeletes));
-		const choose = (decision: Decision) => { this.done(decision); this.close(); };
-		const buttons = new Setting(el).addButton(b => b.setButtonText(initial ? 'Cancel' : 'Close preview').onClick(() => choose(false)));
-		if (initial && root) buttons.addButton(b => b.setButtonText('Receive only').setCta().onClick(() => choose('receive')));
-		const label = data.resumePath ? 'Resume and sync' : !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Merge both sides' : 'Sync now';
-		buttons.addButton(b => {
+		const label = data.resumePath ? 'Resume and sync' : !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Confirm merge' : 'Sync now';
+		buttons().addButton(b => {
 			b.setButtonText(label).onClick(() => choose(root ? 'sync' : 'create'));
 			if (summary.localDeletes + summary.remoteDeletes) b.setClass('mod-warning');
-			else if (!initial || !root) b.setCta();
+			else b.setCta();
 		});
 	}
 
