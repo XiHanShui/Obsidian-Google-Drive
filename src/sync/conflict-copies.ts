@@ -1,0 +1,178 @@
+import type { Vault } from 'obsidian';
+import type { GoogleDriveClient } from '../drive/client';
+import type { RemoteSnapshot, SyncAction, SyncPlan, SyncResult, SyncState } from '../types';
+import { md5 } from '../utils/md5';
+import { baseNameOf, numberedRecoveryPath, parentPathOf, recoveryPath, RECOVERY_DIR } from '../utils/path';
+import type { localFiles } from './local';
+import type { transfers } from './transfers';
+
+type Conflict = Extract<SyncAction, { kind: 'conflict' }>;
+
+export function conflictEffect({ copyPath: path, copyId, reuse, receive }: Conflict) {
+	if (!path) return { mode: 'config', items: 0, uploads: 0, downloads: 0, moves: 0 } as const;
+	if (receive) return { mode: 'receive', path, items: 1, uploads: 0, downloads: 1, moves: 0 } as const;
+	if (copyId) return { mode: 'saved', path, copyId, items: 1, uploads: 1, downloads: 0, moves: 0 } as const;
+	if (reuse && reuse !== path)
+		return { mode: 'move', path, reuse, items: 2, uploads: 2, downloads: 0, moves: 1 } as const;
+	return { mode: 'copy', path, reuse, items: 2, uploads: 2, downloads: reuse ? 0 : 1, moves: 0 } as const;
+}
+
+// 并发读取顺序会变化，同名副本必须始终按原路径顺序分配。
+function sortedConflicts(plan: SyncPlan) {
+	return plan.actions.filter(a => a.kind === 'conflict').sort((a, b) => a.path.localeCompare(b.path));
+}
+
+export async function reserveRecoveryCopies(plan: SyncPlan, vault: Vault, date: Date) {
+	const actions: Conflict[] = [];
+	const reserved = new Set<string>();
+	for (const action of sortedConflicts(plan)) {
+		if (action.reuse) continue;
+		const preferred = recoveryPath(action.path, date);
+		let path = preferred;
+		for (let i = 2; reserved.has(path) || await vault.adapter.exists(path); i++) {
+			path = numberedRecoveryPath(preferred, i);
+		}
+		reserved.add(path);
+		actions.push({ ...action, copyPath: path, receive: true });
+	}
+	return actions;
+}
+
+function matchingReservation(state: SyncState, version: Conflict['remote']) {
+	const saved = state.recoveryCopies?.[version.id];
+	if (saved && version.md5 && saved.md5 === version.md5 && saved.modifiedTime === version.modifiedTime &&
+		saved.path !== version.path) return saved;
+	return undefined;
+}
+
+async function reusableCopy(
+	action: Conflict, plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot, pendingCopy?: string,
+) {
+	const version = action.remote;
+	const saved = matchingReservation(state, version);
+	if (!saved) return;
+	const { path, copyId } = saved;
+	const recovery = !copyId && parentPathOf(path) === RECOVERY_DIR;
+	if (!recovery && parentPathOf(path) !== parentPathOf(action.path)) return;
+	const copy = remote.files[path];
+	const base = state.base[path];
+	const pending = plan.actions.find(a => a.kind === 'uploadCreate' && a.path === path && a.local.md5 === version.md5);
+	const localOnly = !copyId && !base && !copy && !remote.folders[path] && (pending || path === pendingCopy);
+	// 上传响应丢失时尚无副本 ID，只有两端独立确认内容一致才可认领。
+	const onBoth = copy && copy.id !== version.id && copy.md5 === version.md5 && (copyId
+		? copy.id === copyId && base?.id === copyId
+		: !base && plan.actions.some(a => a.kind === 'converge' && a.path === path));
+	if ((!onBoth && !localOnly && !recovery) || !await vault.adapter.exists(path) ||
+		md5(await vault.adapter.readBinary(path)) !== version.md5) return;
+	if (recovery) return { path, recovery };
+	return { path, recovery, copyId: onBoth ? copy.id : undefined, pending };
+}
+
+export async function planConflictCopies(
+	plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot,
+	reserved: Set<string>, pendingCopy?: string,
+) {
+	const reused = new Set<SyncAction>();
+	for (const action of sortedConflicts(plan)) {
+		const saved = await reusableCopy(action, plan, vault, state, remote, pendingCopy);
+		if (saved) {
+			action.reuse = saved.path;
+			if (action.copyPath && !saved.recovery) {
+				if (saved.pending) reused.add(saved.pending);
+				action.copyPath = saved.path;
+				action.copyId = saved.copyId;
+				continue;
+			}
+		}
+		if (!action.copyPath) continue;
+		const preferred = action.copyPath;
+		const name = baseNameOf(preferred);
+		let path = preferred;
+		for (let i = 2; reserved.has(path) || state.base[path] || remote.files[path] || remote.folders[path] || await vault.adapter.exists(path); i++) {
+			path = preferred.slice(0, -name.length) + i + '-' + name;
+		}
+		reserved.add(path);
+		action.copyPath = path;
+	}
+	return reused.size ? plan.actions.filter(a => !reused.has(a)) : plan.actions;
+}
+
+// 先保存目的地，即使写入完成后立即卸载，重试也能找回同一份副本。
+export async function checkpointCopies(state: SyncState, actions: SyncAction[], save: () => Promise<void>) {
+	let changed = false;
+	const confirmed = new Map<string, string>();
+	for (const action of actions) {
+		if (action.kind !== 'conflict') continue;
+		const effect = conflictEffect(action);
+		if (effect.mode === 'config') continue;
+		const { id, md5, modifiedTime } = action.remote;
+		if (effect.mode === 'saved') {
+			confirmed.set(id, effect.copyId);
+			continue;
+		}
+		(state.recoveryCopies ??= {})[id] = { path: effect.path, md5, modifiedTime };
+		changed = true;
+	}
+	if (changed || state.pendingMerge) await save();
+	// 丢失响应后认领的副本 ID 应与共同基线一起保存，即便执行阶段暂停。
+	for (const [id, copyId] of confirmed) state.recoveryCopies![id]!.copyId = copyId;
+}
+
+interface CopyContext {
+	drive: GoogleDriveClient;
+	state: SyncState;
+	local: ReturnType<typeof localFiles>;
+	transfer: ReturnType<typeof transfers>;
+	saveRecovery: (remote: Conflict['remote'], path: string) => Promise<string>;
+	verifyTarget?: (path?: string) => Promise<void>;
+	result: SyncResult;
+}
+
+export async function syncConflict(action: Conflict, context: CopyContext) {
+	const { drive, state, local, transfer, saveRecovery, verifyTarget, result } = context;
+	const { local: file, remote } = action;
+	const effect = conflictEffect(action);
+	if (effect.mode === 'receive') {
+		const path = await saveRecovery(remote, effect.path);
+		result.downloads++;
+		result.conflicts.push(path);
+		return;
+	}
+	if (effect.mode === 'config' || file.isConfig) throw new Error('Configuration conflict. Review both copies before syncing.');
+	const { path } = effect;
+	const reservations = state.recoveryCopies;
+	const reservation = reservations?.[remote.id];
+	if (!reservations || !reservation || reservation.path !== path) throw new Error('Conflict copy destination changed.');
+	if (effect.mode === 'saved') {
+		if (verifyTarget) await local.verify(file.path);
+	} else {
+		if (state.base[path]) throw new Error('Conflict copy exists: ' + path);
+		const { content, hash, mtime } = effect.reuse
+			? { content: await local.readLocalBinary(effect.reuse, false), hash: remote.md5, mtime: Date.parse(remote.modifiedTime) || Date.now() }
+			: await transfer.fetchFile(remote);
+		if (effect.reuse && md5(content) !== hash) throw new Error('Recovery copy changed. Preview again.');
+		result.downloads += effect.downloads;
+		if (verifyTarget) {
+			await verifyTarget(path);
+			await local.verify(file.path);
+		}
+		const stat = effect.mode === 'move' ? await local.moveRecovery(effect.reuse, path)
+			: effect.reuse ? { mtime, size: content.byteLength }
+				: await local.writeLocalBinary(path, content, mtime, false, true);
+		result.moves += effect.moves;
+		result.movedItems += effect.moves;
+		if (effect.reuse !== path) result.conflicts.push(path);
+		const copy = await transfer.create(path, content, stat, hash);
+		reservation.md5 = hash;
+		reservation.copyId = copy.id;
+		result.uploads++;
+	}
+	// 副本上传期间两端都可能被编辑。确认副本后才允许更新原件。
+	const copy = reservation.copyId && state.remoteNodes[reservation.copyId];
+	if (!copy || copy.id === remote.id || copy.md5 !== reservation.md5) throw new Error('Cannot verify conflict copy.');
+	await drive.requireUnchanged(copy);
+	if (md5(await local.readLocalBinary(path, false)) !== reservation.md5) throw new Error('Conflict copy changed. Preview again.');
+	await transfer.upload(file, remote.id);
+	result.uploads++;
+	delete reservations[remote.id];
+}

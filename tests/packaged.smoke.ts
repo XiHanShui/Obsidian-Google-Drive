@@ -1576,20 +1576,45 @@ it('closes a single deletion preview without a write and keeps the next focus sy
 	stop();
 });
 
-it('retries just one interrupted download after reload while the other note and private draft stay local', async () => {
-	const { load, select, requests, adapter, tree, driveIO, messages } = host({ 'draft.md': 'private' });
+it('retries just one interrupted download after reload, keeping edits, drafts and deletions despite Drive renames', async () => {
+	const source = upgrade(true);
+	source.settings.syncOnStartup = false;
+	source.drive.allowUpload = true;
+	const close = await source.load();
+	await source.adapter.write('note.md', 'def');
+	await source.select('Sync vault with Google Drive');
+	close();
+
+	const { load, select, requests, adapter, tree, driveIO, messages } = host({
+		'draft.md': 'private', 'same.md': 'abc', 'both.md': 'mine',
+	});
 	const missing = { ...note, id: 'other', name: 'other.md' };
-	tree.items.push(note, missing);
+	const removed = { ...note, id: 'removed', name: 'removed.md' };
+	const folder = { id: 'box', name: 'Box', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' };
+	tree.media = source.writes;
+	tree.items.push({ ...note, md5Checksum: '4ed9407630eb1000c0f6b63842defa7d' }, missing, removed, folder,
+		{ ...note, id: 'same', name: 'same.md' }, { ...note, id: 'both', name: 'both.md' });
 	tree.interrupt = missing.id;
 	const stop = await load();
 	await select('sync-now');
 	await select('Receive only');
 	await select('Confirm downloads');
 	expect(messages.at(-1)).toMatch(/1 failed/);
-	expect(await adapter.read('note.md')).toBe('abc');
+	expect(await adapter.read('note.md')).toBe('def');
+	expect(requests).not.toContain('/drive/v3/files/same?alt=media');
+	expect(await adapter.read('removed.md')).toBe('abc');
+	expect(await adapter.exists('Box')).toBe(true);
+	const copies = (await adapter.list('GDrive recovery')).files;
+	expect(copies).toHaveLength(1);
+	expect(await adapter.read(copies[0]!)).toBe('abc');
 	expect(await adapter.exists('other.md')).toBe(false);
 	stop();
 
+	await adapter.remove('removed.md');
+	await adapter.rmdir('Box');
+	removed.name = 'renamed.md';
+	folder.name = 'Moved';
+	tree.items.push({ ...note, id: 'child', name: 'child.md', parents: ['box'] });
 	tree.interrupt = '';
 	requests.length = 0;
 	const unload = await load();
@@ -1604,6 +1629,11 @@ it('retries just one interrupted download after reload while the other note and 
 	expect(await adapter.read('other.md')).toBe('abc');
 	expect(await adapter.read('note.md')).toBe('offline edit');
 	expect(await adapter.read('draft.md')).toBe('private');
+	expect(await adapter.read('both.md')).toBe('mine');
+	expect((await adapter.list('GDrive recovery')).files).toEqual(copies);
+	expect(await adapter.exists('renamed.md')).toBe(false);
+	expect(await adapter.exists('Moved')).toBe(false);
+	expect(await source.adapter.read('note.md')).toBe('def');
 	expect(driveIO.every(io => io.method === 'GET')).toBe(true);
 	unload();
 });

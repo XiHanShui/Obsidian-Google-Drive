@@ -2,6 +2,7 @@ import type { GoogleAuthManager } from '../drive/auth';
 import { type ConfigChoices, compareConfig, resolveConfig } from './config-conflicts';
 import type { SyncPlan, SyncState } from '../types';
 import { prepareSync, verifyReviewRoot, type Prepared, type SyncContext } from './prepare';
+import { applyReceiptChoice } from './receive-only';
 import { requireRoot, ROOT_ERROR, SyncCheckError } from './remote';
 
 export type Tool = { kind: 'health'; mode: 'quick' | 'deep' } | { kind: 'view' | 'recover' | 'open'; path: string };
@@ -164,19 +165,7 @@ export async function approvedSync(request: SyncExecutorOptions) {
 		} else if (decision === 'create') {
 			throw new Error('The sync target changed. Preview again.');
 		}
-		if (decision === 'receive') {
-			if (!current.receivePlan) throw new Error('Preview downloads again.');
-			state.pendingMerge = true;
-			checkpoint.dirty = true;
-			state.receiptPaths = [...new Set([
-				...(state.receiptPaths ?? []), ...Object.keys(current.snapshot.files), ...Object.keys(current.snapshot.folders),
-			])].filter(path => !state.base[path]);
-			current.plan = current.receivePlan;
-		} else if (state.pendingMerge) {
-			delete state.pendingMerge;
-			delete state.receiptPaths;
-			checkpoint.dirty = true;
-		}
+		applyReceiptChoice(current, decision === 'receive');
 		if (typeof decision === 'object') current.plan = resolveConfig(current.plan, decision.config);
 		return current;
 	}

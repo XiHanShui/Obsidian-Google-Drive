@@ -40,7 +40,7 @@ function setup(local: Record<string, string> = {}, cloud: Record<string, string>
 		listChildren: vi.fn(async (_parent?: string) => Object.entries(cloud).map(([n, v]) => node(n, v))),
 		listSubtree: vi.fn(async () => Object.fromEntries(Object.entries(cloud).map(([n, v]) => [n, node(n, v)]))),
 		downloadFile: vi.fn(async (id: string) => bytes(cloud[id]!)),
-		requireUnchanged: vi.fn(async () => undefined),
+		requireUnchanged: vi.fn(async (_expected: RemoteNode): Promise<void> => {}),
 		uploadFile: vi.fn(async (name: string, _parent: string, data: ArrayBuffer) => write(name, data)),
 		updateFile: vi.fn(async (id: string, data: ArrayBuffer) => write(id, data)),
 		trashFile: vi.fn(),
@@ -304,6 +304,26 @@ it('reports completed transfers when the last conflict write fails and retries o
 	expect(drive.uploadFile).toHaveBeenCalledOnce();
 	expect(drive.downloadFile).toHaveBeenCalledOnce();
 	expect(cloud['a.md']).toBe('mine');
+});
+
+it.each(['local', 'Drive'])('keeps the Drive original when the %s conflict copy changes during upload', async side => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	const upload = drive.uploadFile.getMockImplementation()!;
+	drive.uploadFile.mockImplementationOnce(async (name, parent, content) => {
+		const uploaded = await upload(name, parent, content);
+		if (side === 'local') await adapter.write(name, 'edited');
+		else cloud[name] = 'edited';
+		return uploaded;
+	});
+	drive.requireUnchanged.mockImplementation(async expected => {
+		if (md5String(cloud[expected.name]!) !== expected.md5) throw new Error('Drive file changed');
+	});
+	const result = await run();
+	const copy = result.conflicts[0]!;
+	expect(result).toMatchObject({ status: 'partial', uploads: 1, downloads: 1, errors: ['a.md'] });
+	expect(await adapter.read(copy)).toBe(side === 'local' ? 'edited' : 'theirs');
+	expect(await adapter.read('a.md')).toBe('mine');
+	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: side === 'Drive' ? 'edited' : 'theirs' });
 });
 
 it('retains a verified local conflict copy across a failed first upload without duplicating it', async () => {
@@ -649,6 +669,26 @@ it('rechecks both sides after an interrupted conflict upload without creating an
 	expect(drive.uploadFile).toHaveBeenCalledOnce();
 	expect(drive.downloadFile).toHaveBeenCalledOnce();
 	expect(cloud).toEqual({ 'a.md': 'my edit', [copy]: 'Drive edit' });
+});
+
+it('keeps a verified conflict copy when a retry pauses before updating the original', async () => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	const upload = drive.uploadFile.getMockImplementation()!;
+	drive.uploadFile.mockImplementationOnce(async (name, parent, content) => {
+		await upload(name, parent, content);
+		throw new Error('Lost response');
+	});
+	const first = await run();
+	const copy = first.conflicts[0]!;
+	let pause = false;
+	const paused = await run({
+		onProgress: progress => { if (progress.phase === 'executing') pause = true; },
+		pauseRequested: () => pause,
+	});
+	expect(paused).toMatchObject({ status: 'paused', uploads: 0, downloads: 0 });
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ store })).toMatchObject({ status: 'ok', uploads: 1, downloads: 0, conflicts: [] });
+	expect(cloud).toEqual({ 'a.md': 'mine', [copy]: 'theirs' });
 });
 
 it('retains the previous checkpoint and completed transfers when saving the index is interrupted', async () => {
