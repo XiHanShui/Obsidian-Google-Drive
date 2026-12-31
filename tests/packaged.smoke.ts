@@ -1392,8 +1392,7 @@ it.each(['file', 'vault'])('keeps one copy across reloads and repeated original 
 	const [copy] = writes.keys();
 	expect(copy).toMatch(/^note \(conflict .+\)\.md$/);
 	expect(await adapter.read(copy!)).toBe('def');
-	const uploaded = { ...remote, id: 'copy', name: copy! };
-	tree.items.push(uploaded);
+	const uploaded = tree.items.find(item => item.name === copy)!;
 	tree.changes.push({ fileId: uploaded.id, file: uploaded });
 	await sync(start === 'file' ? 'vault' : 'file');
 	expect([...writes]).toEqual([[copy, 'def']]);

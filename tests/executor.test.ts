@@ -30,7 +30,7 @@ import { createInMemoryEnv } from './vault';
 import { DRIVE_FOLDER_MIME, type GoogleDriveClient } from '../src/drive/client';
 import { SyncStore } from '../src/state/sync-store';
 import { runSync } from '../src/sync/executor';
-import { DEFAULT_SETTINGS, type SyncState } from '../src/types';
+import { DEFAULT_SETTINGS, type RemoteNode, type SyncState } from '../src/types';
 import { md5String } from '../src/utils/md5';
 
 describe('runSync executor', () => {
@@ -438,6 +438,7 @@ describe('runSync executor', () => {
 		});
 
 		const remoteBuf = new TextEncoder().encode('remote-edit').buffer;
+		let copy: RemoteNode | undefined;
 		const drive = {
 			requireUnchanged: vi.fn(async () => undefined),
 			verifyFolderExists: vi.fn(async () => true),
@@ -460,8 +461,8 @@ describe('runSync executor', () => {
 				],
 			})),
 			downloadFile: vi.fn(async () => remoteBuf),
-			listChildren: vi.fn(async () => []),
-			uploadFile: vi.fn(async (name: string) => ({
+			listChildren: vi.fn(async () => copy ? [copy] : []),
+			uploadFile: vi.fn(async (name: string) => (copy = {
 				id: 'conflict-id',
 				name,
 				parentId: 'root-id',

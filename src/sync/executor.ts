@@ -11,7 +11,7 @@ import { prepareLocalWrites } from './receive-only';
 import { requireRoot } from './remote';
 import { rememberFile, transfers } from './transfers';
 import { saveRecoveryCopy } from './recovery';
-import { syncConflict } from './conflict-copies';
+import { restoreInterruptedMoves, syncConflict } from './conflict-copies';
 
 export async function runSync(options: SyncExecutorOptions): Promise<SyncResult> {
 	const started = Date.now();
@@ -187,7 +187,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		// 不同目录的同名文件可能同时恢复到同一个本地目录。
 		state.pendingMerge ? 1 : 2,
 		(act) => attempt(act, () => syncConflict(act, {
-			drive, state, local, transfer, verifyTarget: prepared.targetFile?.verifyTarget, result,
+			drive, state, local, transfer, result,
 			saveRecovery: (file, path) => saveRecoveryCopy(app, drive, file, check, path),
 		})),
 	);
@@ -206,6 +206,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			}),
 	);
 
+	if (signal?.aborted) await restoreInterruptedMoves(state, actions, store);
 	// 前置操作失败时，不能按预计会成功的移动结果回收源目录。
 	check();
 	if (deletes && !result.errors.length) {

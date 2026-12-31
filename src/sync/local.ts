@@ -96,13 +96,15 @@ export function localFiles(
 		return adapter.readBinary(path);
 	};
 
-	const moveRecovery = async (from: string, path: string) => {
+	const moveRecovery = async (from: string, path: string, hash: string) => {
 		const file = vault.getFileByPath(from);
 		if (!file || await adapter.exists(path)) throw new Error('Recovery path changed. Preview again.');
+		const content = await vault.readBinary(file);
+		if (md5(content) !== hash) throw new Error('Recovery copy changed. Preview again.');
 		check();
 		// 只移动已核对的副本，不改写其他笔记的链接。
 		await vault.rename(file, path);
-		return file.stat;
+		return { stat: file.stat, content };
 	};
 
 	const trashLocalPath = async (path: string, isConfig: boolean): Promise<void> => {

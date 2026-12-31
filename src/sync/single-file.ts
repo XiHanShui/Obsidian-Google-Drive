@@ -1,8 +1,8 @@
-import { verifyCopyDestination } from './conflict-copies';
 import { buildRemoteSnapshot, sameRemote } from '../drive/tree';
 import type { LocalSnapshot, SyncState } from '../types';
 import { md5 } from '../utils/md5';
 import { isConfigPath, parentPathOf, syncFilter } from '../utils/path';
+import { refreshRecoveryEvidence } from './conflict-copies';
 import { reserveCopies } from './effects';
 import { buildSyncPlan } from './planner';
 import type { SyncContext } from './prepare';
@@ -30,7 +30,9 @@ export async function prepareFile(options: SyncContext, state: SyncState, path: 
 		throw new Error('Cannot verify the Drive version. Preview vault sync to review it.');
 	const selected = Object.fromEntries(nodes.map(node => [node.id, node]));
 	const remote = buildRemoteSnapshot(state.rootFolderId, selected, () => true);
-	state.remoteNodes = { ...state.remoteNodes, ...selected };
+	const previous = state.remoteNodes;
+	state.remoteNodes = { ...previous, ...selected };
+	refreshRecoveryEvidence(state, previous);
 	const base = state.base[path] ? { [path]: state.base[path] } : {};
 	// 祖先仅用于定位写入目标，不参与目录增删规划。
 	const plan = buildSyncPlan(snapshot, base, { files: remote.snapshot.files, folders: {} }, {
@@ -53,14 +55,13 @@ export async function prepareFile(options: SyncContext, state: SyncState, path: 
 		},
 	}) : undefined;
 	if (sibling) state.remoteNodes[sibling.remote.id] = sibling.remote;
-	const verifyTarget = async (copyPath?: string) => {
+	const verifyTarget = async () => {
 		const current = await lookupTargetFile(options, state, path, true);
-		if (copyPath) verifyCopyDestination(current.siblings, copyPath);
-		if (sibling) verifyCopyDestination(current.siblings, sibling.path, sibling.remote);
 		if (current.nodes.length !== nodes.length || nodes.some((node, i) => {
 			const actual = current.nodes[i]!;
 			return !sameRemote(node, actual) || node.version !== actual.version || node.size !== actual.size;
 		})) throw new Error('Drive path or version changed. Preview vault sync again.');
+		return current.siblings;
 	};
 	const checkpoint = { token: state.changesPageToken, verified: true, dirty: false, folderName: state.target!.folderName };
 	const targetFile = { nodes: sibling ? [...nodes, sibling.remote] : nodes, sibling, verifyTarget };

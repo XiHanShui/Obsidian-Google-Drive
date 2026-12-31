@@ -1,4 +1,5 @@
 import type { Vault } from 'obsidian';
+import type { SyncStore } from '../state/sync-store';
 import type { GoogleDriveClient } from '../drive/client';
 import { sameRemote } from '../drive/tree';
 import type { RemoteNode, RemoteSnapshot, SyncAction, SyncPlan, SyncResult, SyncState } from '../types';
@@ -42,7 +43,6 @@ export async function reserveRecoveryCopies(plan: SyncPlan, vault: Vault, date: 
 export function refreshRecoveryEvidence(state: SyncState, previous: SyncState['remoteNodes']) {
 	if (!state.recoveryCopies || previous === state.remoteNodes) return;
 	for (const [id, saved] of Object.entries(state.recoveryCopies)) {
-		if (saved.copyId || parentPathOf(saved.path) !== RECOVERY_DIR) continue;
 		const before = previous[id];
 		const after = state.remoteNodes[id];
 		// 版本号只存在于节点快照。失效时保留原件 ID，避免只接收重试重建已删除的原件。
@@ -158,13 +158,28 @@ export async function checkpointCopies(state: SyncState, actions: SyncAction[], 
 	for (const [id, copyId] of confirmed) state.recoveryCopies![id]!.copyId = copyId;
 }
 
+// 卸载跳过最终保存时，只在原检查点上还原未完成的移动，不提交其他进行中的结果。
+export async function restoreInterruptedMoves(state: SyncState, actions: SyncAction[], store: SyncStore) {
+	let checkpoint: SyncState | undefined;
+	for (const action of actions) {
+		if (action.kind !== 'conflict') continue;
+		const effect = conflictEffect(action);
+		const id = action.remote.id;
+		if (effect.mode !== 'move' || state.recoveryCopies?.[id]?.path !== effect.reuse) continue;
+		checkpoint ??= await store.load();
+		const saved = checkpoint.recoveryCopies?.[id];
+		if (checkpoint.revision !== state.revision || saved?.path !== effect.path) return;
+		saved.path = effect.reuse;
+	}
+	if (checkpoint) await store.save(checkpoint);
+}
+
 interface CopyContext {
 	drive: GoogleDriveClient;
 	state: SyncState;
 	local: ReturnType<typeof localFiles>;
 	transfer: ReturnType<typeof transfers>;
 	saveRecovery: (remote: Conflict['remote'], path: string) => Promise<string>;
-	verifyTarget?: (path?: string) => Promise<void>;
 	result: SyncResult;
 }
 
@@ -176,7 +191,7 @@ export function verifyCopyDestination(siblings: RemoteNode[], path: string, expe
 }
 
 export async function syncConflict(action: Conflict, context: CopyContext) {
-	const { drive, state, local, transfer, saveRecovery, verifyTarget, result } = context;
+	const { drive, state, local, transfer, saveRecovery, result } = context;
 	const { local: file, remote } = action;
 	const effect = conflictEffect(action);
 	if (effect.mode === 'receive') {
@@ -192,29 +207,32 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 	const expected = effect.mode === 'move' ? effect.reuse : path;
 	if (!reservations || !reservation || reservation.path !== expected) throw new Error('Conflict copy destination changed.');
 	if (effect.mode === 'saved') {
-		if (verifyTarget) await local.verify(file.path);
+		await local.verify(file.path);
 	} else {
 		if (state.base[path]) throw new Error('Conflict copy exists: ' + path);
-		const { content, hash, mtime } = effect.reuse
-			? { content: await local.readLocalBinary(effect.reuse, false), hash: remote.md5, mtime: Date.parse(remote.modifiedTime) || Date.now() }
-			: await transfer.fetchFile(remote);
-		if (effect.reuse && md5(content) !== hash) throw new Error('Recovery copy changed. Preview again.');
+		const download = effect.reuse ? undefined : await transfer.fetchFile(remote);
 		result.downloads += effect.downloads;
-		if (verifyTarget) await verifyTarget(path);
-		else verifyCopyDestination(await drive.listChildren(remote.parentId), path);
+		await transfer.verifyDestination(remote.parentId, path);
 		await local.verify(file.path);
-		let stat = { mtime, size: content.byteLength };
+		let content: ArrayBuffer;
+		let stat: { mtime: number; size: number };
+		const hash = download?.hash ?? remote.md5;
 		if (effect.mode === 'move') {
 			try {
-				stat = await local.moveRecovery(effect.reuse, path);
+				({ stat, content } = await local.moveRecovery(effect.reuse, path, hash));
 				reservation.path = path;
 			} catch (error) {
 				// 重命名可能已经生效，重试时仍须重新验证目标文件。
 				if (!await local.exists(effect.reuse)) reservation.path = path;
 				throw error;
 			}
-		} else if (!effect.reuse) {
-			stat = await local.writeLocalBinary(path, content, mtime, false, true);
+		} else if (download) {
+			content = download.content;
+			stat = await local.writeLocalBinary(path, content, download.mtime, false, true);
+		} else {
+			content = await local.readLocalBinary(path, false);
+			if (md5(content) !== hash) throw new Error('Recovery copy changed. Preview again.');
+			stat = { mtime: Date.parse(remote.modifiedTime) || Date.now(), size: content.byteLength };
 		}
 		result.moves += effect.moves;
 		result.movedItems += effect.moves;
@@ -229,9 +247,8 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 	if (!copy || copy.id === remote.id || copy.md5 !== reservation.md5) throw new Error('Cannot verify conflict copy.');
 	await drive.requireUnchanged(copy);
 	await transfer.upload(file, remote.id, {
-		async verifyCopy() {
-			if (!verifyTarget && effect.mode === 'saved')
-				verifyCopyDestination(await drive.listChildren(remote.parentId), path, copy);
+		async verifyCopy(siblings) {
+			verifyCopyDestination(siblings ?? await drive.listChildren(remote.parentId), path, copy);
 			if (md5(await local.readLocalBinary(path, false)) !== reservation.md5)
 				throw new Error('Conflict copy changed. Preview again.');
 		},

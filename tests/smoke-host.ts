@@ -210,8 +210,9 @@ function host(files: Record<string, string> = {}) {
 								remote, { id: 'empty', name: 'Empty', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' },
 							] });
 						}
-						return ok({ files: remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents") ? [remote]
-							: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
+						if (remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents"))
+							return ok({ files: uploadedCopy ? [remote, uploadedCopy] : [remote] });
+						return ok({ files: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
 					case '/drive/v3/files/copy': return ok(uploadedCopy ?? { id: 'copy', name: 'Demo', mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/folder': return ok({ id: 'folder', name: drive.folderName, mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/note':
@@ -240,7 +241,10 @@ function host(files: Record<string, string> = {}) {
 				writes.set(name, content);
 				const uploaded = { ...remote, id: metadata.id ?? remote.id, name, size: String(content.length),
 					md5Checksum: createHash('md5').update(content).digest('hex') };
-				if (metadata.id === 'copy') uploadedCopy = uploaded;
+				if (metadata.id === 'copy') {
+					uploadedCopy = uploaded;
+					if (tree.items.length) tree.items.push(uploaded);
+				}
 				return ok(uploaded);
 			}
 			unexpected.push(method + ' ' + pathname);

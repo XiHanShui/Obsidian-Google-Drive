@@ -31,7 +31,7 @@ export function transfers(
 	local: ReturnType<typeof localFiles>,
 	ensureFolder: (path: string) => Promise<string>,
 	check: () => void,
-	verifyTarget?: (copyPath?: string) => Promise<void>,
+	verifyTarget?: () => Promise<RemoteNode[]>,
 ) {
 	async function fetchFile(remote: RemoteFileEntry) {
 		check();
@@ -53,11 +53,11 @@ export function transfers(
 
 	async function upload(
 		file: LocalFileEntry, id?: string,
-		{ verifyRoot, verifyCopy }: { verifyRoot?: boolean; verifyCopy?: () => Promise<void> } = {},
+		{ verifyRoot, verifyCopy }: { verifyRoot?: boolean; verifyCopy?: (siblings?: RemoteNode[]) => Promise<void> } = {},
 	) {
 		const { path, isConfig, mtime } = file;
 		const parent = id ? '' : await ensureFolder(parentPathOf(path));
-		if (verifyTarget) await verifyTarget();
+		const siblings = await verifyTarget?.();
 		if (id && !verifyTarget) {
 			const expected = state.remoteNodes[id];
 			if (!expected) throw new Error('Missing Drive metadata.');
@@ -66,7 +66,7 @@ export function transfers(
 			} else await drive.requireUnchanged(expected);
 			if (isConfig) await local.verify(path);
 		}
-		if (verifyCopy) await verifyCopy();
+		if (verifyCopy) await verifyCopy(siblings);
 		const content = await local.readLocalBinary(path, isConfig);
 		if (md5(content) !== file.md5) throw new Error('Local content changed: ' + path);
 		check();
@@ -78,10 +78,13 @@ export function transfers(
 		state.remoteNodes[node.id] = node;
 	}
 
+	async function verifyDestination(parent: string, path: string) {
+		verifyCopyDestination(await (verifyTarget ? verifyTarget() : drive.listChildren(parent)), path);
+	}
+
 	async function create(path: string, content: ArrayBuffer, stat: { mtime: number; size: number }, hash: string) {
 		const parent = await ensureFolder(parentPathOf(path));
-		if (verifyTarget) await verifyTarget(path);
-		else verifyCopyDestination(await drive.listChildren(parent), path);
+		await verifyDestination(parent, path);
 		check();
 		const node = await drive.uploadFile(baseNameOf(path), parent, content, inferMimeType(path), stat.mtime);
 		rememberFile(state, path, node, { ...stat, md5: hash });
@@ -89,5 +92,5 @@ export function transfers(
 		return node;
 	}
 
-	return { download, upload, fetchFile, create };
+	return { download, upload, fetchFile, create, verifyDestination };
 }
