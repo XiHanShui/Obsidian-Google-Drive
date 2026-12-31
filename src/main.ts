@@ -16,20 +16,10 @@ import { DriveSetupModal } from './ui/setup-modal';
 import { GDriveSettingTab } from './ui/settings-tab';
 import { reviewSync } from './ui/review-modal';
 import { registerTools, showTool, type Tool } from './ui/file-tools';
-import { normalizeVaultPath, RECOVERY_DIR } from './utils/path';
+import { normalizeVaultPath } from './utils/path';
 import { AutomaticSyncModal, confirmRecovery, pauseLabel } from './ui/pause-modal';
 import { SyncScheduler } from './sync/scheduler';
-
-function receipt(result: SyncResult) {
-	const { uploads, downloads, folderCreates, folderRemovals, deletes, movedItems } = result;
-	let text = `↑${uploads} ↓${downloads}`;
-	if (movedItems) text += ` · ${movedItems} item${movedItems === 1 ? '' : 's'} moved`;
-	if (folderCreates) text += ` · ${folderCreates} folder${folderCreates === 1 ? '' : 's'} created`;
-	const files = deletes - folderRemovals;
-	if (files) text += ` · ${files} file${files === 1 ? '' : 's'} trashed`;
-	if (folderRemovals) text += ` · ${folderRemovals} folder${folderRemovals === 1 ? '' : 's'} removed`;
-	return text;
-}
+import { failureAdvice, failureSummary, receipt, savedCopies } from './ui/receipt';
 
 export default class GDriveVaultSyncPlugin extends Plugin {
 	settings: PluginSettings = { ...DEFAULT_SETTINGS };
@@ -82,6 +72,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		await this.loadSettings();
 
 		this.store = new SyncStore(this.app.vault.adapter, this.app.vault.configDir, this.manifest.id);
+		await this.store.loadFailure();
+		if (this.disposed) return;
 		this.auth = new GoogleAuthManager(
 			() => this.settings,
 			async (refreshToken) => {
@@ -297,16 +289,20 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		let closedPreview = false;
 		this.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
 
-		const progressNotice = opts.manual ? new Notice(inspecting ? 'Checking Google Drive…' : 'Syncing with Google Drive...', 0) : null;
+		let progressNotice = opts.manual ? new Notice(inspecting ? 'Checking Google Drive…' : 'Syncing with Google Drive...', 0) : null;
 
+		const hideProgress = () => {
+			progressNotice?.hide();
+			progressNotice = null;
+		};
+		signal.addEventListener('abort', hideProgress, { once: true });
 		const handleProgress = (p: SyncProgress) => {
-			if (p.phase === 'executing' && p.total > 0) {
-				const label = `GDrive: Syncing (${p.completed}/${p.total})`;
-				this.setStatus(label, 'syncing');
-				progressNotice?.setMessage(`${label}${p.detail ? ` — ${p.detail}` : ''}`);
-			} else if (p.detail) {
-				this.setStatus(`GDrive: ${p.detail}`, 'syncing');
-			}
+			if (signal.aborted) return;
+			const label = p.phase === 'executing'
+				? `Transferring changes (${p.completed}/${p.total})` : p.detail;
+			if (!label) return;
+			this.setStatus('Drive: ' + label, 'syncing');
+			progressNotice?.setMessage(label);
 		};
 
 		try {
@@ -344,13 +340,15 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 					signal.throwIfAborted();
 					if (await this.auth.getAccountId(true) !== accountId) throw new Error('Google account changed. Review again.');
 				}
-				await showTool(context, opts.tool);
+				const check = await showTool(context, opts.tool);
 				signal.throwIfAborted();
-				this.setStatus('Drive: Idle', 'idle');
+				if (check === 'incomplete') this.setStatus('Drive: Check incomplete', 'error');
+				else this.setStatus('Drive: Idle', 'idle');
 				return null;
 			}
 			const result = await runSync({
 				...context, dirtyPaths, loaded,
+				reviewChanges: () => this.scheduler?.reviewChanges() ?? null,
 				allowInitial: opts.manual && !opts.resumeAutomatic,
 				resumeAutomatic: opts.resumeAutomatic,
 				pauseRequested: () => !paused && !!this.settings.automaticPause,
@@ -361,11 +359,14 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				forceFullScan: opts.forceFullScan,
 				onProgress: handleProgress,
 				review: async (data) => {
-					progressNotice?.hide();
+					hideProgress();
 					this.setStatus('Drive: Review', 'idle');
 					const decision = await reviewSync(this, data, signal, context.settings, opts.resumeAutomatic);
 					closedPreview = !decision;
-					if (decision && await this.auth.getAccountId(true) !== accountId)
+					if (!decision || signal.aborted) return false;
+					progressNotice = new Notice('Verifying approved changes…', 0);
+					this.setStatus('Drive: Verifying…', 'syncing');
+					if (await this.auth.getAccountId(true) !== accountId)
 						throw new Error('Google account changed. Preview again.');
 					return decision;
 				},
@@ -379,11 +380,23 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				this.scheduler?.refresh();
 				new Notice('Automatic sync resumed.');
 			}
+			if (result.errors.length) {
+				const message = failureSummary(result, this.settings);
+				await this.store.saveFailure(message);
+				if (signal.aborted) return null;
+				this.settingsTab.redrawIfOpen();
+				const review = result.configConflicts?.[0];
+				this.setStatus('Drive: ' + result.errors.length + ' failed' + (review ? ' · Review ' + preference(review) : ''), 'error');
+				if (opts.manual) new Notice(message, 10000);
+				return result;
+			}
+			if (!opts.onlyFile && result.status === 'ok') await this.store.saveFailure();
+			if (signal.aborted) return null;
 			if (opts.manual) this.settingsTab.redrawIfOpen();
 			if (result.pendingMerge) {
 				this.setStatus('Drive: Review required', 'idle');
-				if (opts.manual) new Notice(`${receipt(result)} · ${result.skipped} skipped · ${result.errors.length} failed. ` +
-					(result.conflicts.length ? `Open “${RECOVERY_DIR}” in the file explorer to inspect Drive copies. ` : '') +
+				if (opts.manual) new Notice(`${receipt(result)} · ${result.skipped} skipped. ` +
+					savedCopies(result, this.settings) +
 					'Automatic sync paused. Select Sync now to retry downloads, view copies or review two-way sync.', 10000);
 				return result;
 			}
@@ -391,9 +404,6 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				this.setStatus('Drive: Idle', 'idle');
 				const copy = result.conflicts[0];
 				new Notice('File synced · ' + opts.onlyFile + (copy ? ' · Drive version saved as ' + copy : ''));
-			} else if (opts.onlyFile && result.status === 'partial') {
-				this.setStatus('Drive: File sync incomplete', 'error');
-				new Notice('Could not finish syncing ' + opts.onlyFile + '. Check access and preview vault sync.');
 			} else this.handleSyncResult(result, opts.manual);
 			return result;
 		} catch (err) {
@@ -401,21 +411,25 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				if (!this.disposed) this.setStatus('GDrive: Cancelled', 'idle');
 				return null;
 			}
-			const message = fileTool
-				? 'Unable to verify or open this copy. Check access and preview vault sync to review the account and file path.'
-				: err instanceof Error ? err.message : String(err);
-			this.store.log('error', `Sync failed: ${message}`);
-			this.setStatus('GDrive: Sync error', 'error');
+			const expired = err instanceof AuthError && err.isFatal;
+			const message = failureAdvice(err, expired, !!fileTool);
+			const summary = (opts.tool ? 'Drive action failed. ' : 'Sync failed. ') + message;
+			if (opts.tool) this.store.log('error', summary);
+			else await this.store.saveFailure(summary);
+			if (signal.aborted) return null;
+			this.settingsTab.redrawIfOpen();
+			this.setStatus(opts.tool ? 'Drive: Check failed' : 'GDrive: Sync error', 'error');
 
-			if (err instanceof AuthError && err.isFatal) {
+			if (expired) {
 				if (opts.manual) this.openSetup();
 				else new Notice('Google Drive sign-in expired. Select sync to reconnect.', 8000);
 			} else if (opts.manual) {
-				new Notice(`Google Drive sync failed: ${message}`, 6000);
+				new Notice(summary, 6000);
 			}
 			return null;
 		} finally {
-			progressNotice?.hide();
+			signal.removeEventListener('abort', hideProgress);
+			hideProgress();
 			this.active = undefined;
 			if (!this.disposed) this.scheduler?.finish(!signal.aborted, closedPreview);
 		}
@@ -429,7 +443,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 		if (result.status === 'paused') {
 			this.setStatus('Drive: Paused', 'idle');
-			new Notice(receipt(result) + ' · Progress saved. Review remaining changes before resuming.');
+			new Notice(receipt(result) + ' · ' + savedCopies(result, this.settings) + 'Progress saved. Review remaining changes before resuming.');
 			return;
 		}
 
@@ -442,7 +456,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		if (result.conflicts.length > 0 && result.status !== 'partial') {
 			this.setStatus(`GDrive: ${result.conflicts.length} conflict(s)`, 'conflict');
 			new Notice(
-				`Sync completed with ${result.conflicts.length} conflict copy(s) saved. ${receipt(result)}. Check your vault or sync log.`,
+				`Sync completed · ${receipt(result)}. ${savedCopies(result, this.settings)}`,
 				8000,
 			);
 			return;
@@ -450,20 +464,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 		if (result.configConflicts?.length) {
 			const paths = result.configConflicts.map(preference);
-			const failed = result.errors.length ? ' · ' + result.errors.length + ' failed' : '';
-			this.setStatus('Drive: Review ' + paths[0] + failed, failed ? 'error' : 'conflict');
-			if (manual) new Notice(receipt(result) + failed + ' · Review ' + paths.join(', ') + ' in Preview sync.', 10000);
-			return;
-		}
-
-		if (result.status === 'partial') {
-			this.setStatus(`GDrive: ${result.errors.length} error(s)`, 'error');
-			if (manual) {
-				new Notice(
-					`${receipt(result)} · ${result.errors.length} failed. Checkpoint was kept for safe retry.`,
-					6000,
-				);
-			}
+			this.setStatus('Drive: Review ' + paths[0], 'conflict');
+			if (manual) new Notice(receipt(result) + ' · ' + savedCopies(result, this.settings) + 'Review ' + paths.join(', ') + ' in Preview sync.', 10000);
 			return;
 		}
 

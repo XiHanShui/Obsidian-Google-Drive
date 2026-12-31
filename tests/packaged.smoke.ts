@@ -30,6 +30,8 @@ function host(files: Record<string, string> = {}) {
 	const commandNames = new Map<string, string>();
 	let dismiss: () => void;
 	const messages: string[] = [];
+	const active = new Map<object, string>();
+	const progress: string[] = [];
 	const cursors: string[] = [];
 	const unexpected: string[] = [];
 	const requests: string[] = [];
@@ -40,7 +42,7 @@ function host(files: Record<string, string> = {}) {
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
 	const drive = {
-		badListing: false, failedPath: '', moreChanges: false, allowUpload: false, failUpload: false, tagged: true, byName: [] as string[], empty: false,
+		badListing: false, failedPath: '', moreChanges: false, failUpdate: false, allowUpload: false, failUpload: false, tagged: true, byName: [] as string[], empty: false,
 		folderName: 'Renamed library', created: [] as string[],
 		emptyFolder: false, onDownload: () => {}, inaccessible: false,
 	};
@@ -109,9 +111,20 @@ function host(files: Record<string, string> = {}) {
 		requireApiVersion: () => true,
 		PluginSettingTab: class { containerEl = {}; update() {} },
 		Notice: class {
-			constructor(text: string) { messages.push(text); }
-			hide() {}
-			setMessage() {}
+			constructor(text: string, duration?: number) {
+				messages.push(text);
+				if (duration === 0) {
+					active.set(this, text);
+					progress.push(text);
+				}
+			}
+			hide() { active.delete(this); }
+			setMessage(text: string) {
+				if (active.has(this)) {
+					active.set(this, text);
+					progress.push(text);
+				}
+			}
 		},
 		Modal: class {
 			constructor(public app: App) {}
@@ -209,6 +222,7 @@ function host(files: Record<string, string> = {}) {
 				const metadata = JSON.parse(parts[1]!.split('\r\n')[0]!) as { name?: string; id?: string };
 				const content = parts[2]!.split('\r\n--')[0]!;
 				uploads.push(content);
+				if (drive.failUpdate && method === 'PATCH') return { status: 403, text: 'Bearer fixture raw response' };
 				if (drive.failUpload) return { status: 403, text: 'Insufficient permissions' };
 				const name = metadata.name ?? remote.name;
 				writes.set(name, content);
@@ -243,6 +257,7 @@ function host(files: Record<string, string> = {}) {
 		expect(vi.getTimerCount()).toBe(pause === 'manual' ? 0 : pause || settings.pollIntervalMin ? 1 : 0);
 		return () => {
 			plugin.unload();
+			expect(active.size).toBe(0);
 			expect([commands.size, listeners.size, vi.getTimerCount()]).toEqual([0, 0, 0]);
 			expect(unexpected).toEqual([]);
 		};
@@ -280,7 +295,7 @@ function host(files: Record<string, string> = {}) {
 		await flush();
 		return [...buttons.keys()];
 	}
-	return { driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	return { platform: obsidian.Platform, progress, active, driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 it('cancels setup, receives a note and holds automatic sync across reload until explicit approval', async () => {
@@ -1459,5 +1474,238 @@ it('syncs a selected note past unrelated Drive duplicates without consuming the 
 	await select('Sync this file with Drive');
 	expect(writes.get('note.md')).toBe('edited');
 	expect(messages.join(' ')).toMatch(/preview vault sync/i);
+	stop();
+});
+
+it.each([true, false])('keeps progress visible from approval through transfer and saving on desktop=%s', async desktop => {
+	const { platform, progress, active, drive, load, select } = host();
+	platform.isDesktopApp = desktop;
+	const stop = await load();
+	await select('preview-sync');
+	expect(active.size).toBe(0);
+	await select('Cancel');
+	expect(active.size).toBe(0);
+	await select('preview-sync');
+	await select('Merge both sides');
+	progress.length = 0;
+	let transferring = '';
+	drive.onDownload = () => { transferring = [...active.values()].join(); };
+	await select('Confirm merge');
+	expect(transferring).toMatch(/transfer/i);
+	expect(progress.join(' ')).toMatch(/verify.*transfer.*sav/i);
+	expect(active.size).toBe(0);
+	stop();
+});
+
+it('shows a private partial receipt after restart and retries only the pending edit', async () => {
+	const { load, select, settings, adapter, drive, cursors, messages, uploads } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.allowUpload = drive.failUpdate = true;
+	await adapter.write('complete.md', 'private completed content');
+	await adapter.write('note.md', 'private pending content');
+	const stop = await load();
+	await select('sync-now');
+	expect(messages.at(-1)).toMatch(/partial.*↑1.*note\.md.*preview sync/i);
+	expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: 'current', lastSyncAt: 2000 });
+	await select('open-sync-log');
+	expect(messages.join(' ')).not.toMatch(/fixture|raw response|private (pending|completed) content/);
+	stop();
+	messages.length = 0;
+	const unload = await load();
+	await select('open-sync-log');
+	expect(messages.join(' ')).toMatch(/partial.*↑1.*note\.md.*preview sync/i);
+	expect(messages.join(' ')).not.toMatch(/fixture|raw response|private (pending|completed) content/);
+	await select('Close');
+	await adapter.write('note.md', 'later edit');
+	drive.failUpdate = false;
+	await select('preview-sync');
+	await select('Sync now');
+	expect(cursors).toEqual(['current', 'current', 'current']);
+	expect(uploads.filter(content => content === 'private completed content')).toHaveLength(1);
+	expect(uploads.at(-1)).toBe('later edit');
+	unload();
+	messages.length = 0;
+	const done = await load();
+	await select('open-sync-log');
+	expect(messages.join(' ')).not.toMatch(/partial/i);
+	done();
+});
+
+it('keeps authorization responses out of failed checks, notices and the saved log', async () => {
+	const { settings, drive, load, select, messages, adapter, cursor, snapshot } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.failedPath = '/drive/v3/changes';
+	const stop = await load();
+	await select('check-sync-health');
+	expect(messages.at(-1)).toMatch(/drive: check incomplete/i);
+	await select('sync-now');
+	await select('open-sync-log');
+	expect(messages.join(' ')).not.toMatch(/fixture|raw response|synced|up to date/i);
+	stop();
+	messages.length = 0;
+	const unload = await load();
+	await select('open-sync-log');
+	expect(messages.join(' ')).toMatch(/sync failed.*preview sync/i);
+	expect(messages.join(' ')).not.toMatch(/fixture|raw response/i);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	expect(await adapter.read(statePath)).toBe(snapshot);
+	unload();
+});
+
+it('dismisses the transfer notice on unload before an outstanding request returns', async () => {
+	const { select, stop, tree, active, messages } = await removedFiles(1);
+	let finish!: () => void;
+	tree.wait = new Promise<void>(resolve => { finish = resolve; });
+	await select('sync-now');
+	expect([...active.values()].join()).toMatch(/transfer/i);
+	stop();
+	const count = messages.length;
+	finish();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(messages).toHaveLength(count);
+	expect(active.size).toBe(0);
+});
+
+it('bounds and redacts failed paths after a restart and clears the saved summary on request', async () => {
+	const { settings, drive, load, select, messages, adapter } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.allowUpload = drive.failUpload = true;
+	for (let i = 0; i < 10; i++) await adapter.write('item-' + i + '-fixture.md', 'private');
+	const stop = await load();
+	await select('sync-now');
+	stop();
+	messages.length = 0;
+	const unload = await load();
+	await select('open-sync-log');
+	const text = messages.join(' ');
+	expect(text).toMatch(/10 failed.*item-.*preview sync/i);
+	expect(text).not.toMatch(/fixture|private/);
+	expect(text.match(/item-/g)).toHaveLength(3);
+	await select('Clear log');
+	unload();
+	messages.length = 0;
+	const last = await load();
+	await select('open-sync-log');
+	expect(messages).toContain('No sync activity recorded yet.');
+	last();
+});
+
+it('confirms 337 tracked notes without reading unchanged bodies', async () => {
+	const { select, stop, vault, driveIO, adapter, messages } = await trackedNotes();
+	const measure = async (command: string) => {
+		vault.readBinary.mockClear();
+		adapter.readBinary.mockClear();
+		driveIO.length = 0;
+		await select(command);
+		const reads = vault.readBinary.mock.calls.length + adapter.readBinary.mock.calls.filter(([p]) => p.endsWith('.md')).length;
+		return {
+			reads, requests: driveIO.length, sent: driveIO.reduce((n, io) => n + io.sent, 0),
+			received: driveIO.reduce((n, io) => n + io.received, 0),
+		};
+	};
+	const idle = await measure('sync-now');
+	const preview = await measure('preview-sync');
+	const confirm = await measure('Sync now');
+	expect({ idle, preview, confirm }).toEqual({
+		idle: { reads: 0, requests: 1, sent: 0, received: 41 },
+		preview: { reads: 0, requests: 2, sent: 0, received: 129 },
+		confirm: { reads: 0, requests: 3, sent: 0, received: 164 },
+	});
+	expect(messages.at(-1)).toMatch(/up to date/i);
+	stop();
+});
+
+it('rechecks same-stat edits with edit sync off and shows the same operations as a full rescan', async () => {
+	const { select, stop, load, settings, listeners, vault, messages, expand, adapter, uploads } = await trackedNotes(3);
+	stop();
+	settings.autoSync = false;
+	const unload = await load();
+	await select('full-rescan-sync');
+	await select('Sync now');
+	await select('preview-sync');
+	const path = '1.md';
+	const mtime = (await adapter.stat(path))!.mtime;
+	await adapter.writeBinary(path, new TextEncoder().encode('def').buffer, { mtime });
+	listeners.get('modify')!({ path });
+	vault.readBinary.mockClear();
+	messages.length = 0;
+	await select('Sync now');
+	expand();
+	expect(messages.join(' ')).toMatch(/Changes detected during review.*Update on Drive · 1.*1.md/);
+	expect(vault.readBinary.mock.calls.map(([f]) => f.path)).toEqual([path]);
+	expect(uploads).toEqual([]);
+	const effects = messages.slice(messages.indexOf('Update on Drive · 1'));
+	await select('Close preview');
+	messages.length = 0;
+	await select('full-rescan-sync');
+	expand();
+	expect(messages.slice(messages.indexOf('Update on Drive · 1'))).toEqual(effects);
+	await select('Close preview');
+	unload();
+});
+
+it('includes same-stat changes made while tracking was offline on the first review after reload', async () => {
+	const { stop, load, select, messages, adapter, vault } = await trackedNotes(2);
+	stop();
+	const mtime = (await adapter.stat('1.md'))!.mtime;
+	await adapter.writeBinary('1.md', new TextEncoder().encode('def').buffer, { mtime });
+	const unload = await load();
+	await select('sync-now');
+	expect(vault.readBinary).not.toHaveBeenCalled();
+	await select('preview-sync');
+	await select('Sync now');
+	expect(messages.join(' ')).toMatch(/Changes detected during review.*Update on Drive · 1/);
+	await select('Close preview');
+	unload();
+});
+
+it('rechecks the bound folder even when the preview had no transfers', async () => {
+	const { stop, select, drive, messages } = await trackedNotes(1);
+	await select('preview-sync');
+	drive.folderName = 'Other name';
+	await select('Sync now');
+	expect(messages.join(' ')).toMatch(/Changes detected during review.*Drive folder: Other name/);
+	await select('Close preview');
+	stop();
+});
+
+it('rejects an upload approval when only the Drive revision changed', async () => {
+	const { select, stop, adapter, tree, messages } = await trackedNotes(1);
+	await adapter.write('0.md', 'edited');
+	await select('preview-sync');
+	const file = { ...tree.items[0]!, version: '2' };
+	tree.items[0] = file;
+	tree.changes.push({ file, fileId: file.id });
+	await select('Sync now');
+	expect(messages.join(' ')).toMatch(/Changes detected during review.*Update on Drive · 1/);
+	await select('Close preview');
+	stop();
+});
+
+it('rechecks affected local content before approving a deletion even without a modify event', async () => {
+	const { select, stop, adapter, tree, messages, fileManager, vault } = await trackedNotes(3);
+	tree.changes.push({ fileId: 'id1', file: { ...tree.items[1]!, trashed: true } });
+	await select('preview-sync');
+	expect(messages).toContain('Trash on this device · 1 file, 0 folders');
+	const mtime = (await adapter.stat('1.md'))!.mtime;
+	await adapter.writeBinary('1.md', new TextEncoder().encode('def').buffer, { mtime });
+	await select('Sync now');
+	expect(messages.join(' ')).toMatch(/Changes detected during review/);
+	expect(fileManager.trashFile).not.toHaveBeenCalled();
+	expect(vault.readBinary.mock.calls.map(([f]) => f.path)).toEqual(['1.md']);
+	await select('Close preview');
+	stop();
+});
+
+it('includes edits beyond the tracking limit when the queue fills during review', async () => {
+	const { select, stop, paths, adapter, listeners, messages, expand } = await trackedNotes(514);
+	await select('preview-sync');
+	const mtime = (await adapter.stat('513.md'))!.mtime;
+	await adapter.writeBinary('513.md', new TextEncoder().encode('def').buffer, { mtime });
+	for (const path of paths) listeners.get('modify')!({ path });
+	await select('Sync now');
+	expand();
+	expect(messages.join(' ')).toMatch(/Changes detected during review.*Update on Drive · 1.*513.md/);
+	await select('Close preview');
 	stop();
 });

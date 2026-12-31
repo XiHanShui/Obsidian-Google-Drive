@@ -13,6 +13,8 @@ export class SyncScheduler {
 	private pauseTimer?: number;
 	private pending = new Set<string>();
 	private overflow = false;
+	private verified = false;
+	private reviewing = false;
 	private inFlight?: Set<string> | null;
 	private lastFocus = 0;
 	private filter!: ReturnType<typeof syncFilter>;
@@ -25,8 +27,9 @@ export class SyncScheduler {
 		this.refresh();
 		plugin.register(() => this.stop());
 		const edited = (path: string, kind: 'file' | 'folder') => {
-			if (!plugin.settings.autoSync || !plugin.auth.hasCredentials() || !this.filter(path, kind)) return;
+			if (!this.filter(path, kind)) return;
 			this.track(normalizeVaultPath(path));
+			if (!plugin.settings.autoSync || !plugin.auth.hasCredentials()) return;
 			this.editDeadline = Date.now() + Math.max(3, plugin.settings.autoSyncDelaySec) * 1000;
 			if (!plugin.isBusy && !plugin.settings.automaticPause) this.schedule(this.editDeadline);
 		};
@@ -70,7 +73,7 @@ export class SyncScheduler {
 				Math.max(1, settings.pollIntervalMin) * 60000,
 			);
 		}
-		if (!settings.autoSync) this.clearEdits();
+		if (!settings.autoSync) this.clearDeadline();
 	}
 
 	private updatePause() {
@@ -93,11 +96,21 @@ export class SyncScheduler {
 		this.pending = new Set();
 		this.overflow = false;
 		this.inFlight = dirty;
+		this.reviewing = false;
 		return dirty;
+	}
+
+	// 审阅期间的新事件仍留在待处理队列，不改变原有调度和失败恢复。
+	reviewChanges() {
+		this.reviewing = true;
+		// 重启后的首次确认补查离线编辑，空闲轮询仍按元数据增量扫描。
+		if (!this.verified || !this.inFlight || this.overflow) return null;
+		return new Set([...this.inFlight, ...this.pending]);
 	}
 
 	// 写入触发的事件也会进入队列。只消除与已提交结果完全一致的事件。
 	async reconcile(base: SyncState['base']) {
+		this.verified ||= this.reviewing || this.inFlight === null;
 		this.inFlight = undefined;
 		if (this.overflow) return;
 		const vault = this.plugin.app.vault;
@@ -143,17 +156,17 @@ export class SyncScheduler {
 		else this.overflow = true;
 	}
 
-	private clearEdits() {
+	private clearDeadline() {
 		this.inFlightDeadline = undefined;
 		this.editDeadline = undefined;
 		window.clearTimeout(this.editTimer);
-		this.inFlight = undefined;
-		this.pending.clear();
-		this.overflow = false;
 	}
 
 	stop() {
-		this.clearEdits();
+		this.clearDeadline();
+		this.inFlight = undefined;
+		this.pending.clear();
+		this.overflow = false;
 		window.clearTimeout(this.pauseTimer);
 		window.clearInterval(this.pollTimer);
 	}
