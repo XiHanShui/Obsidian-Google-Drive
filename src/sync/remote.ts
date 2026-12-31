@@ -48,6 +48,7 @@ async function verifyMissing(
 	changes?: DriveChangeItem[],
 	filter?: (path: string, kind: RemoteNode['type']) => boolean,
 ) {
+	const trashed = new Map<string, RemoteNode>();
 	let last: Map<string, DriveChangeItem> | undefined;
 	for (const path in state.base) {
 		const entry = state.base[path]!;
@@ -57,7 +58,8 @@ async function verifyMissing(
 		}
 		last ??= new Map(changes?.map((change) => [change.fileId, change]));
 		const event = last.get(entry.id);
-		if (event?.file?.trashed && event.file.id === entry.id) {
+		if (!event?.removed && event?.file?.trashed && event.file.id === entry.id) {
+			trashed.set(path, toRemoteNode(event.file));
 			entry.verifiedTrash = true;
 			continue;
 		}
@@ -67,12 +69,14 @@ async function verifyMissing(
 		if (!event) {
 			const actual = await drive.getNode(entry.id);
 			if (actual.id === entry.id && actual.trashed) {
+				trashed.set(path, actual);
 				entry.verifiedTrash = true;
 				continue;
 			}
 		}
 		throw new SyncCheckError('Drive item unavailable. Check access and location before syncing: ' + path);
 	}
+	return trashed;
 }
 
 function affectsVault(change: DriveChangeItem, state: SyncState) {
@@ -120,6 +124,7 @@ export async function fetchRemote(
 	const previousNodes = state.remoteNodes;
 	const root = state.rootFolderId;
 	let token: string;
+	let trashed: Map<string, RemoteNode>;
 	let dirty = force || !state.changesPageToken || !previous;
 	let verified = false;
 	let folderName: string | undefined;
@@ -128,7 +133,7 @@ export async function fetchRemote(
 		verified = true;
 		token = await drive.getStartPageToken();
 		const current = await drive.listSubtree(root);
-		await verifyMissing(drive, state, current);
+		trashed = await verifyMissing(drive, state, current);
 		state.remoteNodes = current;
 	} else {
 		const { changes, newStartPageToken } = await drive.listChanges(state.changesPageToken);
@@ -147,12 +152,12 @@ export async function fetchRemote(
 			}
 			dirty = true;
 		}
-		await verifyMissing(drive, state, current, changes, filter);
+		trashed = await verifyMissing(drive, state, current, changes, filter);
 		state.remoteNodes = current;
 	}
 	refreshRecoveryEvidence(state, previousNodes);
 	if (!token || !root) throw new Error('Missing Drive checkpoint or root.');
-	return { token, dirty, verified, folderName };
+	return { token, dirty, verified, folderName, trashed };
 }
 
 export function remoteTree(

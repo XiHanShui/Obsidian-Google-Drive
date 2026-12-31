@@ -1,3 +1,4 @@
+import type { DataAdapter } from 'obsidian';
 import { sameRemote, type GoogleDriveClient } from '../drive/client';
 import type { SyncAction, SyncState } from '../types';
 
@@ -8,6 +9,7 @@ export async function trashRemote(
 	state: SyncState,
 	action: Trash,
 	approved: Set<string>,
+	adapter: Pick<DataAdapter, 'exists'>,
 	check: () => void,
 ) {
 	const { path, fileId, itemType } = action;
@@ -27,6 +29,7 @@ export async function trashRemote(
 		await verifyChildren(drive, state, fileId, path, children);
 	}
 	await drive.requireUnchanged(node);
+	if (await adapter.exists(path)) throw new Error('Local path was restored.');
 	check();
 	await drive.trashFile(fileId);
 	delete state.remoteNodes[fileId];

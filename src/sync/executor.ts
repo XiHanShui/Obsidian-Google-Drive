@@ -1,5 +1,5 @@
 import type { SyncAction, SyncResult } from '../types';
-import { approvedSync, type SyncExecutorOptions } from './approval';
+import { approvedSync, deletionApproval, type SyncExecutorOptions } from './approval';
 export type { SyncExecutorOptions } from './approval';
 import { mapBySize, mapConcurrent } from '../utils/async';
 import { baseNameOf, parentPathOf } from '../utils/path';
@@ -46,7 +46,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const { state, plan, snapshot, checkpoint, remote } = prepared;
 	if (state.pendingMerge) result.pendingMerge = true;
 	result.skipped = plan.summary.skipped;
-	const { actions, deletePreview } = plan;
+	const { actions } = plan;
 	const unresolved = actions.flatMap(a => a.kind === 'conflict' && !a.receive && a.local.isConfig ? [a.path] : []);
 	const pending = new Set(unresolved);
 	for (const a of actions) if ('configResolution' in a && a.configResolution) pending.add(a.path);
@@ -64,7 +64,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		return finish('ok');
 	}
 
-	const deletes = deletePreview.local.length + deletePreview.remote.length;
+	const deletes = deletionApproval(prepared, drive);
 	check();
 	const parallelCheck =
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
@@ -226,30 +226,18 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			await requireRoot(drive, state.rootFolderId);
 			check();
 		}
-		const approved = new Set(deletePreview.remote);
 		await mapConcurrent(byKind('remoteTrash'), 4, (act) =>
 			attempt(act, async () => {
-				if (await adapter.exists(act.path)) throw new Error('Local path was restored.');
-				const removed = await trashRemote(drive, state, act, approved, check);
+				const removed = await trashRemote(drive, state, act, deletes.remote, adapter, check);
 				result.deletes += removed.items;
 				result.folderRemovals += removed.folders;
 			}),
 		);
-		for (const act of byKind('localTrash')) {
+		for (const act of [...byKind('localTrash'), ...byKind('localRemoveEmptyDir')]) {
 			if (result.errors.length) break;
 			await attempt(act, async () => {
-				await local.trashLocalPath(act.path, act.isConfig);
-				delete state.base[act.path];
-				result.deletes++;
-			});
-		}
-		for (const act of byKind('localRemoveEmptyDir')) {
-			if (result.errors.length) break;
-			await attempt(act, async () => {
-				const outcome = await local.removeLocalEmptyDir(act.path, act.isConfig);
-				if (outcome !== 'protected') delete state.base[act.path];
-				if (outcome === 'removed') {
-					result.folderRemovals++;
+				if (await deletes.removeLocal(act, local)) {
+					if (act.kind === 'localRemoveEmptyDir') result.folderRemovals++;
 					result.deletes++;
 				}
 			});
