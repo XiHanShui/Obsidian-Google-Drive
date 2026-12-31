@@ -85,7 +85,9 @@ function host(files: Record<string, string> = {}) {
 	}
 
 	const saveData = vi.fn(async (data: object) => { Object.assign(settings, data); });
+	const getLanguage = vi.fn(() => 'en');
 	const obsidian = {
+		getLanguage,
 		TFile, TFolder, Platform: { isDesktopApp: true },
 		Plugin: class {
 			cleanup: (() => void)[] = [];
@@ -110,7 +112,7 @@ function host(files: Record<string, string> = {}) {
 			onunload() {}
 			unload() { this.onunload(); this.cleanup.forEach(clean => clean()); }
 		},
-		requireApiVersion: () => true,
+		requireApiVersion: vi.fn(() => true),
 		PluginSettingTab: class { constructor(public app: App) {} containerEl = {}; update() {} },
 		Notice: class {
 			constructor(text: string, duration?: number) {
@@ -323,7 +325,7 @@ function host(files: Record<string, string> = {}) {
 		await flush();
 		return [...buttons.keys()];
 	}
-	return { saveData, buttons, platform: obsidian.Platform, overview, progress, active, driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	return { requireApiVersion: obsidian.requireApiVersion, getLanguage, saveData, buttons, platform: obsidian.Platform, overview, progress, active, driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 export { host, statePath, cursorPath, note };

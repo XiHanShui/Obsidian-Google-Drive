@@ -155,7 +155,7 @@ it('shows the two-way conflict transfers and uses the exact copy name approved i
 	expect([...writes]).toEqual([[copy, 'abc'], ['note.md', 'mine']]);
 	expect(await adapter.read('note.md')).toBe('mine');
 	expect(await adapter.read(copy!)).toBe('abc');
-	expect(messages.at(-1)).toContain('↑2 ↓1');
+	expect(messages.at(-1)).toContain('2 files uploaded · 1 file downloaded. Saved 1 conflict copy');
 	stop();
 });
 
@@ -178,7 +178,7 @@ it('receives only a reviewed local recovery copy, skipping local drafts and all 
 	expect(writes.size).toBe(0);
 	expect(await adapter.read('note.md')).toBe('mine');
 	expect(await adapter.read(copy!)).toBe('abc');
-	expect(messages.at(-1)).toContain('↑0 ↓1 · 1 skipped');
+	expect(messages.at(-1)).toContain('1 file downloaded · 1 skipped');
 	expect(messages.at(-1)).toMatch(/GDrive recovery.*Sync now.*review.*two-way/);
 	stop();
 });
@@ -200,7 +200,7 @@ it('leaves both configuration originals intact with a visible unresolved conflic
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
 	expect(writes.size).toBe(0);
 	expect(await adapter.read(path)).toBe('mine');
-	expect(messages.at(-1)).toMatch(/↑0 ↓0.*Bookmarks.*\.obsidian\/bookmarks.json.*Preview sync/);
+	expect(messages.at(-1)).toMatch(/No changes applied.*Bookmarks.*\.obsidian\/bookmarks.json.*Preview sync/);
 	stop();
 	messages.length = 0;
 	const unload = await load();
@@ -223,6 +223,33 @@ it('counts identical files separately from affected paths and transfers nothing'
 	await select('Confirm merge');
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
 	expect(writes.size).toBe(0);
+	stop();
+});
+
+it.each([
+	['en', 'Sync complete · 1 file uploaded', 'Vault is already up to date.'],
+	['zh', '同步完成 · 已上传 1 个文件', '已是最新，无需同步。'],
+])('reports only completed changes after a ribbon upload in %s', async (language, uploaded, unchanged) => {
+	const { load, adapter, select, drive, messages, getLanguage } = upgrade(true);
+	getLanguage.mockReturnValue(language);
+	drive.allowUpload = true;
+	const stop = await load();
+	expect(messages).not.toContain(unchanged);
+	await adapter.write('note.md', 'private edit');
+	await select('Sync vault with Google Drive');
+	expect(messages.at(-1)).toBe(uploaded);
+	await select('sync-now');
+	expect(messages.at(-1)).toBe(unchanged);
+	stop();
+});
+
+it('keeps the English sync notice on older hosts without the language API', async () => {
+	const { load, select, messages, requireApiVersion, getLanguage } = upgrade(true);
+	requireApiVersion.mockReturnValue(false);
+	const stop = await load();
+	await select('sync-now');
+	expect(getLanguage).not.toHaveBeenCalled();
+	expect(messages.at(-1)).toBe('Vault is already up to date.');
 	stop();
 });
 
@@ -480,7 +507,7 @@ it('keeps approval for unchanged downloads when only a skipped local draft is ed
 	expect(await adapter.read('note.md')).toBe('abc');
 	expect(await adapter.read('draft.md')).toBe('still private');
 	expect(uploads).toEqual([]);
-	expect(messages.at(-1)).toMatch(/↑0 ↓1.*1 skipped.*Automatic sync paused/i);
+	expect(messages.at(-1)).toMatch(/1 file downloaded.*1 skipped.*Automatic sync paused/i);
 	stop();
 });
 
@@ -1462,7 +1489,7 @@ it('shows a private partial receipt after restart and retries only the pending e
 	await adapter.write('note.md', 'private pending content');
 	const stop = await load();
 	await select('sync-now');
-	expect(messages.at(-1)).toMatch(/partial.*↑1.*note\.md.*preview sync/i);
+	expect(messages.at(-1)).toMatch(/partial.*1 file uploaded.*note\.md.*preview sync/i);
 	expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: 'current', lastSyncAt: 2000 });
 	await select('open-sync-log');
 	expect(messages.join(' ')).not.toMatch(/fixture|raw response|private (pending|completed) content/);
@@ -1470,7 +1497,7 @@ it('shows a private partial receipt after restart and retries only the pending e
 	messages.length = 0;
 	const unload = await load();
 	await select('open-sync-log');
-	expect(messages.join(' ')).toMatch(/partial.*↑1.*note\.md.*preview sync/i);
+	expect(messages.join(' ')).toMatch(/partial.*1 file uploaded.*note\.md.*preview sync/i);
 	expect(messages.join(' ')).not.toMatch(/fixture|raw response|private (pending|completed) content/);
 	await select('Close');
 	await adapter.write('note.md', 'later edit');

@@ -1,18 +1,23 @@
-import { Notice } from 'obsidian';
+import { getLanguage, Notice, requireApiVersion } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
 import { preference } from '../sync/config-conflicts';
 import { ROOT_ERROR } from '../sync/remote';
 import type { PluginSettings, SyncResult } from '../types';
 
-export function receipt(result: SyncResult) {
+export function receipt(result: SyncResult, chinese = false) {
 	const { uploads, downloads, folderCreates, folderRemovals, deletes, movedItems } = result;
-	let text = `↑${uploads} ↓${downloads}`;
-	if (movedItems) text += ` · ${movedItems} item${movedItems === 1 ? '' : 's'} moved`;
-	if (folderCreates) text += ` · ${folderCreates} folder${folderCreates === 1 ? '' : 's'} created`;
+	const parts: string[] = [];
+	function add(count: number, noun: string, action: string, label: string) {
+		if (count > 0) parts.push(chinese ? label : `${count} ${noun}${count === 1 ? '' : 's'} ${action}`);
+	}
+	add(uploads, 'file', 'uploaded', `已上传 ${uploads} 个文件`);
+	add(downloads, 'file', 'downloaded', `已下载 ${downloads} 个文件`);
+	add(movedItems, 'item', 'moved', `已移动 ${movedItems} 项`);
+	add(folderCreates, 'folder', 'created', `已新建 ${folderCreates} 个文件夹`);
 	const files = deletes - folderRemovals;
-	if (files) text += ` · ${files} file${files === 1 ? '' : 's'} trashed`;
-	if (folderRemovals) text += ` · ${folderRemovals} folder${folderRemovals === 1 ? '' : 's'} removed`;
-	return text;
+	add(files, 'file', 'trashed', `已将 ${files} 个文件移至回收站`);
+	add(folderRemovals, 'folder', 'removed', `已移除 ${folderRemovals} 个文件夹`);
+	return parts.join(chinese ? '，' : ' · ') || (chinese ? '未应用更改' : 'No changes applied');
 }
 
 function paths(items: string[], settings: PluginSettings) {
@@ -87,13 +92,13 @@ export function showSyncResult(plugin: GDriveVaultSyncPlugin, result: SyncResult
 	const totalOps = result.uploads + result.downloads + result.moves + result.deletes + result.folderCreates;
 	plugin.setStatus(`GDrive: Synced ${timeLabel}`, 'idle');
 
-	if (manual) {
-		if (totalOps === 0) {
-			new Notice('Vault is already up to date.');
-		} else {
-			new Notice(
-				`Synced (${receipt(result)}) in ${(result.durationMs / 1000).toFixed(1)}s.`,
-			);
-		}
+	if (!manual) return;
+
+	let chinese = false;
+	if (requireApiVersion('1.8.7')) chinese = /^zh(?:-CN|-Hans)?$/i.test(getLanguage());
+	if (totalOps === 0) {
+		new Notice(chinese ? '已是最新，无需同步。' : 'Vault is already up to date.');
+	} else {
+		new Notice((chinese ? '同步完成 · ' : 'Sync complete · ') + receipt(result, chinese));
 	}
 }
