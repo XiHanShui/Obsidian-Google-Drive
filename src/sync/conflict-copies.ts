@@ -1,6 +1,6 @@
 import type { Vault } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
-import type { RemoteSnapshot, SyncAction, SyncPlan, SyncResult, SyncState } from '../types';
+import type { RemoteNode, RemoteSnapshot, SyncAction, SyncPlan, SyncResult, SyncState } from '../types';
 import { md5 } from '../utils/md5';
 import { baseNameOf, numberedRecoveryPath, parentPathOf, recoveryPath, RECOVERY_DIR } from '../utils/path';
 import type { localFiles } from './local';
@@ -45,8 +45,20 @@ function matchingReservation(state: SyncState, version: Conflict['remote']) {
 	return undefined;
 }
 
+interface SiblingEvidence {
+	path: string;
+	remote: RemoteNode;
+	local: { mtime: number; size: number; md5: string };
+}
+
+export interface SiblingSource {
+	paths: Set<string>;
+	includes: (path: string, kind: 'file') => boolean;
+	inspect: (path: string) => Promise<SiblingEvidence>;
+}
+
 async function reusableCopy(
-	action: Conflict, plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot, pendingCopy?: string,
+	action: Conflict, plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot, siblings?: SiblingSource,
 ) {
 	const version = action.remote;
 	const saved = matchingReservation(state, version);
@@ -54,33 +66,38 @@ async function reusableCopy(
 	const { path, copyId } = saved;
 	const recovery = !copyId && parentPathOf(path) === RECOVERY_DIR;
 	if (!recovery && parentPathOf(path) !== parentPathOf(action.path)) return;
-	const copy = remote.files[path];
+	if (!recovery && siblings && !siblings.includes(path, 'file')) return;
+	const sibling = siblings && !recovery && (copyId || siblings.paths.has(path)) ? await siblings.inspect(path) : undefined;
+	const copy = sibling?.remote ?? remote.files[path];
 	const base = state.base[path];
 	const pending = plan.actions.find(a => a.kind === 'uploadCreate' && a.path === path && a.local.md5 === version.md5);
-	const localOnly = !copyId && !base && !copy && !remote.folders[path] && (pending || path === pendingCopy);
-	// 上传响应丢失时尚无副本 ID，只有两端独立确认内容一致才可认领。
-	const onBoth = copy && copy.id !== version.id && copy.md5 === version.md5 && (copyId
+	const localOnly = !copyId && !base && !copy && !remote.folders[path] && (!!pending || !!siblings);
+	// 上传响应丢失时，只认领两端内容一致、尚未建立共同基线的副本。
+	const onBoth = copy && copy.id !== version.id && copy.parentId === version.parentId && copy.md5 === version.md5 && (copyId
 		? copy.id === copyId && base?.id === copyId
-		: !base && plan.actions.some(a => a.kind === 'converge' && a.path === path));
-	if ((!onBoth && !localOnly && !recovery) || !await vault.adapter.exists(path) ||
-		md5(await vault.adapter.readBinary(path)) !== version.md5) return;
-	if (recovery) return { path, recovery };
-	return { path, recovery, copyId: onBoth ? copy.id : undefined, pending };
+		: !base && (!!sibling || plan.actions.some(a => a.kind === 'converge' && a.path === path)));
+	if (sibling && (!onBoth || sibling.local.md5 !== version.md5))
+		throw new Error('Conflict copy changed. Preview vault sync to review it.');
+	if (!onBoth && !localOnly && !recovery) return;
+	if (!sibling && (!await vault.adapter.exists(path) || md5(await vault.adapter.readBinary(path)) !== version.md5)) return;
+	return { path, recovery, copyId: onBoth ? copy.id : undefined, pending, sibling };
 }
 
 export async function planConflictCopies(
-	plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot,
-	reserved: Set<string>, pendingCopy?: string,
+	plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot, siblings?: SiblingSource,
 ) {
+	const reserved = siblings?.paths ?? new Set<string>();
 	const reused = new Set<SyncAction>();
+	let verified: SiblingEvidence | undefined;
 	for (const action of sortedConflicts(plan)) {
-		const saved = await reusableCopy(action, plan, vault, state, remote, pendingCopy);
+		const saved = await reusableCopy(action, plan, vault, state, remote, siblings);
 		if (saved) {
 			action.reuse = saved.path;
 			if (action.copyPath && !saved.recovery) {
 				if (saved.pending) reused.add(saved.pending);
 				action.copyPath = saved.path;
 				action.copyId = saved.copyId;
+				verified = saved.sibling;
 				continue;
 			}
 		}
@@ -94,7 +111,8 @@ export async function planConflictCopies(
 		reserved.add(path);
 		action.copyPath = path;
 	}
-	return reused.size ? plan.actions.filter(a => !reused.has(a)) : plan.actions;
+	if (reused.size) plan.actions = plan.actions.filter(a => !reused.has(a));
+	return verified;
 }
 
 // 先保存目的地，即使写入完成后立即卸载，重试也能找回同一份副本。
