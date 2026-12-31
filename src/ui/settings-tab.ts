@@ -7,6 +7,7 @@ import {
 } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
 import type { ConfigGroup } from '../types';
+import { pauseLabel } from './pause-modal';
 import { folderLink } from './review-modal';
 import { CredentialTransferModal, SyncLogModal } from './modals';
 
@@ -58,6 +59,15 @@ export class GDriveSettingTab extends PluginSettingTab {
 				s.setDesc('Cannot read the index. Review the target before resetting.'),
 			);
 		});
+		if (plugin.auth.hasCredentials()) {
+			const pause = settings.automaticPause;
+			row('Automatic sync', pause ? pauseLabel(pause) : 'Pause on this device without changing triggers.', s => {
+				s.addButton(b => b.setButtonText(pause ? 'Review and resume' : 'Pause automatic sync').onClick(() => {
+					if (pause) void plugin.triggerSync({ manual: true, resumeAutomatic: true });
+					else plugin.openAutomaticSync();
+				}));
+			});
+		}
 		row(
 			'Sync actions',
 			'Sync sends notes, attachments and paths to Google Drive. Changes and deletions apply on both sides. Run the first sync manually.',

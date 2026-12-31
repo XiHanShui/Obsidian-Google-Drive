@@ -1,4 +1,6 @@
-import { Modal, Setting, type App } from 'obsidian';
+import type GDriveVaultSyncPlugin from '../main';
+import { pauseChoices, pauseLabel } from './pause-modal';
+import { Modal, Notice, Setting, TFile } from 'obsidian';
 import type { Decision, ReviewData } from '../sync/prepare';
 import type { PluginSettings, SyncAction, SyncPlan } from '../types';
 import { affectedItems } from '../sync/effects';
@@ -45,6 +47,8 @@ export function previewGroups(plan: SyncPlan) {
 			case 'conflict':
 				if (action.receive) add('Save recovery copy', action.path + ' · Keep both originals. Save Drive version on this device → ' + action.copyPath);
 				else if (action.copyId) add('Keep both', action.path + ' · Keep local and update Drive. Already saved on both sides → ' + action.copyPath);
+				else if (action.copyPath && action.reuse && action.reuse !== action.copyPath) add('Keep both', action.path +
+					' · Keep local and update Drive. Move recovery copy and upload it · ' + action.reuse + ' → ' + action.copyPath);
 				else if (action.copyPath) add('Keep both', action.path + ' · Keep local and update Drive. ' +
 					(action.reuse ? 'Reuse ' + action.reuse : 'Save Drive version') + ' on both sides → ' + action.copyPath);
 				else add('Configuration conflict · No overwrite', action.path);
@@ -108,15 +112,16 @@ function scheduleNotice(settings: PluginSettings, deletions: number) {
 }
 
 class ReviewModal extends Modal {
-	constructor(app: App, private data: ReviewData, private settings: PluginSettings, private done: (d: Decision) => void) {
-		super(app);
+	constructor(private plugin: GDriveVaultSyncPlugin, private data: ReviewData, private settings: PluginSettings,
+		private resumeAutomatic: boolean, private done: (d: Decision) => void) {
+		super(plugin.app);
 	}
 
 	onOpen() {
 		this.render();
 	}
 
-	private render(mode?: 'receive' | 'sync') {
+	private render(mode?: 'receive' | 'sync' | 'copies') {
 		const { contentEl: el, data } = this;
 		el.empty();
 		const { plan, initial, root, pendingMerge } = data;
@@ -144,12 +149,49 @@ class ReviewModal extends Modal {
 				return;
 			}
 		}
-		note('Arrows count file transfers. Drive may use several API requests per transfer.');
+		if (pendingMerge && !mode && data.receivePlan) {
+			const { downloads, folderCreates } = data.receivePlan.summary;
+			note(`Receive only · ${downloads} downloads remaining · ${folderCreates} folders to create`);
+			note('Automatic sync stays paused. Retry missing downloads without uploading drafts or applying deletions.');
+			new Setting(el)
+				.addButton(b => b.setButtonText('Close preview').onClick(() => choose(false)))
+				.addButton(b => b.setButtonText('Retry downloads').setCta().onClick(() => this.render('receive')));
+			new Setting(el)
+				.addButton(b => b.setButtonText('View recovery copies').onClick(() => this.render('copies')))
+				.addButton(b => b.setButtonText('Review two-way sync').onClick(() => this.render('sync')));
+			return;
+		}
 		const buttons = () => {
 			const row = new Setting(el).addButton(b => b.setButtonText(initial ? 'Cancel' : 'Close preview').onClick(() => choose(false)));
+			if (!initial && !this.settings.automaticPause) {
+				row.addButton(b => b.setButtonText('Pause automatic sync').onClick(() => {
+					el.empty();
+					this.setTitle('Pause automatic sync');
+					pauseChoices(el, minutes => {
+						void this.plugin.pauseAutomatic(minutes, true);
+						choose(false);
+					});
+					new Setting(el).addButton(back => back.setButtonText('Back').onClick(() => this.render(mode)));
+				}));
+			}
 			if (mode) row.addButton(b => b.setButtonText('Back').onClick(() => this.render()));
 			return row;
 		};
+		if (mode === 'copies') {
+			const files = this.app.vault.getFolderByPath(RECOVERY_DIR)?.children.filter(f => f instanceof TFile) ?? [];
+			note(files.length ? 'Local recovery copies. Opening one closes this preview and keeps automatic sync paused.'
+				: 'No recovery copies on this device.');
+			const list = el.createDiv({ cls: 'gdrive-modal-list' });
+			for (const file of files) {
+				new Setting(list).addButton(b => b.setButtonText(file.path).onClick(() => {
+					choose(false);
+					void this.app.workspace.getLeaf('tab').openFile(file).catch(() => new Notice('Could not open this copy.'));
+				}));
+			}
+			buttons();
+			return;
+		}
+		note('Arrows count file transfers. Drive may use several API requests per transfer.');
 		if (mode === 'receive' && data.receivePlan) {
 			const { summary, actions } = data.receivePlan;
 			const size = actions.reduce((sum, a) => sum + (a.kind === 'download' || a.kind === 'conflict' ? a.remote.size : 0), 0);
@@ -162,15 +204,20 @@ class ReviewModal extends Modal {
 		}
 		if (initial) note(root ? 'Merge both sides uploads local-only files and downloads missing files. Review conflicts below.'
 			: 'Create this folder on Drive and upload the included local files.');
-		if (pendingMerge) note('Automatic sync is paused. Enable two-way sync to apply these changes and resume your configured schedule.');
+		if (pendingMerge) {
+			const localOnly = plan.actions.filter(a => a.kind === 'uploadCreate').length;
+			note(`${localOnly} local-only files to upload. Enable two-way sync to apply these changes and release the receive-only hold.`);
+		}
 		const { summary } = plan;
 		note('Two-way sync · ↑ ' + summary.uploads + '  ↓ ' + summary.downloads + '  · ' +
 			affectedItems(plan) + ' affected items · ' + summary.moves + ' moves · ' + summary.conflicts + ' conflicts · ' +
 			(summary.localDeletes + summary.remoteDeletes) + ' deletions');
 		showEffects(el, plan);
 		note('Closing this preview applies no changes.');
-		if (!initial && !pendingMerge) note(scheduleNotice(this.settings, summary.localDeletes + summary.remoteDeletes));
-		const label = data.resumePath ? 'Resume and sync' : !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Confirm merge' : 'Sync now';
+		if (this.settings.automaticPause) note(pauseLabel(this.settings.automaticPause) +
+			(this.resumeAutomatic ? '. Closing keeps automatic sync paused.' : '. Syncing once keeps automatic sync paused.'));
+		else if (!initial && !pendingMerge) note(scheduleNotice(this.settings, summary.localDeletes + summary.remoteDeletes));
+		const label = this.resumeAutomatic ? 'Sync and resume' : data.resumePath ? 'Resume and sync' : !root ? 'Create folder and sync' : pendingMerge ? 'Enable two-way sync' : initial ? 'Confirm merge' : 'Sync now';
 		buttons().addButton(b => {
 			b.setButtonText(label).onClick(() => choose(root ? 'sync' : 'create'));
 			if (summary.localDeletes + summary.remoteDeletes) b.setClass('mod-warning');
@@ -181,10 +228,10 @@ class ReviewModal extends Modal {
 	onClose() { this.done(false); }
 }
 
-export function reviewSync(app: App, data: ReviewData, signal: AbortSignal, settings: PluginSettings): Promise<Decision> {
+export function reviewSync(plugin: GDriveVaultSyncPlugin, data: ReviewData, signal: AbortSignal, settings: PluginSettings, resumeAutomatic = false): Promise<Decision> {
 	return new Promise(resolve => {
 		const close = () => modal.close();
-		const modal = new ReviewModal(app, data, settings, decision => {
+		const modal = new ReviewModal(plugin, data, settings, resumeAutomatic, decision => {
 			signal.removeEventListener('abort', close);
 			resolve(decision);
 		});

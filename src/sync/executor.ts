@@ -1,4 +1,4 @@
-import type { SyncAction, SyncResult } from '../types';
+import type { BaseEntry, SyncAction, SyncResult } from '../types';
 import { approvedSync, type SyncExecutorOptions } from './prepare';
 export type { SyncExecutorOptions } from './prepare';
 import { mapBySize, mapConcurrent } from '../utils/async';
@@ -62,6 +62,19 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
+	let received: ((entry: BaseEntry) => Promise<void>) | undefined;
+	if (state.pendingMerge) {
+		// 先落盘暂停标记和预留路径。即使下载期间卸载，下次也只复用内容校验通过的副本。
+		for (const act of actions) {
+			if (act.kind !== 'conflict' || !act.receive || !act.copyPath) continue;
+			const { id, md5, modifiedTime } = act.remote;
+			(state.recoveryCopies ??= {})[id] = { path: act.copyPath, md5, modifiedTime };
+		}
+		await store.save(state, check);
+		if (actions.some(a => a.kind === 'download' || a.kind === 'localCreateFolder'))
+			received = await store.beginReceipt(state, check);
+		check();
+	}
 	const folderCreated = () => { result.folderCreates++; };
 	const local = localFiles(app, snapshot, check, folderCreated);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
@@ -71,6 +84,8 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	let completed = 0;
 	const total = actions.length;
 	const attempt = async (act: SyncAction, work: () => Promise<void>) => {
+		// 只在动作之间暂停，让已发出的写入和冲突副本完整落盘。
+		if (options.pauseRequested?.()) return;
 		const path = 'path' in act ? act.path : act.toPath;
 		try {
 			check();
@@ -114,6 +129,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				md5: '',
 				remoteModifiedTime: modifiedTime,
 			};
+			if (act.kind === 'localCreateFolder') await received?.(state.base[act.path]!);
 		});
 	}
 	await mapConcurrent(byKind('remoteCreateFolder'), 4, (act) =>
@@ -166,6 +182,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			attempt(act, async () => {
 				await transfer.download(act.remote, act.isConfig);
 				result.downloads++;
+				await received?.(state.base[act.path]!);
 			}),
 	);
 	await mapBySize(
@@ -177,8 +194,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			attempt(act, async () => {
 				if (act.receive) {
 					const path = await saveRecoveryCopy(app, drive, act.remote, check, act.copyPath);
-					const { id, md5, modifiedTime } = act.remote;
-					(state.recoveryCopies ??= {})[id] = { path, md5, modifiedTime };
 					result.downloads++;
 					result.conflicts.push(path);
 					return;
@@ -256,11 +271,13 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 
 	check();
 	onProgress?.({ phase: 'saving', completed, total, detail: 'Saving sync state' });
-	if (!result.errors.length && !options.onlyFile) {
+	const paused = options.pauseRequested?.() && completed < total;
+	if (!paused && !result.errors.length && !options.onlyFile) {
 		state.changesPageToken = checkpoint.token;
 		state.lastSyncAt = Date.now();
 	}
 	await store.save(state, check);
+	if (paused && !result.errors.length) return finish('paused');
 	if (!result.errors.length && !options.onlyFile && !signal?.aborted) await options.onCommitted?.(state.base);
 	return finish(result.errors.length ? 'partial' : 'ok');
 }

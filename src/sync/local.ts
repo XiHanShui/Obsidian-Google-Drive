@@ -97,6 +97,15 @@ export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void,
 		return adapter.readBinary(path);
 	};
 
+	const moveRecovery = async (from: string, path: string) => {
+		const file = vault.getFileByPath(from);
+		if (!file || await adapter.exists(path)) throw new Error('Recovery path changed. Preview again.');
+		check();
+		// 只移动已核对的副本，不改写其他笔记的链接。
+		await vault.rename(file, path);
+		return file.stat;
+	};
+
 	const trashLocalPath = async (path: string, isConfig: boolean): Promise<void> => {
 		await verify(path);
 		check();
@@ -128,6 +137,7 @@ export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void,
 	};
 
 	return {
+		moveRecovery,
 		ensureLocalFolder,
 		writeLocalBinary,
 		readLocalBinary,

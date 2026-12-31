@@ -36,6 +36,8 @@ export interface SyncExecutorOptions {
 	settings: PluginSettings;
 	accountId: string;
 	allowInitial?: boolean;
+	resumeAutomatic?: boolean;
+	pauseRequested?: () => boolean;
 	preview?: boolean;
 	resumePath?: string;
 	onlyFile?: string;
@@ -150,7 +152,8 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 	});
 	if (!subset) foldDirectoryMove(plan, state, snapshot, remote.snapshot, remote.protectedFolders);
 	await reserveCopies(plan, vault, state, remote.snapshot);
-	const receivePlan = initial && state.rootFolderId ? await receiveOnly(plan, vault, copyDate) : undefined;
+	const receivePlan = (initial || state.pendingMerge) && state.rootFolderId
+		? await receiveOnly(plan, vault, copyDate, state, snapshot) : undefined;
 	return { state, snapshot, checkpoint, plan, targetFile: undefined, receivePlan, remote, initial, returning: [...returning], resumePath };
 }
 
@@ -200,11 +203,20 @@ export async function approvedSync(options: SyncExecutorOptions) {
 	if (saved.pendingMerge && !options.allowInitial) return 'paused' as const;
 	const copyDate = new Date();
 	let current = await prepareSync(options, saved, copyDate);
+	if (options.pauseRequested?.()) return;
+	if (options.resumeAutomatic) {
+		if (!current.checkpoint.verified) {
+			await requireRoot(drive, current.state.rootFolderId);
+			current.checkpoint.verified = true;
+		}
+		if (!current.returning.length && current.plan.actions.every(a =>
+			a.kind === 'converge' || a.kind === 'convergeFolder' || a.kind === 'pruneBase')) return current;
+	}
 	const { local, remote } = current.plan.deletePreview;
 	const count = local.length + remote.length;
 	const bulk = settings.massDeleteThreshold > 0 && count >= settings.massDeleteThreshold;
 	const directory = local.some(p => p.endsWith('/')) || remote.some(p => p.endsWith('/'));
-	const required = current.returning.length || options.forceFullScan || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
+	const required = options.resumeAutomatic || current.returning.length || options.forceFullScan || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
 	if (!required) return current;
 	if (!review) return;
 	let changed = false;
@@ -216,6 +228,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 		const before = signature(current);
 		current = await prepareSync({ ...options, dirtyPaths: null }, undefined, copyDate);
 		signal?.throwIfAborted();
+		if (options.pauseRequested?.()) return;
 		if (before !== signature(current)) {
 			changed = true;
 			continue;
@@ -228,15 +241,20 @@ export async function approvedSync(options: SyncExecutorOptions) {
 			checkpoint.token = await drive.getStartPageToken();
 			if (!checkpoint.token) throw new Error('Missing Drive checkpoint.');
 			checkpoint.verified = true;
-		} else if (decision === 'create' || (decision === 'receive' && !initial)) {
+		} else if (decision === 'create') {
 			throw new Error('The sync target changed. Preview again.');
 		}
 		if (decision === 'receive') {
 			if (!current.receivePlan) throw new Error('Preview downloads again.');
 			state.pendingMerge = true;
+			checkpoint.dirty = true;
+			state.receiptPaths = [...new Set([
+				...(state.receiptPaths ?? []), ...Object.keys(current.snapshot.files), ...Object.keys(current.snapshot.folders),
+			])].filter(path => !state.base[path]);
 			current.plan = current.receivePlan;
 		} else if (state.pendingMerge) {
 			delete state.pendingMerge;
+			delete state.receiptPaths;
 			checkpoint.dirty = true;
 		}
 		return current;

@@ -42,6 +42,7 @@ export function transfers(
 	}
 
 	async function download(remote: RemoteFileEntry, isConfig: boolean) {
+		if (state.pendingMerge && !remote.md5) throw new Error('Missing Drive checksum. Retry downloads later.');
 		const { content, hash, mtime } = await fetchFile(remote);
 		if (verifyTarget) await verifyTarget();
 		const stat = await local.writeLocalBinary(remote.path, content, mtime, isConfig);
@@ -89,7 +90,12 @@ export function transfers(
 		if (state.base[path]) throw new Error('Conflict copy exists: ' + path);
 		const stat = reuse === path
 			? { mtime, size: content.byteLength }
-			: await local.writeLocalBinary(path, content, mtime, false, true);
+			: reuse ? await local.moveRecovery(reuse, path)
+				: await local.writeLocalBinary(path, content, mtime, false, true);
+		if (reuse && reuse !== path) {
+			result.moves++;
+			result.movedItems++;
+		}
 		if (reuse !== path) result.conflicts.push(path);
 		(state.recoveryCopies ??= {})[remote.id] = { path, md5: hash, modifiedTime: remote.modifiedTime };
 		const parent = await ensureFolder(parentPathOf(path));
