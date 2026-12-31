@@ -68,13 +68,17 @@ async function pair() {
 	return { a, b, cloud, drive, changes };
 }
 
-it('applies a Drive-only edit after pause, incremental sync, full scan and reload', async () => {
+const exclusionScans = [
+	[pause, false], [pause, true], [{ ignorePatterns: path }, false], [{ ignorePatterns: path }, true],
+] as const;
+
+it.each(exclusionScans)('applies a Drive-only edit after excluding %j and reloading, full scan = %s', async (settings, full) => {
 	const { a, b, cloud } = await pair();
 	await b.adapter.write(path, 'edited on B');
 	await b.sync();
-	await a.sync(pause);
-	await a.sync(pause, { forceFullScan: true });
-	await a.sync(pause);
+	await a.sync(settings);
+	if (full) await a.sync(settings, { forceFullScan: true });
+	await a.sync(settings);
 	expect(await a.adapter.read(path)).toBe('shared');
 	expect(await a.sync()).toMatchObject({ uploads: 0, downloads: 1, conflicts: [] });
 	expect(await a.adapter.read(path)).toBe('edited on B');
@@ -100,13 +104,13 @@ it.each([pause, { syncNotes: false }, { ignorePatterns: '*.md' }])(
 	},
 );
 
-it.each([pause, { ignorePatterns: 'a.md' }])(
-	'remembers verified Drive trash across cursor advancement after excluding %j', async settings => {
+it.each(exclusionScans)(
+	'remembers verified Drive trash across cursor advancement after excluding %j, full scan = %s', async (settings, full) => {
 		const { a, b, cloud, drive } = await pair();
 		await b.adapter.remove(path);
 		await b.sync();
 		await a.sync(settings);
-		await a.sync(settings, { forceFullScan: true });
+		if (full) await a.sync(settings, { forceFullScan: true });
 		drive.getNode.mockClear();
 		await a.sync(settings);
 		await a.sync(settings);

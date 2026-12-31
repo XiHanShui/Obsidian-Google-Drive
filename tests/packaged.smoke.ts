@@ -1343,7 +1343,7 @@ it.each(['disconnected', 'unbound', 'receive only'])('limits Drive actions when 
 	stop();
 });
 
-it('previews a paused file despite unrelated duplicates without changing the vault or its cursor', async () => {
+it('previews and recovers a paused file despite unrelated duplicates without changing the original or cursor', async () => {
 	const { settings, adapter, tree, remote, panel, select, requests, messages, load, snapshot, cursor } = upgrade(true);
 	Object.assign(settings, { pausedPaths: ['note.md'], syncOnStartup: false });
 	await adapter.write('note.md', 'unsynced');
@@ -1354,6 +1354,14 @@ it('previews a paused file despite unrelated duplicates without changing the vau
 	expect(messages).toContain('abc');
 	expect(messages.join(' ')).toMatch(/current accessible Drive version/i);
 	expect(requests.filter(url => url.includes('media'))).toEqual(['/drive/v3/files/note?alt=media']);
+	expect(await adapter.read('note.md')).toBe('unsynced');
+	expect(await adapter.read(statePath)).toBe(snapshot);
+	expect(await adapter.read(cursorPath)).toBe(cursor);
+	await panel();
+	await select('Save Drive copy');
+	const { files } = await adapter.list('GDrive recovery');
+	expect(files).toHaveLength(1);
+	expect(await adapter.read(files[0]!)).toBe('abc');
 	expect(await adapter.read('note.md')).toBe('unsynced');
 	expect(await adapter.read(statePath)).toBe(snapshot);
 	expect(await adapter.read(cursorPath)).toBe(cursor);
