@@ -1,0 +1,136 @@
+import { TFile, TFolder, type App } from 'obsidian';
+import type { LocalSnapshot } from '../types';
+import { ancestorDirsOf, normalizeVaultPath, parentPathOf } from '../utils/path';
+import { md5 } from '../utils/md5';
+
+export function localFiles(app: App, snapshot: LocalSnapshot, check: () => void) {
+	const { vault } = app;
+	const { adapter } = vault;
+
+	async function verify(path: string) {
+		const expected = snapshot.files[path];
+		const stat = await adapter.stat(path);
+		if (!expected && !stat) return;
+		if (
+			!expected ||
+			!stat ||
+			stat.type !== 'file' ||
+			stat.mtime !== expected.mtime ||
+			stat.size !== expected.size ||
+			md5(await readLocalBinary(path, expected.isConfig)) !== expected.md5
+		) {
+			throw new Error('Local file changed during sync: ' + path);
+		}
+	}
+
+	const ensureLocalFolder = async (folderPath: string, isConfig: boolean): Promise<void> => {
+		const norm = normalizeVaultPath(folderPath);
+		if (!norm) return;
+		if (isConfig) {
+			for (const dir of [...ancestorDirsOf(norm), norm]) {
+				if (!(await adapter.exists(dir))) {
+					check();
+					await adapter.mkdir(dir);
+				}
+			}
+			return;
+		}
+		if (vault.getFolderByPath(norm) || (await adapter.exists(norm))) return;
+		for (const dir of [...ancestorDirsOf(norm), norm]) {
+			if (!vault.getFolderByPath(dir) && !(await adapter.exists(dir))) {
+				check();
+				await vault.createFolder(dir);
+			}
+		}
+	};
+
+	const writeLocalBinary = async (
+		path: string,
+		content: ArrayBuffer,
+		mtimeMs: number,
+		isConfig: boolean,
+		createOnly = false,
+	): Promise<{ mtime: number; size: number }> => {
+		const parent = parentPathOf(path);
+		if (parent) await ensureLocalFolder(parent, isConfig);
+
+		if (createOnly && snapshot.files[path]) throw new Error('Conflict copy exists.');
+		await verify(path);
+		check();
+		if (isConfig) {
+			await adapter.writeBinary(path, content, { mtime: mtimeMs });
+			const stat = await adapter.stat(path);
+			return {
+				mtime: stat?.mtime ?? mtimeMs,
+				size: stat?.size ?? content.byteLength,
+			};
+		}
+
+		const existing = vault.getFileByPath(path);
+		if (existing instanceof TFile) {
+			if (!snapshot.files[path]) throw new Error('Local file appeared: ' + path);
+			await vault.modifyBinary(existing, content, { mtime: mtimeMs });
+			const updated = vault.getFileByPath(path);
+			return {
+				mtime: updated?.stat.mtime ?? mtimeMs,
+				size: updated?.stat.size ?? content.byteLength,
+			};
+		}
+
+		if (snapshot.files[path]) throw new Error('Missing local file: ' + path);
+		const created = await vault.createBinary(path, content, { mtime: mtimeMs });
+		return {
+			mtime: created.stat.mtime,
+			size: created.stat.size,
+		};
+	};
+
+	const readLocalBinary = async (path: string, isConfig: boolean): Promise<ArrayBuffer> => {
+		if (!isConfig) {
+			const file = vault.getFileByPath(path);
+			if (file instanceof TFile) {
+				return vault.readBinary(file);
+			}
+		}
+		return adapter.readBinary(path);
+	};
+
+	const trashLocalPath = async (path: string, isConfig: boolean): Promise<void> => {
+		await verify(path);
+		check();
+		const file = vault.getAbstractFileByPath(path);
+		if (!isConfig && file instanceof TFile) {
+			await app.fileManager.trashFile(file);
+		} else {
+			await adapter.trashLocal(path);
+		}
+	};
+
+	const removeLocalEmptyDir = async (dirPath: string, isConfig: boolean): Promise<boolean> => {
+		if (!(await adapter.exists(dirPath))) return true;
+		const listed = await adapter.list(dirPath);
+		// 安全底线：若磁盘上仍有任意残留文件或子目录（例如同步期间刚新建的），绝不误删
+		if (listed.files.length > 0 || listed.folders.length > 0) {
+			return false;
+		}
+		check();
+		if (!isConfig) {
+			const folder = vault.getAbstractFileByPath(dirPath);
+			if (folder instanceof TFolder) {
+				await app.fileManager.trashFile(folder);
+				return true;
+			}
+		}
+		await adapter.rmdir(dirPath, false);
+		return true;
+	};
+
+	return {
+		ensureLocalFolder,
+		writeLocalBinary,
+		readLocalBinary,
+		trashLocalPath,
+		removeLocalEmptyDir,
+		verify,
+	};
+}

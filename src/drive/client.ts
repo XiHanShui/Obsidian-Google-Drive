@@ -1,0 +1,549 @@
+import { requestUrl, type RequestUrlResponse } from 'obsidian';
+import { sendChunks } from './resumable';
+import type { RemoteNode } from '../types';
+import { mapConcurrent, sleep } from '../utils/async';
+import { GoogleAuthManager } from './auth';
+import { DRIVE_FOLDER_MIME, toRemoteNode, type DriveApiFile, type DriveChangeItem } from './tree';
+
+export { DRIVE_FOLDER_MIME, toRemoteNode, type DriveApiFile, type DriveChangeItem };
+
+const DRIVE_API_BASE = 'https://www.googleapis.com/';
+const FILE_FIELDS = 'id,name,parents,mimeType,md5Checksum,modifiedTime,size,trashed';
+const MULTIPART_LIMIT_BYTES = 5 * 1024 * 1024;
+const MAX_RETRIES = 4;
+const PARENT_QUERY_BATCH_SIZE = 20;
+
+export class DriveApiError extends Error {
+	readonly status: number;
+	readonly body: string;
+
+	constructor(message: string, status: number, body: string) {
+		super(message);
+		this.name = 'DriveApiError';
+		this.status = status;
+		this.body = body;
+	}
+}
+
+export function escapeDriveQueryValue(value: string): string {
+	return value.replaceAll('\\', '\\\\').replaceAll("'", "\\'");
+}
+
+/**
+ * 手动组装标准 multipart/related 二进制体（不依赖 FormData，确保移动端与桌面端一致）。
+ */
+export function buildMultipartRelatedBody(
+	metadata: Record<string, unknown>,
+	content: ArrayBuffer,
+	contentType: string,
+	boundary: string,
+): ArrayBuffer {
+	const encoder = new TextEncoder();
+	const part1 = encoder.encode(
+		`--${boundary}\r\n` +
+			`Content-Type: application/json; charset=UTF-8\r\n\r\n` +
+			`${JSON.stringify(metadata)}\r\n` +
+			`--${boundary}\r\n` +
+			`Content-Type: ${contentType}\r\n\r\n`,
+	);
+	const part2 = new Uint8Array(content);
+	const closing = encoder.encode(`\r\n--${boundary}--\r\n`);
+
+	const combined = new Uint8Array(part1.length + part2.length + closing.length);
+	combined.set(part1, 0);
+	combined.set(part2, part1.length);
+	combined.set(closing, part1.length + part2.length);
+	return combined.buffer;
+}
+
+function isRetryableResponse(status: number, body: string): boolean {
+	if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
+		return true;
+	}
+	if (
+		status === 403 &&
+		/rateLimitExceeded|userRateLimitExceeded|backendError|sharingRateLimitExceeded/i.test(body)
+	) {
+		return true;
+	}
+	return false;
+}
+
+export function sameRemote(expected: RemoteNode, actual: RemoteNode) {
+	return (
+		actual.id === expected.id &&
+		actual.name === expected.name &&
+		actual.parentId === expected.parentId &&
+		actual.type === expected.type &&
+		!actual.trashed &&
+		actual.md5 === expected.md5 &&
+		actual.modifiedTime === expected.modifiedTime
+	);
+}
+
+export class GoogleDriveClient {
+	constructor(
+		private readonly auth: GoogleAuthManager,
+		private readonly signal?: AbortSignal,
+	) {}
+
+	private ids: string[] = [];
+	private fetchingIds?: Promise<void>;
+
+	private async nextId(): Promise<string> {
+		while (!this.ids.length) {
+			this.fetchingIds ??= this.request('GET', 'drive/v3/files/generateIds?count=32&space=drive')
+				.then((response) => {
+					const { ids } = response.json as { ids: string[] };
+					if (!ids?.length) throw new Error('No Drive file IDs available.');
+					this.ids.push(...ids);
+				})
+				.finally(() => {
+					this.fetchingIds = undefined;
+				});
+			await this.fetchingIds;
+		}
+		return this.ids.pop() as string;
+	}
+
+	async getNode(id: string): Promise<RemoteNode> {
+		const response = await this.request('GET', 'drive/v3/files/' + id + '?fields=' + FILE_FIELDS);
+		return toRemoteNode(response.json as DriveApiFile);
+	}
+
+	async requireUnchanged(node: RemoteNode): Promise<void> {
+		const actual = await this.getNode(node.id);
+		if (!sameRemote(node, actual)) throw new Error('Drive item changed during sync: ' + node.name);
+	}
+
+	private async request(
+		method: string,
+		urlOrPath: string,
+		options: {
+			headers?: Record<string, string>;
+			body?: string | ArrayBuffer;
+			contentType?: string;
+			acceptStatuses?: number[];
+			createId?: string;
+		} = {},
+	): Promise<RequestUrlResponse> {
+		const url = urlOrPath.startsWith('https://')
+			? urlOrPath
+			: new URL(urlOrPath, DRIVE_API_BASE).toString();
+		const acceptStatuses = options.acceptStatuses ?? [];
+		const endpoint = url.split('?')[0] ?? 'Drive';
+
+		let didForceRefresh = false;
+
+		for (let attempt = 0; attempt <= MAX_RETRIES; attempt++) {
+			this.signal?.throwIfAborted();
+			const token = await this.auth.getAccessToken(false);
+			this.signal?.throwIfAborted();
+			const headers: Record<string, string> = {
+				...options.headers,
+				Authorization: `Bearer ${token}`,
+			};
+
+			let response: RequestUrlResponse;
+			try {
+				response = await requestUrl({
+					url,
+					method,
+					headers,
+					body: options.body,
+					contentType: options.contentType,
+					throw: false,
+				});
+			} catch (err) {
+				this.signal?.throwIfAborted();
+				if (method === 'PUT' || method === 'PATCH') throw err;
+				if (attempt < MAX_RETRIES) {
+					const delay = 500 * Math.pow(2, attempt) + Math.random() * 250;
+					await sleep(delay);
+					continue;
+				}
+				throw err;
+			}
+
+			this.signal?.throwIfAborted();
+			if (
+				(response.status >= 200 && response.status < 300) ||
+				acceptStatuses.includes(response.status)
+			) {
+				return response;
+			}
+
+			// 创建成功后响应丢失，使用同一预分配 ID 重试可能得到 409。
+			if (response.status === 409 && options.createId && attempt > 0) {
+				return this.request('GET', 'drive/v3/files/' + options.createId + '?fields=' + FILE_FIELDS);
+			}
+
+			if (response.status === 401 && !didForceRefresh) {
+				didForceRefresh = true;
+				await this.auth.getAccessToken(true);
+				continue;
+			}
+
+			if (
+				attempt < MAX_RETRIES &&
+				((method !== 'PUT' && method !== 'PATCH') ||
+					response.status === 429 ||
+					response.status === 403) &&
+				isRetryableResponse(response.status, response.text)
+			) {
+				const retryAfterSec = Number(
+					response.headers['retry-after'] ?? response.headers['Retry-After'] ?? 0,
+				);
+				const backoffMs =
+					retryAfterSec > 0 ? retryAfterSec * 1000 : 500 * Math.pow(2, attempt) + Math.random() * 300;
+				await sleep(backoffMs);
+				continue;
+			}
+
+			throw new DriveApiError(
+				`Google Drive API ${method} ${endpoint} failed (${response.status}): ${response.text}`,
+				response.status,
+				response.text,
+			);
+		}
+
+		throw new DriveApiError(`Google Drive API ${method} ${endpoint} exhausted retries.`, 503, '');
+	}
+
+	async findOrCreateRootFolder(vaultFolderName: string): Promise<string> {
+		const escapedName = escapeDriveQueryValue(vaultFolderName);
+
+		// 1. 优先按自定义 appProperties 定位（即使用户在 Drive 网页改名/移动了目录也能找到）
+		const byPropQuery = `appProperties has { key='obsidianGDriveSyncRoot' and value='${escapedName}' } and mimeType='${DRIVE_FOLDER_MIME}' and trashed=false`;
+		const propResp = await this.listFilesByQuery(byPropQuery, 10);
+		if (propResp.length > 1) throw new Error('Multiple Drive sync roots match this name.');
+		if (propResp[0]?.id) {
+			return propResp[0].id;
+		}
+
+		// 2. 兜底按根目录同名文件夹查找并补写标记
+		const byNameQuery = `name='${escapedName}' and 'root' in parents and mimeType='${DRIVE_FOLDER_MIME}' and trashed=false`;
+		const nameResp = await this.listFilesByQuery(byNameQuery, 10);
+		if (nameResp.length > 1) throw new Error('Multiple Drive folders match this name.');
+		if (nameResp[0]?.id) {
+			const existingId = nameResp[0].id;
+			await this.request('PATCH', `drive/v3/files/${existingId}?fields=id`, {
+				contentType: 'application/json',
+				body: JSON.stringify({
+					appProperties: { obsidianGDriveSyncRoot: vaultFolderName },
+				}),
+			});
+			return existingId;
+		}
+
+		// 3. 新建根目录
+		const id = await this.nextId();
+		const created = await this.request('POST', `drive/v3/files?fields=id`, {
+			createId: id,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				id,
+				name: vaultFolderName,
+				mimeType: DRIVE_FOLDER_MIME,
+				description: `Obsidian Vault: ${vaultFolderName}`,
+				appProperties: {
+					obsidianGDriveSyncRoot: vaultFolderName,
+				},
+			}),
+		});
+		const data = created.json as { id: string };
+		return data.id;
+	}
+
+	async verifyFolderExists(folderId: string): Promise<boolean> {
+		try {
+			const resp = await this.request('GET', `drive/v3/files/${folderId}?fields=id,trashed,mimeType`);
+			const data = resp.json as {
+				id?: string;
+				trashed?: boolean;
+				mimeType?: string;
+			};
+			return Boolean(data.id && !data.trashed && data.mimeType === DRIVE_FOLDER_MIME);
+		} catch (err) {
+			if (err instanceof DriveApiError && err.status === 404) {
+				return false;
+			}
+			throw err;
+		}
+	}
+
+	private async listFilesByQuery(query: string, pageSize = 1000): Promise<DriveApiFile[]> {
+		const files: DriveApiFile[] = [];
+		let pageToken: string | undefined;
+
+		do {
+			const params = new URLSearchParams({
+				q: query,
+				fields: `nextPageToken,incompleteSearch,files(${FILE_FIELDS})`,
+				pageSize: String(pageSize),
+				spaces: 'drive',
+			});
+			if (pageToken) params.set('pageToken', pageToken);
+
+			const resp = await this.request('GET', `drive/v3/files?${params.toString()}`);
+			const payload = resp.json as {
+				files?: DriveApiFile[];
+				incompleteSearch?: boolean;
+				nextPageToken?: string;
+			};
+			if (payload.incompleteSearch) throw new Error('Incomplete Drive listing. Sync stopped.');
+			if (payload.files) {
+				files.push(...payload.files);
+			}
+			pageToken = payload.nextPageToken;
+		} while (pageToken);
+
+		return files;
+	}
+
+	/**
+	 * 从 rootFolderId 出发按层批量列举整个子树（仅拉取当前 Vault，绝不扫描 Drive 中无关文件）。
+	 */
+	async listSubtree(rootFolderId: string): Promise<Record<string, RemoteNode>> {
+		const nodes: Record<string, RemoteNode> = {};
+		let frontier: string[] = [rootFolderId];
+		const visitedFolders = new Set<string>([rootFolderId]);
+
+		while (frontier.length > 0) {
+			const batches: string[][] = [];
+			for (let i = 0; i < frontier.length; i += PARENT_QUERY_BATCH_SIZE) {
+				batches.push(frontier.slice(i, i + PARENT_QUERY_BATCH_SIZE));
+			}
+
+			const nextFrontier: string[] = [];
+			await mapConcurrent(batches, 4, async (batch) => {
+				const parentExpr = batch.map((id) => `'${escapeDriveQueryValue(id)}' in parents`).join(' or ');
+				const query = `(${parentExpr}) and trashed=false`;
+				const children = await this.listFilesByQuery(query, 1000);
+				for (const child of children) {
+					const node = toRemoteNode(child);
+					nodes[node.id] = node;
+					if (node.type === 'folder' && !visitedFolders.has(node.id)) {
+						visitedFolders.add(node.id);
+						nextFrontier.push(node.id);
+					}
+				}
+			});
+
+			frontier = nextFrontier;
+		}
+
+		return nodes;
+	}
+
+	async getStartPageToken(): Promise<string> {
+		const resp = await this.request('GET', 'drive/v3/changes/startPageToken');
+		const data = resp.json as { startPageToken: string };
+		return data.startPageToken;
+	}
+
+	async listChanges(
+		startPageToken: string,
+	): Promise<{ changes: DriveChangeItem[]; newStartPageToken: string }> {
+		const changes: DriveChangeItem[] = [];
+		let pageToken: string | undefined = startPageToken;
+		let newStartPageToken = startPageToken;
+
+		while (pageToken) {
+			const params = new URLSearchParams({
+				pageToken,
+				pageSize: '1000',
+				includeRemoved: 'true',
+				spaces: 'drive',
+				fields: `nextPageToken,newStartPageToken,changes(fileId,removed,file(${FILE_FIELDS}))`,
+			});
+			const resp = await this.request('GET', `drive/v3/changes?${params.toString()}`);
+			const payload = resp.json as {
+				changes?: DriveChangeItem[];
+				nextPageToken?: string;
+				newStartPageToken?: string;
+			};
+			if (payload.changes) {
+				changes.push(...payload.changes);
+			}
+			if (payload.newStartPageToken) {
+				newStartPageToken = payload.newStartPageToken;
+			}
+			pageToken = payload.nextPageToken;
+		}
+
+		return { changes, newStartPageToken };
+	}
+
+	async createFolder(name: string, parentId: string): Promise<RemoteNode> {
+		const id = await this.nextId();
+		const resp = await this.request('POST', `drive/v3/files?fields=${encodeURIComponent(FILE_FIELDS)}`, {
+			createId: id,
+			contentType: 'application/json',
+			body: JSON.stringify({
+				id,
+				name,
+				mimeType: DRIVE_FOLDER_MIME,
+				parents: [parentId],
+			}),
+		});
+		return toRemoteNode(resp.json as DriveApiFile);
+	}
+
+	async uploadFile(
+		name: string,
+		parentId: string,
+		content: ArrayBuffer,
+		mimeType: string,
+		modifiedTimeMs?: number,
+	): Promise<RemoteNode> {
+		const id = await this.nextId();
+		const metadata: Record<string, unknown> = {
+			id,
+			name,
+			mimeType,
+			parents: [parentId],
+		};
+		if (modifiedTimeMs) {
+			metadata.modifiedTime = new Date(modifiedTimeMs).toISOString();
+		}
+
+		if (content.byteLength > MULTIPART_LIMIT_BYTES) {
+			return this.uploadResumable('POST', 'upload/drive/v3/files', metadata, content, mimeType);
+		}
+
+		const boundary = `gdrive_sync_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+		const body = buildMultipartRelatedBody(metadata, content, mimeType, boundary);
+		const resp = await this.request(
+			'POST',
+			`upload/drive/v3/files?uploadType=multipart&fields=${encodeURIComponent(FILE_FIELDS)}`,
+			{
+				createId: id,
+				contentType: `multipart/related; boundary=${boundary}`,
+				body,
+			},
+		);
+		return toRemoteNode(resp.json as DriveApiFile);
+	}
+
+	async updateFile(
+		fileId: string,
+		content: ArrayBuffer,
+		mimeType: string,
+		modifiedTimeMs?: number,
+	): Promise<RemoteNode> {
+		const metadata: Record<string, unknown> = {};
+		if (modifiedTimeMs) {
+			metadata.modifiedTime = new Date(modifiedTimeMs).toISOString();
+		}
+
+		if (content.byteLength > MULTIPART_LIMIT_BYTES) {
+			return this.uploadResumable(
+				'PATCH',
+				`upload/drive/v3/files/${fileId}`,
+				metadata,
+				content,
+				mimeType,
+			);
+		}
+
+		const boundary = `gdrive_sync_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+		const body = buildMultipartRelatedBody(metadata, content, mimeType, boundary);
+		const resp = await this.request(
+			'PATCH',
+			`upload/drive/v3/files/${fileId}?uploadType=multipart&fields=${encodeURIComponent(FILE_FIELDS)}`,
+			{
+				contentType: `multipart/related; boundary=${boundary}`,
+				body,
+			},
+		);
+		return toRemoteNode(resp.json as DriveApiFile);
+	}
+
+	private async uploadResumable(
+		method: 'POST' | 'PATCH',
+		path: string,
+		metadata: Record<string, unknown>,
+		content: ArrayBuffer,
+		mimeType: string,
+	): Promise<RemoteNode> {
+		const initResp = await this.request(
+			method,
+			`${path}?uploadType=resumable&fields=${encodeURIComponent(FILE_FIELDS)}`,
+			{
+				contentType: 'application/json; charset=UTF-8',
+				createId: typeof metadata.id === 'string' ? metadata.id : undefined,
+				headers: {
+					'X-Upload-Content-Type': mimeType,
+					'X-Upload-Content-Length': String(content.byteLength),
+				},
+				body: JSON.stringify(metadata),
+			},
+		);
+
+		const sessionUri = initResp.headers['location'] ?? initResp.headers['Location'];
+		if (!sessionUri) {
+			if (metadata.id && initResp.text && (initResp.json as DriveApiFile).id === metadata.id)
+				return toRemoteNode(initResp.json as DriveApiFile);
+			throw new DriveApiError('Resumable upload did not return a Location header.', 500, initResp.text);
+		}
+
+		const file = await sendChunks(content, (range, body) =>
+			this.request('PUT', sessionUri, {
+				contentType: mimeType,
+				headers: { 'Content-Range': range },
+				body,
+				acceptStatuses: [308],
+			}),
+		);
+		return toRemoteNode(file);
+	}
+
+	async moveOrRename(
+		fileId: string,
+		options: {
+			name?: string;
+			addParentId?: string;
+			removeParentId?: string;
+		},
+	): Promise<RemoteNode> {
+		const params = new URLSearchParams({ fields: FILE_FIELDS });
+		if (options.addParentId && options.addParentId !== options.removeParentId) {
+			params.set('addParents', options.addParentId);
+			if (options.removeParentId) {
+				params.set('removeParents', options.removeParentId);
+			}
+		}
+		const bodyObj: Record<string, unknown> = {};
+		if (options.name !== undefined) {
+			bodyObj.name = options.name;
+		}
+
+		const resp = await this.request('PATCH', `drive/v3/files/${fileId}?${params.toString()}`, {
+			contentType: 'application/json',
+			body: JSON.stringify(bodyObj),
+		});
+		return toRemoteNode(resp.json as DriveApiFile);
+	}
+
+	/** 移入 Drive 回收站（比永久 DELETE 更安全，且文件夹会自动级联子树） */
+	async trashFile(fileId: string): Promise<void> {
+		try {
+			await this.request('PATCH', `drive/v3/files/${fileId}?fields=id,trashed`, {
+				contentType: 'application/json',
+				body: JSON.stringify({ trashed: true }),
+			});
+		} catch (err) {
+			// 若远端本来就不存在，视为已删除（幂等）
+			if (err instanceof DriveApiError && err.status === 404) {
+				return;
+			}
+			throw err;
+		}
+	}
+
+	async downloadFile(fileId: string): Promise<ArrayBuffer> {
+		const resp = await this.request('GET', `drive/v3/files/${fileId}?alt=media`);
+		return resp.arrayBuffer;
+	}
+}

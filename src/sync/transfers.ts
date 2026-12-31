@@ -1,0 +1,92 @@
+import type { GoogleDriveClient } from '../drive/client';
+import type { LocalFileEntry, RemoteFileEntry, RemoteNode, SyncState } from '../types';
+import { md5 } from '../utils/md5';
+import { baseNameOf, buildConflictPath, inferMimeType, parentPathOf } from '../utils/path';
+import { requireRoot } from './remote';
+import type { localFiles } from './local';
+
+export function rememberFile(
+	state: SyncState,
+	path: string,
+	remote: RemoteFileEntry | RemoteNode,
+	local: { mtime: number; size: number; md5: string },
+) {
+	if (remote.md5 && remote.md5 !== local.md5) throw new Error('Drive content changed: ' + path);
+	state.base[path] = {
+		id: remote.id,
+		parentId: remote.parentId,
+		type: 'file',
+		path,
+		localMtime: local.mtime,
+		localSize: local.size,
+		md5: local.md5,
+		remoteModifiedTime: remote.modifiedTime,
+	};
+}
+
+export function transfers(
+	state: SyncState,
+	drive: GoogleDriveClient,
+	local: ReturnType<typeof localFiles>,
+	ensureFolder: (path: string) => Promise<string>,
+	check: () => void,
+) {
+	async function fetchFile(remote: RemoteFileEntry) {
+		check();
+		const content = await drive.downloadFile(remote.id);
+		check();
+		const hash = md5(content);
+		if (remote.md5 && hash !== remote.md5) throw new Error('Download checksum mismatch: ' + remote.path);
+		return { content, hash, mtime: Date.parse(remote.modifiedTime) || Date.now() };
+	}
+
+	async function download(remote: RemoteFileEntry, isConfig: boolean) {
+		const { content, hash, mtime } = await fetchFile(remote);
+		const stat = await local.writeLocalBinary(remote.path, content, mtime, isConfig);
+		rememberFile(state, remote.path, remote, { ...stat, md5: hash });
+	}
+
+	async function upload(file: LocalFileEntry, id?: string, verifyRoot = false) {
+		const { path, isConfig, mtime } = file;
+		const parent = id ? '' : await ensureFolder(parentPathOf(path));
+		const content = await local.readLocalBinary(path, isConfig);
+		if (md5(content) !== file.md5) throw new Error('Local content changed: ' + path);
+		if (id) {
+			const expected = state.remoteNodes[id];
+			if (!expected) throw new Error('Missing Drive metadata.');
+			if (verifyRoot) {
+				await Promise.all([requireRoot(drive, state.rootFolderId), drive.requireUnchanged(expected)]);
+			} else await drive.requireUnchanged(expected);
+		}
+		check();
+		const mime = inferMimeType(path);
+		const node = id
+			? await drive.updateFile(id, content, mime, mtime)
+			: await drive.uploadFile(baseNameOf(path), parent, content, mime, mtime);
+		rememberFile(state, path, node, file);
+		state.remoteNodes[node.id] = node;
+	}
+
+	async function conflict(file: LocalFileEntry, remote: RemoteFileEntry, device: string) {
+		if (file.isConfig) throw new Error('Configuration conflict. Review both copies before syncing.');
+		const { content, hash, mtime } = await fetchFile(remote);
+		const path = buildConflictPath(file.path, device);
+		if (state.base[path]) throw new Error('Conflict copy exists: ' + path);
+		const stat = await local.writeLocalBinary(path, content, mtime, false, true);
+		const parent = await ensureFolder(parentPathOf(path));
+		check();
+		const copy = await drive.uploadFile(
+			baseNameOf(path),
+			parent,
+			content,
+			inferMimeType(path),
+			stat.mtime,
+		);
+		rememberFile(state, path, copy, { ...stat, md5: hash });
+		state.remoteNodes[copy.id] = copy;
+		await upload(file, remote.id);
+		return path;
+	}
+
+	return { download, upload, conflict };
+}

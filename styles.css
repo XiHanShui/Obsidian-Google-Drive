@@ -1,0 +1,56 @@
+@keyframes gdrive-spin {
+	from {
+		transform: rotate(0deg);
+	}
+	to {
+		transform: rotate(360deg);
+	}
+}
+
+.gdrive-sync-spin svg {
+	animation: gdrive-spin 1.6s linear infinite;
+}
+
+.gdrive-status-bar {
+	cursor: pointer;
+	display: inline-flex;
+	align-items: center;
+	gap: 4px;
+}
+
+.gdrive-status-bar.is-error {
+	color: var(--text-error);
+}
+
+.gdrive-status-bar.is-conflict {
+	color: var(--text-warning);
+}
+
+.gdrive-modal-list {
+	max-height: 280px;
+	overflow-y: auto;
+	border: 1px solid var(--background-modifier-border);
+	border-radius: var(--radius-s);
+	padding: 8px 12px;
+	margin: 10px 0 16px;
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+}
+
+.gdrive-modal-list ul {
+	margin: 0;
+	padding-left: 18px;
+}
+
+.gdrive-modal-list li {
+	margin: 2px 0;
+	overflow-wrap: anywhere;
+}
+
+.gdrive-transfer-textarea {
+	width: 100%;
+	min-height: 110px;
+	font-family: var(--font-monospace);
+	font-size: var(--font-ui-smaller);
+	margin-bottom: 12px;
+}

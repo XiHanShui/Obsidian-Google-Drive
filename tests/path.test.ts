@@ -1,0 +1,69 @@
+import { describe, expect, it } from 'vitest';
+import {
+	ancestorDirsOf,
+	buildConflictPath,
+	createPathFilter,
+	normalizeVaultPath,
+	parseIgnorePatterns,
+} from '../src/utils/path';
+
+describe('path utilities', () => {
+	it('normalizes separators and Unicode NFD to NFC', () => {
+		const nfd = 'Cafe\u0301/no\u0308te.md';
+		expect(normalizeVaultPath(`/${nfd}\\`)).toBe(
+			'Café/nöte.md'.normalize('NFC'),
+		);
+		expect(ancestorDirsOf('a/b/c/note.md')).toEqual(['a', 'a/b', 'a/b/c']);
+	});
+
+	it('builds conflict paths preserving directory and extension', () => {
+		const fixedDate = new Date(2026, 11, 31, 13, 5, 9);
+		expect(buildConflictPath('notes/daily.md', 'MacBook Pro', fixedDate)).toBe(
+			'notes/daily (conflict MacBook-Pro 2026-12-31 13-05-09).md',
+		);
+		expect(buildConflictPath('README', '', fixedDate)).toBe(
+			'README (conflict 2026-12-31 13-05-09)',
+		);
+	});
+
+	it('excludes .obsidian by default and enforces strict whitelist when enabled', () => {
+		const filterOff = createPathFilter({
+			configDir: '.obsidian',
+			pluginId: 'obsidian-gdrive-sync',
+			syncConfigDir: false,
+			ignorePatterns: parseIgnorePatterns('private/**\n*.tmp\n# comment'),
+		});
+
+		expect(filterOff('notes/a.md', 'file')).toBe(true);
+		expect(filterOff('.obsidian/app.json', 'file')).toBe(false);
+		expect(filterOff('private/secret.md', 'file')).toBe(false);
+		expect(filterOff('draft.tmp', 'file')).toBe(false);
+		expect(filterOff('.git/HEAD', 'file')).toBe(false);
+
+		const filterOn = createPathFilter({
+			configDir: '.obsidian',
+			pluginId: 'obsidian-gdrive-sync',
+			syncConfigDir: true,
+			ignorePatterns: [],
+		});
+
+		expect(filterOn('.obsidian/app.json', 'file')).toBe(true);
+		expect(filterOn('.obsidian/workspace.json', 'file')).toBe(false);
+		expect(filterOn('.obsidian/workspace-mobile.json', 'file')).toBe(false);
+		expect(filterOn('.obsidian/graph.json', 'file')).toBe(false);
+		expect(filterOn('.obsidian/snippets/custom.css', 'file')).toBe(true);
+		for (const file of ['data.json', 'main.js', 'manifest.json']) {
+			expect(filterOn('.obsidian/plugins/other-plugin/' + file, 'file')).toBe(false);
+		}
+		// 硬编码保护：本插件自身目录在任何情况下都不允许同步
+		expect(
+			filterOn('.obsidian/plugins/obsidian-gdrive-sync/data.json', 'file'),
+		).toBe(false);
+		expect(
+			filterOn('.obsidian/plugins/obsidian-gdrive-sync/local-state.json', 'file'),
+		).toBe(false);
+		expect(
+			filterOn('.obsidian/plugins/obsidian-gdrive-sync', 'folder'),
+		).toBe(false);
+	});
+});
