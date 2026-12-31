@@ -1,7 +1,7 @@
 import type { App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
 import type { SyncStore } from '../state/sync-store';
-import type { PluginSettings, SyncPlan, SyncProgress, SyncState } from '../types';
+import type { PluginSettings, SyncProgress, SyncState } from '../types';
 import { ancestorDirsOf, isConfigPath, syncFilter } from '../utils/path';
 import { foldDirectoryMove } from './directory-moves';
 import { reserveCopies } from './effects';
@@ -29,7 +29,7 @@ export interface SyncContext {
 	onProgress?: (progress: SyncProgress) => void;
 }
 
-export async function prepareSync(options: SyncContext, state: SyncState, copyDate = new Date(), reviewed?: SyncPlan) {
+export async function prepareSync(options: SyncContext, state: SyncState, copyDate = new Date(), reviewed?: ReadonlySet<string>) {
 	const { app, store, settings, pluginId, drive, accountId, onProgress, signal } = options;
 	const check = () => signal?.throwIfAborted();
 	const { vault } = app;
@@ -79,16 +79,7 @@ export async function prepareSync(options: SyncContext, state: SyncState, copyDa
 		? {} : previous || resumePath || reviewed ? { ...state.base } : state.base;
 	if (reviewed) {
 		// 受影响文件和无 Vault 事件的配置不能只靠时间戳判断。
-		for (const action of reviewed.actions) {
-			if ('path' in action) delete cached[action.path];
-			else {
-				delete cached[action.fromPath];
-				delete cached[action.toPath];
-				if (action.kind === 'renameFolder') {
-					for (const path of action.descendants) delete cached[path];
-				}
-			}
-		}
+		for (const path of reviewed) delete cached[path];
 		if (syncConfigDir) {
 			for (const path of Object.keys(cached)) if (isConfigPath(path, configDir)) delete cached[path];
 		}

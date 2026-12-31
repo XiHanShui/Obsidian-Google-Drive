@@ -1,7 +1,8 @@
 import type { GoogleAuthManager } from '../drive/auth';
 import { type ConfigChoices, compareConfig, resolveConfig } from './config-conflicts';
-import type { SyncPlan, SyncState } from '../types';
+import type { SyncAction, SyncPlan, SyncState } from '../types';
 import { prepareSync, verifyReviewRoot, type Prepared, type SyncContext } from './prepare';
+import type { localFiles } from './local';
 import { applyReceiptChoice } from './receive-only';
 import { requireRoot, ROOT_ERROR, SyncCheckError } from './remote';
 
@@ -47,20 +48,30 @@ function reviewData(p: Prepared, changed: boolean, options: SyncContext): Review
 }
 
 // 异步读盘完成顺序可能不同，比较内容时忽略动作排列顺序。
-function signature(data: Prepared, decision: Exclude<Decision, false>) {
-	const { state, snapshot } = data;
+function reviewEffects(data: Prepared, decision: Exclude<Decision, false>) {
+	const { state, snapshot, checkpoint } = data;
+	const trashed = 'trashed' in checkpoint ? checkpoint.trashed : undefined;
 	const plan = decision === 'receive' ? data.receivePlan :
 		typeof decision === 'object' ? resolveConfig(data.plan, decision.config) : data.plan;
 	if (!plan) throw new Error('Preview downloads again.');
 	// 合并目录操作后，动作本身不再携带各子项的版本。
+	const paths = new Set<string>();
 	const versions: string[] = [];
 	const capture = (source: string, local = source) => {
 		const path = source.replace(/\/$/, '');
+		const localPath = local.replace(/\/$/, '');
+		paths.add(localPath);
 		const base = state.base[path];
-		versions.push(JSON.stringify([path, base && state.remoteNodes[base.id], snapshot.files[local]]));
+		const node = trashed?.get(path) ?? (base && state.remoteNodes[base.id]);
+		versions.push(JSON.stringify([path, node, snapshot.files[localPath] ?? snapshot.folders[localPath]]));
 	};
 	for (const path of [...plan.deletePreview.local, ...plan.deletePreview.remote]) capture(path);
 	for (const action of plan.actions) {
+		if ('path' in action) paths.add(action.path);
+		else {
+			paths.add(action.fromPath);
+			paths.add(action.toPath);
+		}
 		if ('remote' in action) {
 			const { id } = action.remote;
 			versions.push(JSON.stringify([id, state.remoteNodes[id]?.version]));
@@ -72,12 +83,13 @@ function signature(data: Prepared, decision: Exclude<Decision, false>) {
 			capture(path, onDrive ? toPath + path.slice(fromPath.length) : path);
 		}
 	}
-	return JSON.stringify([
+	const signature = JSON.stringify([
 		typeof decision === 'object' ? 'sync' : decision, versions.sort(), data.targetFile?.nodes,
 		state.rootFolderId, state.revision, state.target, state.pendingMerge, data.checkpoint.folderName,
 		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
 		plan.summary.skipped,
 	]);
+	return { signature, paths };
 }
 
 async function recheckAccount(auth: SyncExecutorOptions['auth'], accountId: string) {
@@ -113,6 +125,49 @@ function requiresReview(current: Prepared, request: SyncExecutorOptions) {
 		local.some(p => p.endsWith('/')) || remote.some(p => p.endsWith('/'));
 }
 
+export function deletionApproval({ plan, checkpoint, state }: Prepared, drive: SyncContext['drive']) {
+	const { local, remote } = plan.deletePreview;
+	if (!local.length && !remote.length) return;
+	const trashed = 'trashed' in checkpoint ? checkpoint.trashed : undefined;
+	async function verifyLocalDeletion(path: string, emptyDir: boolean) {
+		const expected = trashed?.get(path);
+		if (!expected) {
+			// 移入库内其他路径的项目仍可见，只清理已完成移动的旧路径。
+			const base = state.base[path];
+			if (!base && emptyDir) return;
+			const moved = base && state.remoteNodes[base.id];
+			if (!moved) throw new Error('Missing Drive deletion evidence: ' + path);
+			await drive.requireUnchanged(moved);
+			return;
+		}
+		const actual = await drive.getNode(expected.id);
+		if (!actual.trashed || actual.id !== expected.id || actual.name !== expected.name ||
+			actual.type !== expected.type || (expected.version && expected.version !== actual.version) ||
+			(expected.parentId && expected.parentId !== actual.parentId) ||
+			(expected.modifiedTime && expected.modifiedTime !== actual.modifiedTime) ||
+			(expected.md5 && expected.md5 !== actual.md5))
+			throw new Error('Drive trash changed during sync: ' + path);
+	}
+	return {
+		remote: new Set(remote),
+		async removeLocal(
+			action: Extract<SyncAction, { kind: 'localTrash' | 'localRemoveEmptyDir' }>,
+			files: ReturnType<typeof localFiles>,
+		) {
+			const { path, isConfig } = action;
+			await verifyLocalDeletion(path, action.kind === 'localRemoveEmptyDir');
+			if (action.kind === 'localTrash') {
+				await files.trashLocalPath(path, isConfig);
+				delete state.base[path];
+				return true;
+			}
+			const outcome = await files.removeLocalEmptyDir(path, isConfig);
+			if (outcome !== 'protected') delete state.base[path];
+			return outcome === 'removed';
+		},
+	};
+}
+
 export async function approvedSync(request: SyncExecutorOptions) {
 	const { auth, drive, review, signal } = request;
 	const saved = request.loaded ?? await request.store.load();
@@ -141,16 +196,16 @@ export async function approvedSync(request: SyncExecutorOptions) {
 		if (!decision) return;
 		await recheckAccount(auth, accountId);
 		signal?.throwIfAborted();
-		const before = signature(current, decision);
+		const before = reviewEffects(current, decision);
 		const reviewedRoot = current.state.rootFolderId;
 		const latest = await options.store.load();
 		if (latest.rootFolderId !== (current.initial ? '' : reviewedRoot)) throw new SyncCheckError(ROOT_ERROR);
-		current = await prepareSync(options, latest, copyDate, current.plan);
+		current = await prepareSync(options, latest, copyDate, before.paths);
 		if (reviewedRoot && !current.state.rootFolderId) throw new SyncCheckError(ROOT_ERROR);
 		await verifyReviewRoot(drive, current);
 		signal?.throwIfAborted();
 		if (options.pauseRequested?.()) return;
-		if (before !== signature(current, decision)) {
+		if (before.signature !== reviewEffects(current, decision).signature) {
 			changed = true;
 			continue;
 		}
