@@ -66,3 +66,8 @@
 	overflow-wrap: anywhere;
 	user-select: text;
 }
+
+.gdrive-file-actions {
+	display: grid;
+	gap: var(--size-4-2);
+}

@@ -4,6 +4,7 @@ import { ancestorDirsOf, normalizeVaultPath } from '../utils/path';
 export const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
 
 export interface DriveApiFile {
+	version?: string;
 	id: string;
 	name: string;
 	parents?: string[];

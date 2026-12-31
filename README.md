@@ -71,8 +71,9 @@ When time runs out, or you choose **Review and resume**, the plugin checks for p
 
 - **Preview sync** in settings or the command palette shows transfers, moves, conflicts and proposed deletions on each side. Expand a group for paths. Cancelling leaves files and the sync checkpoint unchanged. Confirmation runs another check and presents a changed plan again. Previously enabled timers continue after closing the preview.
 - **Check health** validates access, the local index, the visible folder tree and any saved change cursor. It reports conflicts and deletions without syncing or resetting the index. **Maintenance → Full rescan and sync** always asks you to review the plan before it applies changes, even for one deletion.
-- Right-click a file to sync it alone, open it in Drive, view the current Drive version, or save a verified copy. Text previews up to 1 MiB open locally for supported formats. Larger files and other formats open in Drive. Single-file sync skips unrelated changes and refuses moves and deletions.
-- **GDrive recovery/** at the vault root is reserved for local copies and excluded from sync. Move a copy out to sync it. Recovery reads the current Drive version. It cannot retrieve a version already overwritten or trashed.
+- Open the file menu → **Drive actions**. Connect or review setup if prompted. Single-file sync skips unrelated changes and refuses moves and deletions. You can still inspect a paused file.
+- **View Drive version** previews supported text up to 1 MiB. Other files open in Drive. **Save Drive copy** retrieves the current accessible version, checks the account, folder chain, file identity and checksum, and leaves the original and sync cursor untouched. Unrelated duplicate names do not block recovery. If the target is ambiguous, moved, inaccessible or changes during download, check Drive and preview vault sync.
+- Copies get unique names under **GDrive recovery/**, excluded from sync. Choose **Open copy** or **Compare with original** to open both files side by side. Move a copy out to sync it. Recovery cannot retrieve overwritten or trashed versions.
 - **Pause Drive sync for this path** excludes one exact path on this device. Renaming the file changes its path. Resume from the file menu or settings. Review both versions before resuming.
 
 ### Choose what to sync

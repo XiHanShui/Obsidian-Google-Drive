@@ -1,28 +1,49 @@
 import { Modal, Notice, TFile, type App, type Menu } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
+import { matchesTarget } from '../sync/remote';
 import { checkHealth } from '../sync/health';
 import type { SyncExecutorOptions } from '../sync/prepare';
-import { cloudFile, readCopy, saveRecoveryCopy } from '../sync/recovery';
-import { normalizeVaultPath, RECOVERY_DIR, syncFilter } from '../utils/path';
+import { cloudFile, readCurrentCopy, writeRecoveryCopy } from '../sync/recovery';
+import { normalizeVaultPath, syncFilter } from '../utils/path';
 import { folderLink } from './review-modal';
 
 export type Tool = { kind: 'health' } | { kind: 'view' | 'recover' | 'open'; path: string };
 
 class ReportModal extends Modal {
+	actions = new Map<string, () => void>();
 	constructor(app: App, private heading: string, private lines: string[], private root?: string, private text?: string) {
 		super(app);
 	}
 	onOpen() {
 		this.setTitle(this.heading);
 		for (const text of this.lines) this.contentEl.createEl('p', { text });
+		const actions = this.actions.size ? this.contentEl.createDiv({ cls: 'gdrive-file-actions' }) : this.contentEl;
+		for (const [text, action] of this.actions) {
+			actions.createEl('button', { text }).onclick = () => {
+				this.close();
+				action();
+			};
+		}
 		if (this.root) folderLink(this.contentEl, this.root);
 		if (this.text !== undefined)
 			this.contentEl.createEl('pre', { cls: 'gdrive-modal-list gdrive-note', text: this.text });
 	}
 }
 
+async function openCopy(app: App, path: string, original?: string) {
+	try {
+		const copy = app.vault.getFileByPath(path);
+		const source = original ? app.vault.getFileByPath(original) : null;
+		if (!copy || (original && !source)) throw new Error();
+		if (source) await app.workspace.getLeaf('tab').openFile(source, { active: true });
+		await app.workspace.getLeaf(source ? 'split' : 'tab').openFile(copy);
+	} catch {
+		new Notice('Could not open the file. Check the original and the saved copy in ' + path);
+	}
+}
+
 export async function showTool(options: SyncExecutorOptions, tool: Tool) {
-	const { app, drive, signal } = options;
+	const { app, signal } = options;
 	const check = () => signal?.throwIfAborted();
 	if (tool.kind === 'health') {
 		try {
@@ -39,20 +60,59 @@ export async function showTool(options: SyncExecutorOptions, tool: Tool) {
 		return;
 	}
 	const remote = await cloudFile(options, tool.path);
-	if (tool.kind === 'recover') {
-		const path = await saveRecoveryCopy(app, drive, remote, check);
-		check();
-		new Notice('Saved a local copy in ' + path, 8000);
-		return;
-	}
 	const url = 'https://drive.google.com/open?id=' + encodeURIComponent(remote.id);
-	if (tool.kind === 'open' || remote.size > 1024 * 1024 || !/\.(md|txt|canvas|json|css|csv)$/i.test(tool.path)) {
+	const preview = remote.md5 && remote.size <= 1024 * 1024 && /\.(md|txt|canvas|json|css|csv)$/i.test(tool.path);
+	if (tool.kind === 'open' || (tool.kind === 'view' && !preview)) {
 		window.open(url, '_blank', 'noopener,noreferrer');
 		return;
 	}
-	const content = await readCopy(drive, remote);
+	const content = await readCurrentCopy(options, remote);
+	if (tool.kind === 'recover') {
+		const path = await writeRecoveryCopy(app, tool.path, content, check);
+		check();
+		const panel = new ReportModal(app, 'Saved a local Drive copy', [tool.path, path]);
+		panel.actions.set('Open copy', () => { void openCopy(app, path); });
+		panel.actions.set('Compare with original', () => { void openCopy(app, path, tool.path); });
+		panel.open();
+		return;
+	}
 	check();
-	new ReportModal(app, 'Drive version', [tool.path, remote.modifiedTime], undefined, new TextDecoder().decode(content)).open();
+	new ReportModal(app, 'Current Drive version', [tool.path, remote.modifiedTime], undefined, new TextDecoder().decode(content)).open();
+}
+
+async function showActions(plugin: GDriveVaultSyncPlugin, path: string) {
+	const lines = [path];
+	const panel = new ReportModal(plugin.app, 'Drive actions', lines);
+	if (!plugin.auth.hasCredentials()) {
+		panel.actions.set('Connect Google Drive', () => plugin.openSetup());
+		return panel.open();
+	}
+	const state = await plugin.store.load().catch(() => null);
+	if (!plugin.auth.hasCredentials()) return;
+	const { settings } = plugin;
+	const vaultName = plugin.app.vault.getName();
+	const bound = state && matchesTarget(state, {
+		accountId: state.target?.accountId ?? '', vaultName, clientId: settings.clientId, scope: settings.oauthScope,
+		folderName: settings.remoteFolderName.trim() || vaultName,
+	});
+	if (!bound || state.pendingMerge) {
+		panel.actions.set('Review vault setup', () => { void plugin.triggerSync({ manual: true, preview: true }); });
+		if (!bound) return panel.open();
+	}
+	lines.push('Retrieve the current accessible Drive version.');
+	const paused = settings.pausedPaths.includes(path);
+	if (!paused && !state.pendingMerge) panel.actions.set('Sync this file with Drive', () => {
+		void plugin.triggerSync({ manual: true, onlyFile: path });
+	});
+	const run = (kind: 'view' | 'recover' | 'open') => {
+		void plugin.triggerSync({ manual: true, tool: { kind, path } });
+	};
+	panel.actions.set('View Drive version', () => run('view'));
+	panel.actions.set('Save Drive copy', () => run('recover'));
+	panel.actions.set('Open in Google Drive', () => run('open'));
+	if (!state.pendingMerge) panel.actions.set(paused ? 'Resume Drive sync for this path' : 'Pause Drive sync for this path',
+		() => { void plugin.togglePaused(path); });
+	panel.open();
 }
 
 export function registerTools(plugin: GDriveVaultSyncPlugin) {
@@ -69,19 +129,7 @@ export function registerTools(plugin: GDriveVaultSyncPlugin) {
 		const path = normalizeVaultPath(file.path);
 		const { settings, app, manifest } = plugin;
 		if (!syncFilter(app.vault.configDir, manifest.id, { ...settings, pausedPaths: [] })(path, 'file')) return;
-		const paused = settings.pausedPaths.includes(path);
-		const item = (label: string, icon: string, action: () => void) =>
-			menu.addItem(i => i.setSection('gdrive-sync').setTitle(label).setIcon(icon).onClick(action));
-		if (!paused) item('Sync this file with Drive', 'refresh-cw', () => {
-			void plugin.triggerSync({ manual: true, onlyFile: path });
-		});
-		const run = (kind: 'view' | 'recover' | 'open') => {
-			void plugin.triggerSync({ manual: true, tool: { kind, path } });
-		};
-		item('View Drive version', 'eye', () => run('view'));
-		item('Save Drive copy in ' + RECOVERY_DIR, 'download', () => run('recover'));
-		item('Open in Google Drive', 'external-link', () => run('open'));
-		item(paused ? 'Resume Drive sync for this path' : 'Pause Drive sync for this path', paused ? 'play' : 'pause',
-			() => { void plugin.togglePaused(path); });
+		menu.addItem(item => item.setSection('gdrive-sync').setTitle('Drive actions').setIcon('cloud')
+			.onClick(() => { void showActions(plugin, path); }));
 	}));
 }

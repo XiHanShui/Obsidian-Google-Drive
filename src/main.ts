@@ -292,6 +292,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		const paused = !!this.settings.automaticPause;
 		const preview = opts.preview || paused;
 		const inspecting = opts.tool || preview;
+		const fileTool = opts.tool && opts.tool.kind !== 'health';
 		let closedPreview = false;
 		this.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
 
@@ -308,13 +309,11 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		};
 
 		try {
-			if (opts.resumeAutomatic) {
-				if (typeof this.settings.automaticPause === 'number') {
-					// 先把到期转为手动暂停，关闭预览或重启都不再触发。
-					this.settings.automaticPause = 'manual';
-					this.scheduler?.refresh();
-					await this.saveData({ ...this.settings, settingsVersion: 2 });
-				}
+			if (opts.resumeAutomatic && typeof this.settings.automaticPause === 'number') {
+				// 先把到期转为手动暂停，关闭预览或重启都不再触发。
+				this.settings.automaticPause = 'manual';
+				this.scheduler?.refresh();
+				await this.saveData({ ...this.settings, settingsVersion: 2 });
 			}
 			const loaded = opts.manual && !opts.resumeAutomatic ? undefined : await this.store.load();
 			signal.throwIfAborted();
@@ -328,7 +327,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				this.setStatus('Drive: Setup required', 'idle');
 				return null;
 			}
-			const accountId = await this.auth.getAccountId();
+			const accountId = await this.auth.getAccountId(fileTool || opts.resumeAutomatic);
 			signal.throwIfAborted();
 			const context = {
 				accountId, signal, app: this.app, pluginId: this.manifest.id,
@@ -397,7 +396,9 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				if (!this.disposed) this.setStatus('GDrive: Cancelled', 'idle');
 				return null;
 			}
-			const message = err instanceof Error ? err.message : String(err);
+			const message = fileTool
+				? 'Unable to verify or open this copy. Check access and preview vault sync to review the account and file path.'
+				: err instanceof Error ? err.message : String(err);
 			this.store.log('error', `Sync failed: ${message}`);
 			this.setStatus('GDrive: Sync error', 'error');
 
