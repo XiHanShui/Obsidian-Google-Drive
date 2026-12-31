@@ -106,6 +106,12 @@ Ignored items, changes to a visible Drive folder during sync, or a failed prereq
 
 Start with **View log** in the plugin settings or **View sync log** in the command palette. Compare your local files with the Drive copies before retrying.
 
+After confirmation, a notice shows verification, transfer progress and saving on desktop and mobile. The result counts completed transfers, folder changes, moves and trash actions. Check the listed conflict copies before editing either version.
+
+If sync stops partway through, check network access and available local storage. Open **Preview sync** to review outstanding changes, especially deletions. The plugin retains the previous cursor and rechecks completed transfers. In receive-only mode use **Sync now → Retry downloads** to keep uploads disabled.
+
+**View sync log** shows the latest failure after a restart. The device-only file `local-failure.json` contains the time, completed counts, up to three affected paths and three copy destinations, and recovery instructions. It excludes note text, credentials and raw server responses. File names can be private. **Clear log** or a successful vault sync clears the summary.
+
 | Problem | What to do |
 | --- | --- |
 | The Drive folder is missing or inaccessible | Restore the folder or your access first. Sync can stop if an item was permanently deleted, moved outside the sync folder, or became inaccessible. |

@@ -54,6 +54,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	}
 	if (!actions.length) {
 		if (options.onlyFile) return finish('ok');
+		onProgress?.({ phase: 'saving', completed: 0, total: 0, detail: 'Saving sync state' });
 		state.lastSyncAt = Date.now();
 		state.changesPageToken = checkpoint.token;
 		check();
@@ -70,14 +71,16 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
 	let received: ((entry: BaseEntry) => Promise<void>) | undefined;
+	// 预留冲突副本路径。写入后丢失响应时，仅复用重新校验过的同一版本。
+	let reserved = false;
+	for (const act of actions) {
+		if (act.kind !== 'conflict' || !act.copyPath || act.copyId) continue;
+		const { id, md5, modifiedTime } = act.remote;
+		(state.recoveryCopies ??= {})[id] = { path: act.copyPath, md5, modifiedTime };
+		reserved = true;
+	}
+	if (reserved || state.pendingMerge) await store.save(state, check);
 	if (state.pendingMerge) {
-		// 先落盘暂停标记和预留路径。即使下载期间卸载，下次也只复用内容校验通过的副本。
-		for (const act of actions) {
-			if (act.kind !== 'conflict' || !act.receive || !act.copyPath) continue;
-			const { id, md5, modifiedTime } = act.remote;
-			(state.recoveryCopies ??= {})[id] = { path: act.copyPath, md5, modifiedTime };
-		}
-		await store.save(state, check);
 		if (actions.some(a => a.kind === 'download' || a.kind === 'localCreateFolder'))
 			received = await store.beginReceipt(state, check);
 		check();
@@ -90,6 +93,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		actions.filter((a): a is Extract<SyncAction, { kind: K }> => a.kind === kind);
 	let completed = unresolved.length;
 	const total = actions.length;
+	onProgress?.({ phase: 'executing', completed, total });
 	const attempt = async (act: SyncAction, work: () => Promise<void>) => {
 		// 只在动作之间暂停，让已发出的写入和冲突副本完整落盘。
 		if (options.pauseRequested?.()) return;
@@ -98,11 +102,9 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			check();
 			await work();
 			pending.delete(path);
-		} catch (error) {
-			const message = pending.has(path) ? 'Configuration unchanged or unverified. Preview again: ' + path
-				: act.kind + ' ' + path + ': ' + (error instanceof Error ? error.message : String(error));
-			result.errors.push(message);
-			store.log('error', message);
+		} catch {
+			// Drive 和磁盘异常可能包含响应正文或凭据。只传递计划中的相对路径。
+			result.errors.push(path);
 		}
 		if (!signal?.aborted)
 			onProgress?.({ phase: 'executing', completed: ++completed, total, detail: path });
@@ -207,7 +209,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 					return;
 				}
 				await transfer.conflict(act, result);
-				if (!act.copyId) store.log('warn', 'Saved conflict copy: ' + act.copyPath);
 				await transfer.upload(act.local, act.remote.id);
 				result.uploads++;
 				if (state.recoveryCopies) delete state.recoveryCopies[act.remote.id];
@@ -282,11 +283,19 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const paused = options.pauseRequested?.() && completed < total;
 	if (pending.size) result.configConflicts = [...pending];
 	if (!options.onlyFile) state.configConflicts = result.configConflicts;
+	const { changesPageToken, lastSyncAt } = state;
 	if (!paused && !result.errors.length && !pending.size && !options.onlyFile) {
 		state.changesPageToken = checkpoint.token;
 		state.lastSyncAt = Date.now();
 	}
-	await store.save(state, check);
+	try {
+		await store.save(state, check);
+	} catch {
+		check();
+		// 写入可能已经截断索引。只补存已完成的动作，保留旧游标供下次重放。
+		result.errors.push('Local index');
+		await store.save({ ...state, changesPageToken, lastSyncAt }, check);
+	}
 	if (paused && !result.errors.length) return finish('paused');
 	if (!result.errors.length && !options.onlyFile && !signal?.aborted) await options.onCommitted?.(state.base);
 	return finish(result.errors.length || unresolved.length ? 'partial' : 'ok');

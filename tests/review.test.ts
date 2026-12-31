@@ -625,3 +625,41 @@ it('protects completed files when a parallel download is still in flight at unlo
 	expect(await adapter.exists('first')).toBe(false);
 	expect(await adapter.read('slow')).toBe('later');
 });
+
+it('rechecks both sides after an interrupted conflict upload without creating another copy', async () => {
+	const { run, drive, cloud, adapter, store } = setup({ 'a.md': 'my edit' }, { 'a.md': 'Drive edit' });
+	const stop = new AbortController();
+	drive.uploadFile.mockImplementationOnce(async (name, _parent, content) => {
+		cloud[name] = new TextDecoder().decode(content);
+		stop.abort(new Error('unloaded'));
+		throw new Error('Lost response');
+	});
+	await expect(run({ signal: stop.signal })).rejects.toThrow('unloaded');
+	const copy = Object.keys(cloud).find(path => path !== 'a.md')!;
+	expect(await adapter.read(copy)).toBe('Drive edit');
+	expect((await store.load()).changesPageToken).toBe('');
+	const restart = new SyncStore(adapter as never, '.obsidian', 'test');
+	const retry = () => run({ store: restart, preview: true });
+	expect(await retry()).toMatchObject({ status: 'ok', uploads: 1, downloads: 0 });
+	expect(await retry()).toMatchObject({ status: 'ok', uploads: 0, downloads: 0 });
+	expect(drive.uploadFile).toHaveBeenCalledOnce();
+	expect(drive.downloadFile).toHaveBeenCalledOnce();
+	expect(cloud).toEqual({ 'a.md': 'my edit', [copy]: 'Drive edit' });
+});
+
+it('retains the previous checkpoint and completed transfers when saving the index is interrupted', async () => {
+	const { run, adapter, store, drive } = setup({ 'a.md': 'original' }, { 'a.md': 'original' });
+	await run();
+	const before = await store.load();
+	await adapter.write('a.md', 'changed');
+	const write = adapter.write.getMockImplementation()!;
+	adapter.write.mockImplementationOnce(async (path, text) => {
+		await write(path, text.slice(0, 4));
+		throw new Error('Interrupted write');
+	});
+	expect(await run()).toMatchObject({ status: 'partial', uploads: 1 });
+	const restart = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await restart.load()).toMatchObject({ lastSyncAt: before.lastSyncAt, changesPageToken: before.changesPageToken });
+	expect(await run({ store: restart })).toMatchObject({ status: 'ok', uploads: 0 });
+	expect(drive.updateFile).toHaveBeenCalledOnce();
+});

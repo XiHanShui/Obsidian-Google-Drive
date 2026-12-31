@@ -68,8 +68,9 @@ export async function reserveCopies(
 			const pending = plan.actions.find(a => a.kind === 'uploadCreate' && a.path === saved.path && a.local.md5 === version.md5);
 			const pendingUpload = pending || saved.path === pendingCopy;
 			const copy = remote.files[saved.path];
-			const onBoth = saved.copyId && copy?.id === saved.copyId && copy.md5 === version.md5 &&
-				state.base[saved.path]?.id === saved.copyId;
+			const onBoth = copy && copy.md5 === version.md5 && (saved.copyId
+				? copy.id === saved.copyId && state.base[saved.path]?.id === saved.copyId
+				: !state.base[saved.path] && plan.actions.some(a => a.kind === 'converge' && a.path === saved.path));
 			const recovery = !saved.copyId && saved.path === RECOVERY_DIR + '/' + baseNameOf(saved.path);
 			if ((onBoth || recovery || pendingUpload) && await vault.adapter.exists(saved.path) &&
 				md5(await vault.adapter.readBinary(saved.path)) === version.md5) {
@@ -77,7 +78,7 @@ export async function reserveCopies(
 				if (action.copyPath && (onBoth || pendingUpload)) {
 					if (pending) reused.add(pending);
 					action.copyPath = saved.path;
-					action.copyId = onBoth ? saved.copyId : undefined;
+					action.copyId = onBoth ? copy.id : undefined;
 					continue;
 				}
 			}

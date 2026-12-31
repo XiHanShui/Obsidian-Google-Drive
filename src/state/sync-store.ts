@@ -100,6 +100,7 @@ export class SyncStore {
 	private adapter: DataAdapter;
 	private logs: SyncLogEntry[] = [];
 	private hasReceipt = false;
+	private failure?: SyncLogEntry;
 
 	constructor(adapter: DataAdapter, configDir: string, pluginId: string) {
 		this.adapter = adapter;
@@ -108,6 +109,36 @@ export class SyncStore {
 
 	getStateFilePath(): string {
 		return this.statePath;
+	}
+
+	private get failurePath() {
+		return this.statePath.replace(/local-state\.json$/, 'local-failure.json');
+	}
+
+	async loadFailure() {
+		try {
+			if (!await this.adapter.exists(this.failurePath)) return;
+			const entry = JSON.parse(await this.adapter.read(this.failurePath)) as SyncLogEntry;
+			if (entry.level === 'error' && Number.isFinite(entry.timestamp) &&
+				typeof entry.message === 'string' && entry.message.length <= 1200) this.failure = entry;
+		} catch {
+			this.log('warn', 'Could not read the last failure summary.');
+		}
+	}
+
+	getLastFailure() {
+		return this.failure && new Date(this.failure.timestamp).toLocaleString() + ' · ' + this.failure.message;
+	}
+
+	async saveFailure(message?: string) {
+		if (!message && !this.failure) return;
+		this.failure = message ? { level: 'error', timestamp: Date.now(), message: message.slice(0, 1200) } : undefined;
+		try {
+			if (this.failure) await this.adapter.write(this.failurePath, JSON.stringify(this.failure));
+			else if (await this.adapter.exists(this.failurePath)) await this.adapter.remove(this.failurePath);
+		} catch {
+			this.log('warn', 'Could not update the local failure summary. Check local storage.');
+		}
 	}
 
 	private get cursorPath(): string {
@@ -210,10 +241,11 @@ export class SyncStore {
 	}
 
 	getLogs(): readonly SyncLogEntry[] {
-		return this.logs;
+		return this.failure ? [...this.logs, this.failure] : this.logs;
 	}
 
 	clearLogs(): void {
 		this.logs = [];
+		void this.saveFailure();
 	}
 }
