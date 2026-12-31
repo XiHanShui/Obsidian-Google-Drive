@@ -47,9 +47,8 @@
 	overflow-wrap: anywhere;
 }
 
-.gdrive-transfer-textarea {
+.gdrive-transfer-input {
 	width: 100%;
-	min-height: 110px;
 	font-family: var(--font-monospace);
 	font-size: var(--font-ui-smaller);
 	margin-bottom: 12px;

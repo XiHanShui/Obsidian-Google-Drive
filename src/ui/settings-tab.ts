@@ -2,7 +2,6 @@ import {
 	requireApiVersion,
 	App,
 	Notice,
-	Platform,
 	PluginSettingTab,
 	Setting,
 	type SettingDefinitionRender,
@@ -51,9 +50,11 @@ export class GDriveSettingTab extends PluginSettingTab {
 			rows.push({ name, desc, render });
 		};
 		row('Sync status', '', (s) => {
-			if (!plugin.auth.hasCredentials()) {
-				s.addButton((b) => b.setButtonText('Connect Google Drive').setCta().onClick(() => plugin.openSetup()));
-			}
+			s.addButton((b) => {
+				if (plugin.auth.hasCredentials()) b.setButtonText('Reconnect Google Drive');
+				else b.setButtonText('Connect Google Drive').setCta();
+				b.onClick(() => plugin.openSetup());
+			});
 			void this.diagnostics(s).catch(() =>
 				s.setDesc('Cannot read the index. Review the target before resetting.'),
 			);
@@ -110,94 +111,21 @@ export class GDriveSettingTab extends PluginSettingTab {
 				});
 			},
 		);
-		const credential = (
-			name: string,
-			desc: string,
-			key: 'clientId' | 'clientSecret' | 'refreshToken',
-		) => {
-			row(
-				name,
-				desc,
-				(s) =>
-					void s.addText((t) => {
-						if (key !== 'clientId') t.inputEl.type = 'password';
-						t.setValue(settings[key]).onChange(async (value) => {
-							plugin.auth.clearCachedAccessToken();
-							settings[key] = value.trim();
-							plugin.updateConnectionStatus();
-							await plugin.saveSettings();
-						});
-					}),
-			);
-		};
-		credential('Client ID', 'Use your own Google OAuth desktop client.', 'clientId');
-		credential('Client secret', 'Stored locally in the plugin settings.', 'clientSecret');
-		row(
-			'Drive access scope',
-			'Use a dedicated folder. With drive.file, externally added items may be invisible. Changing access clears the saved refresh token. Sign in again.',
-			(s) => {
-				s.addDropdown((d) =>
-					d
-						.addOption('drive.file', 'App-managed files (drive.file)')
-						.addOption('drive', 'Full Google Drive (drive)')
-						.setValue(settings.oauthScope)
-						.onChange(async (value) => {
-							if (value !== 'drive' && value !== 'drive.file') return;
-							plugin.auth.clearCachedAccessToken();
-							settings.oauthScope = value;
-							settings.refreshToken = '';
-							plugin.updateConnectionStatus();
-							await plugin.saveSettings();
-							this.redraw();
-						}),
-				);
-			},
-		);
-		if (Platform.isDesktopApp)
-			row(
-				'Browser sign-in',
-				'Authorize direct access to Google Drive through a temporary local callback.',
-				(s) => {
-					s.addButton((b) =>
-						b
-							.setButtonText('Sign in with Google')
-							.setCta()
-							.onClick(async () => {
-								if (!settings.clientId || !settings.clientSecret) return plugin.openSetup();
-								plugin.cancelSync();
-								b.setDisabled(true);
-								try {
-									await plugin.auth.authorizeDesktop();
-									plugin.updateConnectionStatus();
-									new Notice('Signed in. Check your sync folder before syncing.');
-									this.redraw();
-								} catch (error) {
-									new Notice(error instanceof Error ? error.message : 'Sign-in failed.');
-								} finally {
-									b.setDisabled(false);
-								}
-							}),
-					);
-				},
-			);
-		credential(
-			'Refresh token',
-			'Keep this private. You can also import credentials from your desktop.',
-			'refreshToken',
-		);
 		row(
 			'Import or export credentials',
-			'Import a Google desktop client or a plugin export. Exported credentials include the client secret and refresh token. Keep them private.',
+			'Exported JSON contains the client secret and refresh token. Keep it private and outside your vault.',
 			(s) => {
 				s.addButton((b) =>
 					b
 						.setButtonText('Export JSON')
-						.onClick(() =>
-							new CredentialTransferModal(this.app, 'export', settings, async () => undefined).open(),
-						),
+						.setDisabled(!plugin.auth.hasCredentials())
+						.onClick(() => {
+							if (plugin.auth.hasCredentials())
+								new CredentialTransferModal(this.app, settings).open();
+						}),
 				).addButton((b) =>
 					b.setButtonText('Import JSON').onClick(() => {
-						plugin.importCredentials();
+						plugin.openSetup(true);
 					}),
 				);
 			},

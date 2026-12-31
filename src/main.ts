@@ -9,8 +9,8 @@ import {
 	type SyncProgress,
 	type SyncResult,
 } from './types';
-import type { DesktopClient, ExportedCredentials } from './drive/credentials';
-import { CredentialTransferModal, SyncLogModal } from './ui/modals';
+import type { ExportedCredentials } from './drive/credentials';
+import { SyncLogModal } from './ui/modals';
 import { DriveSetupModal } from './ui/setup-modal';
 import { GDriveSettingTab } from './ui/settings-tab';
 import { reviewSync } from './ui/review-modal';
@@ -28,11 +28,12 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	private statusBarEl: HTMLElement | null = null;
 	private active?: AbortController;
 	private resetting = false;
+	private savingConnection = false;
 	private disposed = false;
 	private scheduler?: SyncScheduler;
 
 	get isBusy() {
-		return !!this.active || this.resetting;
+		return !!this.active || this.resetting || this.savingConnection;
 	}
 
 	cancelSync() {
@@ -138,38 +139,13 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		}
 	}
 
-	openSetup(client?: DesktopClient) {
-		if (this.disposed) return;
-		if (this.setup) {
-			if (client) this.setup.fillClient(client);
-			return;
-		}
+	openSetup(importJson = false) {
+		if (this.disposed || this.setup) return;
 		this.setup = new DriveSetupModal(this, () => {
 			this.setup = undefined;
-		}, client);
-		this.setup.open();
-	}
-
-	importCredentials(done?: () => void) {
-		const modal = new CredentialTransferModal(this.app, 'import', this.settings, async (result) => {
-			if (this.disposed) return;
-			if (result.kind === 'google') {
-				if (!Platform.isDesktopApp) {
-					throw new Error('Sign in on desktop first, then import the JSON exported by the plugin.');
-				}
-				this.openSetup(result.data);
-				return;
-			}
-			try {
-				await this.applyCredentials(result.data);
-			} catch {
-				throw new Error('Could not save credentials. Check local storage and try again.');
-			}
-			new Notice('Credentials restored. Check your sync folder before syncing.');
-			done?.();
 		});
-		modal.open();
-		return modal;
+		this.setup.open();
+		if (importJson) this.setup.openImport();
 	}
 
 	async applyCredentials(data: ExportedCredentials) {
@@ -181,12 +157,17 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			oauthScope: data.oauthScope ?? 'drive.file',
 			remoteFolderName: data.remoteFolderName?.trim() ?? '',
 		};
-		this.cancelSync();
-		await this.saveData({ ...this.settings, ...next, settingsVersion: 2 });
-		if (this.disposed) return;
-		this.auth.clearCachedAccessToken();
-		Object.assign(this.settings, next);
-		this.scheduler?.refresh();
+		if (this.isBusy) throw new Error('Wait for sync to finish.');
+		this.savingConnection = true;
+		try {
+			await this.saveData({ ...this.settings, ...next, settingsVersion: 2 });
+			if (this.disposed) return;
+			this.auth.clearCachedAccessToken();
+			Object.assign(this.settings, next);
+		} finally {
+			this.savingConnection = false;
+			if (!this.disposed) this.scheduler?.finish();
+		}
 		this.updateConnectionStatus();
 		this.settingsTab.redrawIfOpen();
 	}

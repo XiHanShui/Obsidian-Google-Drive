@@ -1,4 +1,4 @@
-import { Platform, requestUrl } from 'obsidian';
+import { Platform, requestUrl, type RequestUrlParam } from 'obsidian';
 import type { AccessTokenState, OAuthScopeMode, PluginSettings } from '../types';
 
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
@@ -75,6 +75,24 @@ export class AuthError extends Error {
 	}
 }
 
+// 请求异常和 JSON 解析错误可能带有原始凭据，只向调用方返回安全的错误。
+async function authRequest<T>(params: RequestUrlParam): Promise<T> {
+	try {
+		const response = await requestUrl({ ...params, throw: false });
+		if (response.status < 200 || response.status >= 300) {
+			throw new AuthError(
+				`Google authorization failed (HTTP ${response.status}). Check your connection and try signing in again.`,
+				response.status,
+				[400, 401, 403].includes(response.status),
+			);
+		}
+		return response.json as T;
+	} catch (error) {
+		if (error instanceof AuthError) throw error;
+		throw new AuthError('Unable to verify Google authorization. Check your connection and try again.', 500, false);
+	}
+}
+
 export class GoogleAuthManager {
 	private accessToken: AccessTokenState = { token: '', expiresAt: 0 };
 	private accountId = '';
@@ -112,12 +130,12 @@ export class GoogleAuthManager {
 		const generation = this.generation;
 		const token = await this.getAccessToken();
 		this.check(generation);
-		const response = await requestUrl({
+		const response = await authRequest<{ user?: { permissionId?: string } }>({
 			url: 'https://www.googleapis.com/drive/v3/about?fields=user(permissionId)',
 			headers: { Authorization: 'Bearer ' + token },
 		});
 		this.check(generation);
-		const id = (response.json as { user?: { permissionId?: string } }).user?.permissionId;
+		const id = response?.user?.permissionId;
 		if (!id) throw new Error('Unable to verify the Google account.');
 		this.accountId = id;
 		return id;
@@ -163,7 +181,7 @@ export class GoogleAuthManager {
 
 		const generation = this.generation;
 		this.check(generation);
-		const response = await requestUrl({
+		const data = await authRequest<TokenResponse>({
 			url: GOOGLE_TOKEN_URL,
 			method: 'POST',
 			contentType: 'application/x-www-form-urlencoded',
@@ -173,21 +191,10 @@ export class GoogleAuthManager {
 				grant_type: 'refresh_token',
 				refresh_token: refreshToken.trim(),
 			}).toString(),
-			throw: false,
 		});
 
 		this.check(generation);
-		if (response.status < 200 || response.status >= 300) {
-			const isFatal = [400, 401, 403].includes(response.status);
-			throw new AuthError(
-				`Failed to refresh Google access token (HTTP ${response.status}): ${response.text}`,
-				response.status,
-				isFatal,
-			);
-		}
-
-		const data = response.json as TokenResponse;
-		if (!data.access_token) {
+		if (!data?.access_token?.trim()) {
 			throw new AuthError('Google OAuth response missing access_token.', 500, false);
 		}
 
@@ -226,25 +233,15 @@ export class GoogleAuthManager {
 
 		const generation = this.generation;
 		this.check(generation);
-		const response = await requestUrl({
+		const data = await authRequest<TokenResponse>({
 			url: GOOGLE_TOKEN_URL,
 			method: 'POST',
 			contentType: 'application/x-www-form-urlencoded',
 			body: params.toString(),
-			throw: false,
 		});
 
 		this.check(generation);
-		if (response.status < 200 || response.status >= 300) {
-			throw new AuthError(
-				`Authorization code exchange failed (HTTP ${response.status}): ${response.text}`,
-				response.status,
-				true,
-			);
-		}
-
-		const data = response.json as TokenResponse;
-		if (!data.refresh_token) {
+		if (!data?.refresh_token?.trim()) {
 			throw new AuthError(
 				'Google did not return a refresh_token. Please revoke previous access or re-authorize with consent.',
 				400,
@@ -332,7 +329,7 @@ export class GoogleAuthManager {
 					res.end(
 						'<h2>Google authorization failed</h2><p>You can close this tab and return to Obsidian.</p>',
 					);
-					finish(new AuthError(`Google OAuth error: ${errorParam}`, 400, true));
+					finish(new AuthError('Google sign-in was declined. Try again when ready.', 400, true));
 					return;
 				}
 

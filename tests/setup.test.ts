@@ -1,26 +1,47 @@
 import { beforeEach, expect, it, vi } from 'vitest';
-import { Platform, requestUrl, type App, type PluginManifest } from 'obsidian';
+import { Platform, requestUrl, Setting, type App, type PluginManifest } from 'obsidian';
 import GDriveVaultSyncPlugin from '../src/main';
 import { GoogleAuthManager } from '../src/drive/auth';
+import type { GDriveSettingTab } from '../src/ui/settings-tab';
 import { DriveSetupModal } from '../src/ui/setup-modal';
 import { CredentialTransferModal } from '../src/ui/modals';
 
+let ribbon: () => void;
+let settingsTab: GDriveSettingTab;
+const messages: string[] = [];
+const disabled = new Map<string, boolean>();
 const buttons = new Map<string, () => Promise<void>>();
 const fileInput = { files: [] as File[], value: '' };
-const pasteInput = { value: '' };
+const pasteInput = { value: '', type: '' };
 const values = new Map<string, string>();
 const fields = new Map<string, (value: string) => void>();
 vi.mock('obsidian', () => ({
-	Plugin: class { saveData = vi.fn(); },
-	PluginSettingTab: class {},
-	Notice: class {},
+	Plugin: class {
+		constructor(public app: App, public manifest: PluginManifest) {}
+		saveData = vi.fn();
+		loadData = vi.fn();
+		register() {}
+		registerEvent() {}
+		registerDomEvent() {}
+		addCommand() {}
+		addStatusBarItem() { return { addClass() {}, setText() {}, toggleClass() {} }; }
+		addRibbonIcon(_icon: string, _title: string, click: () => void) { ribbon = click; }
+		addSettingTab(tab: GDriveSettingTab) { settingsTab = tab; }
+	},
+	PluginSettingTab: class { constructor(public app: App) {} containerEl = { empty() {} }; },
+	Notice: class { constructor(text: string) { messages.push(text); } hide() {} },
 	Platform: { get isDesktopApp() { return true; } },
 	requestUrl: vi.fn(),
 	Modal: class {
+		constructor(public app: App) {}
 		contentEl = {
-			createEl(tag: string): unknown {
-				if (tag === 'input') return fileInput;
-				if (tag === 'textarea') return pasteInput;
+			createEl(tag: string, options?: { text?: string; attr?: { type?: string } }): unknown {
+				if (options?.text) messages.push(options.text);
+				if (options?.attr?.type === 'file') return fileInput;
+				if (tag === 'textarea' || tag === 'input') {
+					pasteInput.type = options?.attr?.type ?? '';
+					return pasteInput;
+				}
 				return this;
 			},
 			createDiv: () => ({ textContent: '' }),
@@ -28,7 +49,7 @@ vi.mock('obsidian', () => ({
 			querySelectorAll: () => [],
 			empty: vi.fn(),
 		};
-		setTitle() {}
+		setTitle(title: string) { messages.push(title); }
 		onOpen() {}
 		onClose() {}
 		open() { this.onOpen(); }
@@ -38,28 +59,47 @@ vi.mock('obsidian', () => ({
 		label = '';
 		inputEl = { setAttribute: vi.fn() };
 		setName(label: string) { this.label = label; return this; }
-		setDesc() { return this; }
+		setDesc(text: string) { messages.push(text); return this; }
+		setPlaceholder() { return this; }
+		setClass() { return this; }
+		addOption() { return this; }
+		addDropdown(render: (d: this) => void) { render(this); return this; }
+		addToggle(render: (t: this) => void) { render(this); return this; }
+		addTextArea(render: (t: this) => void) { render(this); return this; }
 		addText(render: (t: this) => void) { render(this); return this; }
 		addButton(render: (b: this) => void) { render(this); return this; }
 		setValue(value: string) { values.set(this.label, value); return this; }
 		setButtonText(label: string) { return this.setName(label); }
 		setCta() { return this; }
-		setDisabled() { return this; }
+		setDisabled(value: boolean) { disabled.set(this.label, value); return this; }
 		onChange(handler: (value: string) => void) { fields.set(this.label, handler); }
-		onClick(handler: () => Promise<void>) { buttons.set(this.label, handler); }
+		onClick(handler: () => Promise<void>) { buttons.set(this.label, handler); return this; }
 	},
 }));
 
+function openSettings() {
+	for (const row of settingsTab.getSettingDefinitions()) {
+		const setting = new Setting(settingsTab.containerEl).setName(row.name);
+		if (row.desc) setting.setDesc(row.desc);
+		row.render(setting);
+	}
+}
+
 let plugin: GDriveVaultSyncPlugin;
-beforeEach(() => {
+beforeEach(async () => {
+	disabled.clear();
+	messages.length = 0;
+	vi.mocked(requestUrl).mockReset();
 	buttons.clear();
 	fields.clear();
 	values.clear();
 	fileInput.files = [];
 	pasteInput.value = '';
-	plugin = new GDriveVaultSyncPlugin({} as App, {} as PluginManifest);
-	plugin.auth = new GoogleAuthManager(() => plugin.settings, vi.fn());
-	Object.assign(plugin, { settingsTab: { redrawIfOpen: vi.fn() } });
+	plugin = new GDriveVaultSyncPlugin({
+		vault: { getName: () => 'Books', configDir: '.obsidian', adapter: { exists: async () => false } },
+		workspace: { on() {}, onLayoutReady() {} },
+	} as unknown as App, { id: 'test' } as PluginManifest);
+	await plugin.onload();
 });
 
 it('only prompts for manual sync, never opening Google or stacking dialogs', async () => {
@@ -87,10 +127,14 @@ it('keeps edits in the dialog on failure and saves only after explicit sign-in w
 	await buttons.get('Sign in with Google')!();
 	expect(plugin.settings.clientId).toBe('');
 	expect(plugin.saveData).not.toHaveBeenCalled();
+	google({ access_token: 'access' });
+	google({ user: { permissionId: 'verified-id' } });
 	await buttons.get('Sign in with Google')!();
+	expect(plugin.saveData).not.toHaveBeenCalled();
+	await buttons.get('Save connection')!();
 	expect(plugin.settings).toMatchObject({ clientId: 'example', clientSecret: 'secret', refreshToken: 'token' });
 	expect(plugin.saveData).toHaveBeenCalledTimes(1);
-	expect(requestUrl).not.toHaveBeenCalled();
+	expect(requestUrl).toHaveBeenCalledTimes(2);
 });
 
 it('discards a pending sign-in when unloaded', async () => {
@@ -143,13 +187,19 @@ it('loads a Google file into the existing form without changing the active accou
 	expect(plugin.settings).toEqual(before);
 	expect(authorize).not.toHaveBeenCalled();
 	expect(plugin.saveData).not.toHaveBeenCalled();
+	google({ access_token: 'access' });
+	google({ user: { permissionId: 'verified-id' } });
 	await buttons.get('Sign in with Google')!();
+	expect(plugin.saveData).not.toHaveBeenCalled();
+	await buttons.get('Save connection')!();
 	expect(plugin.settings).toMatchObject({ clientId: 'new-id', clientSecret: 'new-secret', refreshToken: 'new-token' });
-	expect(requestUrl).not.toHaveBeenCalled();
+	expect(requestUrl).toHaveBeenCalledTimes(2);
 });
 
 it('accepts pasted Google JSON from settings without saving the draft on dismissal', async () => {
-	plugin.importCredentials();
+	openSettings();
+	await buttons.get('Import JSON')!();
+	expect(pasteInput.type).toBe('password');
 	pasteInput.value = desktopJson;
 	await buttons.get('Import')!();
 	expect(values.get('Client ID')).toBe('new-id');
@@ -169,18 +219,166 @@ it('restores a plugin export on mobile but refuses desktop client files', async 
 	const exported = { clientId: 'id', clientSecret: 'secret', refreshToken: 'token', oauthScope: 'drive', remoteFolderName: 'Notes' };
 	pasteInput.value = JSON.stringify(exported);
 	await buttons.get('Import')!();
+	expect(plugin.saveData).not.toHaveBeenCalled();
+	google({ access_token: 'access' });
+	google({ user: { permissionId: 'verified-id' } });
+	await buttons.get('Verify account')!();
+	await buttons.get('Save connection')!();
 	expect(plugin.settings).toMatchObject(exported);
 	expect(plugin.saveData).toHaveBeenCalledOnce();
-	expect(requestUrl).not.toHaveBeenCalled();
+	expect(requestUrl).toHaveBeenCalledTimes(2);
 });
 
 it('ignores the result of a file read after the user cancels', async () => {
-	const open = vi.spyOn(DriveSetupModal.prototype, 'open');
-	const modal = plugin.importCredentials();
+	openSettings();
+	await buttons.get('Import JSON')!();
 	fileInput.files = [new File([desktopJson], 'credentials.json')];
 	const pending = buttons.get('Import')!();
-	modal.close();
+	await buttons.get('Cancel')!();
 	await pending;
-	expect(open).not.toHaveBeenCalled();
+	expect(values.get('Client ID')).not.toBe('new-id');
 	expect(plugin.saveData).not.toHaveBeenCalled();
+});
+
+it('keeps the signed-in account active while drafting a permission change from settings', async () => {
+	Object.assign(plugin.settings, { clientId: 'current', clientSecret: 'secret', refreshToken: 'saved' });
+	openSettings();
+	expect(fields.has('Refresh token')).toBe(false);
+	expect(fields.has('Client secret')).toBe(false);
+	await buttons.get('Reconnect Google Drive')!();
+	fields.get('Drive access scope')!('drive');
+	expect(messages.join(' ')).toMatch(/full access.*all files/i);
+	expect(plugin.settings).toMatchObject({ oauthScope: 'drive.file', refreshToken: 'saved' });
+	expect(plugin.auth.hasCredentials()).toBe(true);
+	expect(plugin.saveData).not.toHaveBeenCalled();
+	expect(requestUrl).not.toHaveBeenCalled();
+});
+
+it('uses the same setup from the ribbon and settings and exports only complete private credentials', async () => {
+	ribbon();
+	expect(messages).toContain('Connect Google Drive');
+	plugin.onunload();
+	await plugin.onload();
+	openSettings();
+	expect(disabled.get('Export JSON')).toBe(true);
+	await buttons.get('Connect Google Drive')!();
+	expect(messages.filter(m => m === 'Connect Google Drive')).toHaveLength(2);
+	plugin.onunload();
+	await plugin.onload();
+	Object.assign(plugin.settings, { clientId: 'current', clientSecret: 'secret', refreshToken: 'saved' });
+	openSettings();
+	await buttons.get('Export JSON')!();
+	expect(messages.join(' ')).toMatch(/private/i);
+	expect(pasteInput.value).toBe('');
+	const writeText = vi.fn();
+	vi.stubGlobal('navigator', { clipboard: { writeText } });
+	try {
+		await buttons.get('Copy to clipboard')!();
+		expect(JSON.parse(writeText.mock.calls[0]![0] as string)).toEqual({
+			clientId: 'current', clientSecret: 'secret', refreshToken: 'saved',
+			oauthScope: 'drive.file', remoteFolderName: 'Books',
+		});
+	} finally {
+		vi.unstubAllGlobals();
+	}
+});
+
+it('reopens setup on a failed token refresh without logging the authorization response', async () => {
+	Object.assign(plugin.settings, { clientId: 'current', clientSecret: 'secret', refreshToken: 'saved' });
+	vi.mocked(requestUrl).mockResolvedValueOnce({ status: 400, text: 'raw authorization response' } as Awaited<ReturnType<typeof requestUrl>>);
+	await plugin.triggerSync({ manual: true });
+	expect(messages).toContain('Reconnect Google Drive');
+	expect(plugin.store.getLogs().map(l => l.message).join()).not.toContain('raw authorization response');
+	expect(plugin.settings.refreshToken).toBe('saved');
+});
+
+it('describes only supported mobile input and never discloses malformed pasted JSON', async () => {
+	vi.spyOn(Platform, 'isDesktopApp', 'get').mockReturnValue(false);
+	openSettings();
+	await buttons.get('Import JSON')!();
+	for (const json of [desktopJson, 'malformed-private-json', '{}']) {
+		pasteInput.value = json;
+		await buttons.get('Import')!();
+	}
+	expect(messages.join(' ')).not.toMatch(/desktop client|malformed-private-json/i);
+	expect(messages.join(' ')).toMatch(/signed-in.*plugin export/i);
+	expect(plugin.saveData).not.toHaveBeenCalled();
+});
+
+const original = { clientId: 'old', clientSecret: 'old-secret', refreshToken: 'old-token' };
+const replacement = {
+	clientId: 'new', clientSecret: 'new-secret', refreshToken: 'new-token',
+	oauthScope: 'drive', remoteFolderName: 'New notes',
+};
+
+function google(json: object) {
+	vi.mocked(requestUrl).mockResolvedValueOnce({ status: 200, json } as Awaited<ReturnType<typeof requestUrl>>);
+}
+
+it('verifies an imported account and only replaces the prior one after confirmation and successful save', async () => {
+	Object.assign(plugin.settings, original);
+	openSettings();
+	await buttons.get('Import JSON')!();
+	pasteInput.value = JSON.stringify(replacement);
+	await buttons.get('Import')!();
+	expect(messages.join(' ')).toMatch(/plugin export.*New notes.*full access/i);
+	expect(plugin.saveData).not.toHaveBeenCalled();
+	expect(requestUrl).not.toHaveBeenCalled();
+	vi.mocked(requestUrl).mockRejectedValueOnce(new Error('sensitive token'));
+	await buttons.get('Verify account')!();
+	expect(messages.join(' ')).not.toContain('sensitive token');
+	expect(plugin.settings).toMatchObject(original);
+	google({ access_token: 'access', refresh_token: 'rotated' });
+	google({ user: { permissionId: 'verified-id' } });
+	await buttons.get('Verify account')!();
+	expect(messages.join(' ')).toMatch(/verified-id/);
+	expect(plugin.saveData).not.toHaveBeenCalled();
+	vi.mocked(plugin.saveData).mockRejectedValueOnce(new Error('raw-save-error'));
+	await buttons.get('Save connection')!();
+	expect(messages.join(' ')).not.toContain('raw-save-error');
+	expect(plugin.settings).toMatchObject(original);
+	google({ access_token: 'old-access' });
+	expect(await plugin.auth.getAccessToken()).toBe('old-access');
+	const lastRequest = vi.mocked(requestUrl).mock.calls.at(-1)?.[0];
+	expect(typeof lastRequest !== 'string' && lastRequest?.body).toContain('refresh_token=old-token');
+	await buttons.get('Save connection')!();
+	expect(plugin.settings).toMatchObject({ ...replacement, refreshToken: 'rotated' });
+	expect(requestUrl).toHaveBeenCalledTimes(4);
+});
+
+it('preserves the old connection when cancelling a verified replacement', async () => {
+	Object.assign(plugin.settings, original);
+	openSettings();
+	await buttons.get('Import JSON')!();
+	pasteInput.value = JSON.stringify(replacement);
+	await buttons.get('Import')!();
+	google({ access_token: 'access' });
+	google({ user: { permissionId: 'verified-id' } });
+	await buttons.get('Verify account')!();
+	await buttons.get('Cancel')!();
+	expect(plugin.settings).toMatchObject(original);
+	expect(plugin.auth.hasCredentials()).toBe(true);
+	expect(plugin.saveData).not.toHaveBeenCalled();
+});
+
+it('keeps sync out of a pending account save and blocks a second submission', async () => {
+	Object.assign(plugin.settings, original);
+	openSettings();
+	await buttons.get('Import JSON')!();
+	pasteInput.value = JSON.stringify(replacement);
+	await buttons.get('Import')!();
+	google({ access_token: 'access' });
+	google({ user: { permissionId: 'verified-id' } });
+	await buttons.get('Verify account')!();
+	let finish!: () => void;
+	vi.mocked(plugin.saveData).mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+	const saving = buttons.get('Save connection')!();
+	expect(plugin.settings).toMatchObject(original);
+	await plugin.triggerSync({ manual: false });
+	expect(requestUrl).toHaveBeenCalledTimes(2);
+	await buttons.get('Save connection')!();
+	expect(plugin.saveData).toHaveBeenCalledOnce();
+	finish();
+	await saving;
+	expect(plugin.settings).toMatchObject(replacement);
 });
