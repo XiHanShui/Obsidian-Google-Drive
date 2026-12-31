@@ -4,7 +4,7 @@ import { pauseChoices, pauseLabel } from './pause-modal';
 import { Modal, Notice, Setting, TFile } from 'obsidian';
 import type { Decision, ReviewData } from '../sync/prepare';
 import type { PluginSettings, SyncAction, SyncPlan } from '../types';
-import { affectedItems } from '../sync/effects';
+import { affectedItems, conflictEffect } from '../sync/effects';
 import { RECOVERY_DIR } from '../utils/path';
 
 export function folderLink(el: HTMLElement, root: string) {
@@ -45,15 +45,17 @@ export function previewGroups(plan: SyncPlan) {
 			case 'uploadCreate': add('Upload new to Drive', action.path); break;
 			case 'uploadUpdate': add('Update on Drive', action.path); break;
 			case 'download': add(action.local ? 'Replace on this device' : 'Download new to this device', action.path); break;
-			case 'conflict':
-				if (action.receive) add('Save recovery copy', action.path + ' · Keep both originals. Save Drive version on this device → ' + action.copyPath);
-				else if (action.copyId) add('Keep both', action.path + ' · Keep local and update Drive. Already saved on both sides → ' + action.copyPath);
-				else if (action.copyPath && action.reuse && action.reuse !== action.copyPath) add('Keep both', action.path +
+			case 'conflict': {
+				const { mode } = conflictEffect(action);
+				if (mode === 'receive') add('Save recovery copy', action.path + ' · Keep both originals. Save Drive version on this device → ' + action.copyPath);
+				else if (mode === 'saved') add('Keep both', action.path + ' · Keep local and update Drive. Already saved on both sides → ' + action.copyPath);
+				else if (mode === 'move') add('Keep both', action.path +
 					' · Keep local and update Drive. Move recovery copy and upload it · ' + action.reuse + ' → ' + action.copyPath);
-				else if (action.copyPath) add('Keep both', action.path + ' · Keep local and update Drive. ' +
+				else if (mode === 'copy') add('Keep both', action.path + ' · Keep local and update Drive. ' +
 					(action.reuse ? 'Reuse ' + action.reuse : 'Save Drive version') + ' on both sides → ' + action.copyPath);
 				else add('Configuration conflict · No overwrite', action.path);
 				break;
+			}
 			case 'remoteCreateFolder': add('Create folder on Drive', action.path); break;
 			case 'localCreateFolder': add('Create local folder', action.path); break;
 		}

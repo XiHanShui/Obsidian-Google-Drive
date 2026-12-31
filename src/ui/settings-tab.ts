@@ -9,7 +9,7 @@ import {
 import type GDriveVaultSyncPlugin from '../main';
 import type { ConfigGroup } from '../types';
 import { pauseLabel } from './pause-modal';
-import { matchesTarget } from '../sync/remote';
+import { matchesTarget, syncTarget } from '../sync/remote';
 import { folderLink, scheduleSummary } from './review-modal';
 import { CredentialTransferModal } from './modals';
 
@@ -91,7 +91,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 				row('Automatic sync', pause ? pauseLabel(pause) : 'Pause on this device without changing triggers.', s => {
 					this.pauseRow = s;
 					s.addButton(b => b.setButtonText(pause ? 'Review and resume' : 'Pause automatic sync').onClick(() => {
-						if (pause) void plugin.triggerSync({ manual: true, resumeAutomatic: true });
+						if (pause) void plugin.triggerSync({ manual: true, kind: 'resume' });
 						else plugin.openAutomaticSync();
 					}));
 				});
@@ -277,9 +277,9 @@ export class GDriveSettingTab extends PluginSettingTab {
 		});
 		row('Diagnostics', 'Read only. Quick check skips file contents. Deep verification reads all included files and lists the Drive tree.', s => {
 			s.addButton(b => b.setButtonText('Quick check').onClick(() => {
-				void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'quick' } });
+				void plugin.triggerSync({ manual: true, kind: 'tool', tool: { kind: 'health', mode: 'quick' } });
 			})).addButton(b => b.setButtonText('Deep verification').onClick(() => {
-				void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'deep' } });
+				void plugin.triggerSync({ manual: true, kind: 'tool', tool: { kind: 'health', mode: 'deep' } });
 			}));
 		});
 		number(
@@ -307,10 +307,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 		const last = state.lastSyncAt ? new Date(state.lastSyncAt).toLocaleString() : 'Never';
 		const { settings, auth } = this.plugin;
 		const vaultName = this.app.vault.getName();
-		const bound = state.target && matchesTarget(state, {
-			vaultName, folderName: settings.remoteFolderName.trim() || vaultName,
-			scope: settings.oauthScope, clientId: settings.clientId, accountId: state.target.accountId,
-		});
+		const bound = state.target && matchesTarget(state, syncTarget(settings, vaultName, state.target.accountId));
 		const connected = auth.hasCredentials();
 		const status = [connected ? 'Connected' : 'Disconnected'];
 		if (!connected) status.push('Connect Google Drive to set up sync.');

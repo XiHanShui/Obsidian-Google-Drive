@@ -5,7 +5,7 @@ import {
 	toRemoteNode,
 	type DriveChangeItem,
 } from '../drive/tree';
-import type { SyncState, SyncTarget, RemoteNode } from '../types';
+import type { PluginSettings, SyncState, SyncTarget, RemoteNode } from '../types';
 
 // 仅限可直接向用户展示的检查提示，不携带原始响应或异常。
 export class SyncCheckError extends Error {}
@@ -83,6 +83,13 @@ function affectsVault(change: DriveChangeItem, state: SyncState) {
 	if (change.removed || !change.file) return true;
 	const actual = toRemoteNode(change.file);
 	return actual.version !== node.version || actual.size !== node.size || !sameRemote(node, actual);
+}
+
+export function syncTarget(settings: PluginSettings, vaultName: string, accountId: string): SyncTarget {
+	return {
+		vaultName, accountId, clientId: settings.clientId, scope: settings.oauthScope,
+		folderName: settings.remoteFolderName.trim() || vaultName,
+	};
 }
 
 export function matchesTarget(state: SyncState, target: SyncTarget) {

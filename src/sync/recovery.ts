@@ -2,7 +2,7 @@ import type { App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
 import type { RemoteFileEntry } from '../types';
 import { md5 } from '../utils/md5';
-import { RECOVERY_DIR, recoveryPath, syncFilter } from '../utils/path';
+import { RECOVERY_DIR, recoveryPath, numberedRecoveryPath, syncFilter } from '../utils/path';
 import type { SyncExecutorOptions } from './prepare';
 import { lookupTargetFile } from './target-file';
 
@@ -53,7 +53,7 @@ export async function writeRecoveryCopy(
 	for (let n = 2; await vault.adapter.exists(path); n++) {
 		check();
 		if (approvedPath) throw new Error('Recovery destination changed. Preview again.');
-		path = RECOVERY_DIR + '/' + n + '-' + preferred.slice(RECOVERY_DIR.length + 1);
+		path = numberedRecoveryPath(preferred, n);
 	}
 	check();
 	await vault.createBinary(path, data);

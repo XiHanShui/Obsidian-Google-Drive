@@ -8,7 +8,7 @@ import { foldDirectoryMove } from './directory-moves';
 import { receiveOnly, reserveCopies } from './effects';
 import { buildSyncPlan } from './planner';
 import { changedFiles } from './incremental';
-import { fetchRemote, remoteTree, requireRoot } from './remote';
+import { fetchRemote, remoteTree, requireRoot, syncTarget } from './remote';
 import { prepareFile } from './single-file';
 import { scanLocalVault } from './scanner';
 
@@ -91,13 +91,7 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 	const checkpoint = await fetchRemote(
 		state,
 		drive,
-		{
-			vaultName,
-			accountId,
-			clientId: settings.clientId,
-			scope: settings.oauthScope,
-			folderName: settings.remoteFolderName.trim() || vaultName,
-		},
+		syncTarget(settings, vaultName, accountId),
 		!!options.forceFullScan,
 		!!options.allowInitial,
 		filter,

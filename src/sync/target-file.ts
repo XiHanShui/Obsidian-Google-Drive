@@ -2,15 +2,12 @@ import { remoteFileAt } from '../drive/tree';
 import type { RemoteNode, SyncState } from '../types';
 import { ancestorDirsOf, baseNameOf } from '../utils/path';
 import type { SyncExecutorOptions } from './prepare';
-import { matchesTarget, requireRoot, ROOT_ERROR } from './remote';
+import { matchesTarget, syncTarget, requireRoot, ROOT_ERROR } from './remote';
 
 export async function lookupTargetFile(options: SyncExecutorOptions, state: SyncState, path: string, allowNew = false) {
 	const { drive, settings, accountId, app, signal } = options;
 	const vaultName = app.vault.getName();
-	if (!matchesTarget(state, {
-		accountId, clientId: settings.clientId, vaultName, scope: settings.oauthScope,
-		folderName: settings.remoteFolderName.trim() || vaultName,
-	})) throw new Error(ROOT_ERROR);
+	if (!matchesTarget(state, syncTarget(settings, vaultName, accountId))) throw new Error(ROOT_ERROR);
 	let parent = state.rootFolderId;
 	await requireRoot(drive, parent);
 	const nodes: RemoteNode[] = [];

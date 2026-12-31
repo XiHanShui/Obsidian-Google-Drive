@@ -81,7 +81,7 @@ export class SyncScheduler {
 		if (typeof until !== 'number') return;
 		const remaining = until - Date.now();
 		if (remaining <= 0 && !this.plugin.isBusy) {
-			void this.plugin.triggerSync({ manual: true, resumeAutomatic: true });
+			void this.plugin.triggerSync({ manual: true, kind: 'resume' });
 			return;
 		}
 		this.plugin.updateConnectionStatus();

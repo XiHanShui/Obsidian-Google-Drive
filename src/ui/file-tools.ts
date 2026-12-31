@@ -2,7 +2,7 @@ import { ScopedModal } from './scoped-modal';
 import { Notice, TFile, type App, type Menu } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
 import { DriveApiError } from '../drive/client';
-import { matchesTarget, SyncCheckError } from '../sync/remote';
+import { matchesTarget, syncTarget, SyncCheckError } from '../sync/remote';
 import { checkHealth } from '../sync/health';
 import type { SyncExecutorOptions } from '../sync/prepare';
 import { cloudFile, readCurrentCopy, writeRecoveryCopy } from '../sync/recovery';
@@ -97,10 +97,7 @@ async function showActions(plugin: GDriveVaultSyncPlugin, path: string) {
 	if (!plugin.auth.hasCredentials()) return;
 	const { settings } = plugin;
 	const vaultName = plugin.app.vault.getName();
-	const bound = state && matchesTarget(state, {
-		accountId: state.target?.accountId ?? '', vaultName, clientId: settings.clientId, scope: settings.oauthScope,
-		folderName: settings.remoteFolderName.trim() || vaultName,
-	});
+	const bound = state && matchesTarget(state, syncTarget(settings, vaultName, state.target?.accountId ?? ''));
 	if (!bound || state.pendingMerge) {
 		panel.actions.set('Review vault setup', () => { void plugin.triggerSync({ manual: true, preview: true }); });
 		if (!bound) return panel.openUntil(plugin.unloadSignal);
@@ -108,10 +105,10 @@ async function showActions(plugin: GDriveVaultSyncPlugin, path: string) {
 	lines.push('Retrieve the current accessible Drive version.');
 	const paused = settings.pausedPaths.includes(path);
 	if (!paused && !state.pendingMerge) panel.actions.set('Sync this file with Drive', () => {
-		void plugin.triggerSync({ manual: true, onlyFile: path });
+		void plugin.triggerSync({ manual: true, kind: 'file', path });
 	});
 	const run = (kind: 'view' | 'recover' | 'open') => {
-		void plugin.triggerSync({ manual: true, tool: { kind, path } });
+		void plugin.triggerSync({ manual: true, kind: 'tool', tool: { kind, path } });
 	};
 	panel.actions.set('View Drive version', () => run('view'));
 	panel.actions.set('Save Drive copy', () => run('recover'));
@@ -128,11 +125,11 @@ export function registerTools(plugin: GDriveVaultSyncPlugin) {
 	});
 	plugin.addCommand({
 		id: 'check-sync-health', name: 'Quick check',
-		callback: () => { void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'quick' } }); },
+		callback: () => { void plugin.triggerSync({ manual: true, kind: 'tool', tool: { kind: 'health', mode: 'quick' } }); },
 	});
 	plugin.addCommand({
 		id: 'deep-verify-sync', name: 'Deep verification (read all included files)',
-		callback: () => { void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'deep' } }); },
+		callback: () => { void plugin.triggerSync({ manual: true, kind: 'tool', tool: { kind: 'health', mode: 'deep' } }); },
 	});
 	plugin.registerEvent(plugin.app.workspace.on('file-menu', (menu: Menu, file) => {
 		if (!(file instanceof TFile)) return;

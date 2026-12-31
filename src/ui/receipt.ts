@@ -1,3 +1,6 @@
+import { Notice } from 'obsidian';
+import type GDriveVaultSyncPlugin from '../main';
+import { preference } from '../sync/config-conflicts';
 import { ROOT_ERROR } from '../sync/remote';
 import type { PluginSettings, SyncResult } from '../types';
 
@@ -45,4 +48,52 @@ export function failureAdvice(error: unknown, expired: boolean, fileTool: boolea
 		if (error.message === 'Google account changed. Preview again.') return error.message;
 	}
 	return 'Check your connection, folder access and local storage. Select Preview sync before retrying.';
+}
+
+export function showSyncResult(plugin: GDriveVaultSyncPlugin, result: SyncResult, manual: boolean) {
+	const timeLabel = new Date().toLocaleTimeString([], {
+		hour: '2-digit',
+		minute: '2-digit',
+	});
+
+	if (result.status === 'paused') {
+		plugin.setStatus('Drive: Paused', 'idle');
+		new Notice(receipt(result) + ' · ' + savedCopies(result, plugin.settings) + 'Progress saved. Review remaining changes before resuming.');
+		return;
+	}
+
+	if (result.status === 'cancelled') {
+		plugin.setStatus('Drive: Preview closed', 'idle');
+		if (manual) new Notice('Preview closed. No changes applied.');
+		return;
+	}
+
+	if (result.conflicts.length > 0 && result.status !== 'partial') {
+		plugin.setStatus(`GDrive: ${result.conflicts.length} conflict(s)`, 'conflict');
+		new Notice(
+			`Sync completed · ${receipt(result)}. ${savedCopies(result, plugin.settings)}`,
+			8000,
+		);
+		return;
+	}
+
+	if (result.configConflicts?.length) {
+		const paths = result.configConflicts.map(preference);
+		plugin.setStatus('Drive: Review ' + paths[0], 'conflict');
+		if (manual) new Notice(receipt(result) + ' · ' + savedCopies(result, plugin.settings) + 'Review ' + paths.join(', ') + ' in Preview sync.', 10000);
+		return;
+	}
+
+	const totalOps = result.uploads + result.downloads + result.moves + result.deletes + result.folderCreates;
+	plugin.setStatus(`GDrive: Synced ${timeLabel}`, 'idle');
+
+	if (manual) {
+		if (totalOps === 0) {
+			new Notice('Vault is already up to date.');
+		} else {
+			new Notice(
+				`Synced (${receipt(result)}) in ${(result.durationMs / 1000).toFixed(1)}s.`,
+			);
+		}
+	}
 }

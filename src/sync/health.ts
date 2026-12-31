@@ -1,5 +1,5 @@
 import { prepareSync, type SyncExecutorOptions } from './prepare';
-import { matchesTarget, requireRoot, ROOT_ERROR, SyncCheckError } from './remote';
+import { matchesTarget, syncTarget, requireRoot, ROOT_ERROR, SyncCheckError } from './remote';
 
 export async function checkHealth(options: SyncExecutorOptions, mode: 'quick' | 'deep') {
 	const { app, settings, accountId, store, drive, signal } = options;
@@ -8,7 +8,7 @@ export async function checkHealth(options: SyncExecutorOptions, mode: 'quick' | 
 	});
 	signal?.throwIfAborted();
 	const vaultName = app.vault.getName();
-	const folderName = settings.remoteFolderName.trim() || vaultName;
+	const target = syncTarget(settings, vaultName, accountId);
 	const messages = [
 		mode === 'quick' ? 'Quick check · Read only' : 'Deep verification · Read only',
 		'Connected to Google Drive · Google account ID · ' + accountId,
@@ -17,22 +17,22 @@ export async function checkHealth(options: SyncExecutorOptions, mode: 'quick' | 
 		'Last completed sync · ' + (state.lastSyncAt ? new Date(state.lastSyncAt).toLocaleString() : 'Never'),
 	];
 	if (!state.rootFolderId) {
-		messages.push('Vault unbound · ' + folderName + ' has not been verified.',
+		messages.push('Vault unbound · ' + target.folderName + ' has not been verified.',
 			'Cursor, duplicate paths and pending changes · Not checked',
 			'Use Preview sync to verify the destination and review setup.');
 		return { messages, root: '', incomplete: true };
 	}
 	if (mode === 'quick') {
-		if (!matchesTarget(state, { accountId, vaultName, folderName, clientId: settings.clientId, scope: settings.oauthScope }))
+		if (!matchesTarget(state, target))
 			throw new SyncCheckError(ROOT_ERROR);
 		const name = await requireRoot(drive, state.rootFolderId);
-		messages.push('Drive folder accessible · ' + (name || folderName),
+		messages.push('Drive folder accessible · ' + (name || target.folderName),
 			'Duplicate paths · Not checked', 'Pending changes · Not checked',
 			'Run deep verification to check the full tree and read included files.');
 	} else {
 		const { plan, checkpoint } = await prepareSync({ ...options, allowInitial: false, forceFullScan: true }, state);
 		const { summary } = plan;
-		messages.push('Drive folder accessible · ' + (checkpoint.folderName || folderName),
+		messages.push('Drive folder accessible · ' + (checkpoint.folderName || target.folderName),
 			'Visible Drive items · ' + Object.keys(state.remoteNodes).length,
 			'No duplicate paths in the selected files.',
 			'Two-way plan · Uploads · ' + summary.uploads + ' · Downloads · ' + summary.downloads,

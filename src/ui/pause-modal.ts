@@ -29,7 +29,7 @@ export class AutomaticSyncModal extends ScopedModal {
 		if (pause) {
 			new Setting(this.contentEl).addButton(b => b.setButtonText('Review and resume').onClick(() => {
 				this.close();
-				void this.plugin.triggerSync({ manual: true, resumeAutomatic: true });
+				void this.plugin.triggerSync({ manual: true, kind: 'resume' });
 			}));
 			return;
 		}

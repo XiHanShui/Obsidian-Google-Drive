@@ -1,13 +1,22 @@
 import type { Vault } from 'obsidian';
 import type { LocalSnapshot, RemoteSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
 import { md5 } from '../utils/md5';
-import { ancestorDirsOf, baseNameOf, recoveryPath, RECOVERY_DIR } from '../utils/path';
+import { ancestorDirsOf, baseNameOf, recoveryPath, numberedRecoveryPath, RECOVERY_DIR } from '../utils/path';
+
+export function conflictEffect(action: Extract<SyncAction, { kind: 'conflict' }>) {
+	if (!action.copyPath) return { mode: 'config', items: 0, uploads: 0, downloads: 0, moves: 0 };
+	if (action.receive) return { mode: 'receive', items: 1, uploads: 0, downloads: 1, moves: 0 };
+	if (action.copyId) return { mode: 'saved', items: 1, uploads: 1, downloads: 0, moves: 0 };
+	if (action.reuse && action.reuse !== action.copyPath)
+		return { mode: 'move', items: 2, uploads: 2, downloads: 0, moves: 1 };
+	return { mode: 'copy', items: 2, uploads: 2, downloads: action.reuse ? 0 : 1, moves: 0 };
+}
 
 export function affectedItems(plan: SyncPlan) {
 	let count = plan.deletePreview.local.length + plan.deletePreview.remote.length;
 	for (const a of plan.actions) {
 		switch (a.kind) {
-			case 'conflict': count += a.copyPath ? (a.receive || a.copyId ? 1 : 2) : 0; break;
+			case 'conflict': count += conflictEffect(a).items; break;
 			case 'uploadCreate':
 			case 'uploadUpdate':
 			case 'download':
@@ -28,14 +37,14 @@ export function summarize(actions: SyncAction[], deletions: SyncPlan['deletePrev
 	};
 	for (const a of actions) {
 		switch (a.kind) {
-			case 'conflict':
+			case 'conflict': {
+				const effect = conflictEffect(a);
 				summary.conflicts++;
-				if (a.copyPath) {
-					if (!a.reuse) summary.downloads++;
-					else if (a.reuse !== a.copyPath) summary.moves++;
-					if (!a.receive) summary.uploads += a.copyId ? 1 : 2;
-				}
+				summary.downloads += effect.downloads;
+				summary.moves += effect.moves;
+				summary.uploads += effect.uploads;
 				break;
+			}
 			case 'download': summary.downloads++; break;
 			case 'uploadCreate':
 			case 'uploadUpdate': summary.uploads++; break;
@@ -127,7 +136,7 @@ export async function receiveOnly(
 		const preferred = recoveryPath(action.path, date);
 		let path = preferred;
 		for (let i = 2; reserved.has(path) || await vault.adapter.exists(path); i++) {
-			path = RECOVERY_DIR + '/' + i + '-' + preferred.slice(RECOVERY_DIR.length + 1);
+			path = numberedRecoveryPath(preferred, i);
 		}
 		reserved.add(path);
 		actions.push({ ...action, copyPath: path, receive: true });

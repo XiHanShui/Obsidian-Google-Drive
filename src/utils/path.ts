@@ -182,6 +182,10 @@ export function recoveryPath(originalPath: string, date = new Date()) {
 	return RECOVERY_DIR + '/' + copyPath(baseNameOf(originalPath), 'Drive', '', date);
 }
 
+export function numberedRecoveryPath(preferred: string, number: number) {
+	return RECOVERY_DIR + '/' + number + '-' + baseNameOf(preferred);
+}
+
 function copyPath(originalPath: string, label: string, deviceLabel: string, now: Date) {
 	const normalized = normalizeVaultPath(originalPath);
 	const dir = parentPathOf(normalized);
