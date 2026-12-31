@@ -4,11 +4,11 @@
 
 ## Reproduce the run
 
-The tested revision was `79b1a462bb601ec90b96024342a9441caebe3245`. Its plugin source matches `0011af716ed345aa46444d62fd5118f9e81c2057`. The manifest still says 0.2.0, so use the hashes to distinguish this build from the [reviewed build](upgrade-baseline.md).
+The tested revision was `345c7c9587f90ddac1c386712d8dd386f66ba336`, including the review fixes. The manifest still says 0.2.0, so use the hashes to distinguish this build from the [reviewed build](upgrade-baseline.md).
 
 | File | SHA-256 |
 | --- | --- |
-| main.js | `8d0108c60eb79f122d621f71972cfc049ad2cd214b598fd4c2bf44d86013cdb2` |
+| main.js | `7297ebe8c976c9040bb512d3b44e15a715734690cf872a3b18467a29e55875d9` |
 | manifest.json | `bccc18d719f42c5104db7767e17ae7f1aca27564136d8309b570345f760faf72` |
 | styles.css | `9637803fe339a7271765941569bb74046877a8c5bfa5260c451b5642fd53d068` |
 
@@ -16,12 +16,12 @@ On macOS 26.6.2 arm64 with Node 26.8.1, npm 11.19.0 and Vitest 4.1.12, using the
 
 | Command | Observed |
 | --- | --- |
-| `npm test` | 187 passed in 15 files |
+| `npm test` | 201 passed in 15 files |
 | `npm run lint` | Passed without diagnostics |
 | `npm run build` | TypeScript checks of source and tests passed. esbuild produced main.js |
-| `npm run smoke` | Rebuilt and passed 90 cases loading main.js with the manifest |
+| `npm run smoke` | Rebuilt and passed 94 cases loading main.js with the manifest |
 
-[Packaged tests](../tests/packaged.smoke.ts) use a simulated Obsidian host, fake clock, synthetic OAuth and Drive requests, and in-memory storage. Two separate stores replay an upload from a desktop ribbon action as a mobile download. [Paused path](../tests/paused.test.ts) and [configuration](../tests/config-conflicts.test.ts) cases use two stores sharing a Drive double. Platform flags exercise UI logic only. No visual layout, live OAuth, actual network or filesystem behavior was verified.
+[Packaged tests](../tests/packaged.smoke.ts) use a [simulated Obsidian host](../tests/smoke-host.ts), fake clock, synthetic OAuth and Drive requests, and in-memory storage. Two separate stores replay an upload from a desktop ribbon action as a mobile download. [Paused path](../tests/paused.test.ts) and [configuration](../tests/config-conflicts.test.ts) cases use two stores sharing a Drive double. Platform flags exercise UI logic only. No visual layout, live OAuth, actual network or filesystem behavior was verified.
 
 ## Results against the specification
 
@@ -76,6 +76,21 @@ Each line measures one operation after establishing the initial state. Counts in
 | Deep verification | 337 | 5 | 0 | 59,619 |
 
 After reload the first confirmation verifies bodies because changes could have occurred offline. A separate same-stat edit case required renewed approval. The [English](../README.md) and [Simplified Chinese](../README.zh-CN.md) guides agree with the exercised actions for imports, receipt, pause versus close, diagnostics, full rescan, reset, conflict decisions, current-version recovery and deletion guards.
+
+## Additional review checks
+
+Independent review of `cdcf3af` found five workflow failures. Regression tests reproduced each issue before the fixes. The rerun also checked the privacy, lifecycle and settings findings. The named cases below are included in the totals above.
+
+| Area | Evidence and observed result |
+| --- | --- |
+| Trashed parent | Safety `child of a trashed Drive folder` covers both a moved child and denied access. Neither reached deletion approval. Verified folder deletion still propagated across simulated devices. |
+| Completed and uncertain local writes | Review `deliberate deletion` and `unacknowledged local write` preserved a deletion after a completed or interrupted local write. If an interrupted write has no recorded result, retry conservatively skips the path until two-way review. |
+| Interrupted index replacement | Review `interrupted retry` truncated the staged snapshot or failed the second rename. Reload retained the receive-only hold. Retry retrieved the outstanding file with no upload. The adapter double cannot establish crash durability on a real filesystem. |
+| Unresolved preferences | Configuration `temporary exclusion` left the local bookmarks untouched even after a revert and generic approval. |
+| Lost upload response | Review `verified sibling` reused a matching copy after restart. Only the original was uploaded on retry. |
+| Private paths | Review `limits failure receipts` verified three failed paths, three copy paths and intact retry guidance. Packaged `private log entries` simulated a rejected removal and verified the next successful sync cleared the persisted summary. |
+| Settings and upgrade | Setup `damaged settings` and `effective schedule` held automation on invalid exclusions and preserved effective rules after a rejected save. Packaged `unverified binding` made no automatic Google requests and retained trigger preferences. |
+| Unload | Packaged `panel on unload` closed an open credential export, Drive actions panel and log. |
 
 ## Pending physical checks
 

@@ -57,7 +57,7 @@ Choose **Receive only → Confirm downloads** to download missing files without 
 On desktop or mobile, open **Settings → GDrive Vault Sync**. The overview shows the saved Drive binding, last successful sync, current mode, active triggers and any action needed. Use **Preview sync** to verify the current destination and review changes, or **Sync now** for routine sync. Choose **Back to overview** from any group.
 
 - **Connection** manages the folder, device label and private imports or exports. Select **Reconnect Google Drive** to change accounts or permissions. Your current connection stays active until you save the replacement.
-- **Sync content** controls Markdown, other files, selected preferences and ignore patterns on this device. **Paused paths** lists individual exceptions separately.
+- **Sync content** controls Markdown, other files, selected preferences and ignore patterns on this device. **Paused paths** lists individual exceptions separately. If saved exclusions are damaged, automatic sync pauses. Check both groups and restore missing exclusions before choosing **Review and resume**. A failed settings save leaves the previous rules active.
 - **Maintenance** includes the log, read-only checks, deletion threshold, full rescan and index reset.
 
 Automatic sync is off by default. Run the first sync manually on each device. Under **Automatic triggers**, each rule works independently. Turning off edit sync disables the delay field and keeps the saved value. Every trigger syncs edits and deletions in both directions.
@@ -96,7 +96,7 @@ When time runs out, or you choose **Review and resume**, the plugin checks for p
 
 ## Conflicts and deletion protection
 
-**Compare versions** reads both files without changing either. Choose **Use this device** to replace the Drive original or **Use cloud version** to replace the local file. Check the updated transfer counts and confirm the sync. No backup is created by this choice. Changed versions need a new review. **Leave unresolved** lets other work proceed while both originals stay in place. Pending preferences remain visible after restart. Background sync skips these conflicts without downloading copies or prompting again.
+**Compare versions** reads both files without changing either. Choose **Use this device** to replace the Drive original or **Use cloud version** to replace the local file. Check the updated transfer counts and confirm the sync. No backup is created by this choice. Changed versions need a new review. **Leave unresolved** lets other work proceed while both originals stay in place. Pending preferences remain visible after restart. Temporarily excluding a preference preserves the unresolved choice. Background sync skips these conflicts without downloading copies or prompting again.
 
 | What happened | How the plugin handles it |
 | --- | --- |
@@ -104,7 +104,7 @@ When time runs out, or you choose **Review and resume**, the plugin checks for p
 | One device deleted a file while another edited it offline | Keeps the edited version and syncs it to the other side. |
 | Two versions of a configuration file conflict | Keeps both originals. Open **Preview sync → Compare versions** beside the affected preference, such as **Bookmarks**. |
 | A folder was deleted | Checks its contents for unsynced changes and removes empty local folders deepest first. Local vault files follow Obsidian's trash preferences. |
-| A Drive item is no longer visible | Keeps the local copy if the item is missing or access was lost. A confirmed move to Drive trash can propagate to the item and its descendants. |
+| A Drive item is no longer visible | Keeps the local copy if the item is missing or access was lost. Before deleting a local folder, the plugin verifies that each missing descendant is in Drive trash. A moved or inaccessible child stops the operation. |
 
 By default, the plugin asks for confirmation before deleting **20 or more files and folders** in one sync. Each descendant counts, even when a single Drive operation moves the entire folder to trash. Adjust **Bulk deletion guard threshold** to change the limit. Set it to `0` to disable the count limit. Folder deletions always require confirmation.
 
@@ -118,7 +118,7 @@ After confirmation, a notice shows verification, transfer progress and saving on
 
 If sync stops partway through, check network access and available local storage. Open **Preview sync** to review outstanding changes, especially deletions. The plugin retains the previous cursor and rechecks completed transfers. In receive-only mode use **Sync now → Retry downloads** to keep uploads disabled.
 
-**View sync log** shows the latest failure after a restart. The device-only file `local-failure.json` contains the time, completed counts, up to three affected paths and three copy destinations, and recovery instructions. It excludes note text, credentials and raw server responses. File names can be private. **Clear log** or a successful vault sync clears the summary.
+**View sync log** shows the latest failure after a restart. The device-only file `local-failure.json` contains the time, completed counts, up to three failed paths, up to three copy destinations, and recovery instructions. The summary includes only a count for unresolved configuration conflicts. It excludes note text, credentials and raw server responses. File names can be private. **Clear log** or a successful vault sync clears the summary. If removal fails, check local storage and try **Clear log** again.
 
 | Problem | What to do |
 | --- | --- |
@@ -133,7 +133,7 @@ After confirmation, **Maintenance → Reset local index** clears this device's c
 ### Upgrading an existing index
 
 - Back up your vault and local plugin folder before upgrading. The next full index write converts a v1 index linked to an account to the more compact v2 format. Older builds cannot read v2. Avoid restoring an outdated index after other devices have made changes.
-- If the old index has no verified account, the plugin disables automatic triggers and blocks sync. Verify the Google account and folder, reset the local index, and run **Sync now** before enabling automatic triggers again.
+- An index without a verified account blocks automatic requests and transfers. Check the account and folder, reset the local index, then run **Sync now** manually. Current trigger preferences survive the upgrade. Settings from before version 2 of the settings format require you to enable triggers again.
 
 ## Permissions and privacy
 
@@ -144,11 +144,12 @@ After confirmation, **Maintenance → Reset local index** clears this device's c
 
 The plugin connects only to Google OAuth and Google Drive. It sends credentials directly to Google. Sync sends file contents, names, folder relationships, timestamps, and a root folder marker to Drive. Files remain readable in Drive. The plugin adds no end-to-end encryption and collects no telemetry.
 
-**Credentials are stored in plain text in the local plugin settings.** Protect your device and backups, and check what other tools may copy from the plugin folder. Each device keeps two local files in that folder.
+**Credentials are stored in plain text in the local plugin settings.** Protect your device and backups, and check what other tools may copy from the plugin folder. Each device can keep the following private files in that folder.
 
-- `local-state.json` stores the account identifier, sync target, paths, file metadata, last shared state, and checkpoint.
+- `local-state.json` stores the account identifier, sync target, paths, file metadata, last shared state, and checkpoint. While replacing the index, `local-state.json.next` and `local-state.json.previous` hold the new and previous snapshots. They may remain after an interruption.
 - `local-cursor.json` records where to resume reading Drive changes for a specific index revision.
-- During receipt, `local-receipt.log` temporarily records each completed path, Drive ID and local modification time. The next saved index absorbs these entries without advancing an incomplete sync checkpoint.
+- `local-failure.json` holds the last failure summary described in Troubleshooting.
+- During receipt, `local-receipt.log` records paths before local writes and adds the Drive ID and modification time on completion. The next saved index absorbs these records. If a write was interrupted and the file is missing, **Retry downloads** skips it to protect a possible local deletion. Check **Review two-way sync** before deciding whether to restore it.
 
 ## How sync works
 
