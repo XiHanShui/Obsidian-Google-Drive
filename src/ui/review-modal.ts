@@ -1,6 +1,6 @@
 import { Modal, Setting, type App } from 'obsidian';
 import type { Decision, ReviewData } from '../sync/prepare';
-import type { PluginSettings, SyncPlan } from '../types';
+import type { PluginSettings, SyncAction, SyncPlan } from '../types';
 import { affectedItems } from '../sync/effects';
 import { RECOVERY_DIR } from '../utils/path';
 
@@ -12,17 +12,29 @@ export function folderLink(el: HTMLElement, root: string) {
 	});
 }
 
+function itemCounts(paths: string[], rootFolders = 0) {
+	const dirs = paths.filter(path => path.endsWith('/')).length;
+	const files = paths.length - dirs;
+	const folders = dirs + rootFolders;
+	return files + (files === 1 ? ' file, ' : ' files, ') + folders + (folders === 1 ? ' folder' : ' folders');
+}
+
 export function previewGroups(plan: SyncPlan) {
-	const groups = new Map<string, string[]>();
+	const groups = new Map<string | Extract<SyncAction, { kind: 'renameFolder' }>, string[]>();
 	const add = (label: string, path: string) => {
 		if (!groups.has(label)) groups.set(label, []);
 		groups.get(label)!.push(path);
 	};
-	for (const path of plan.deletePreview.local) add('Trash on this device', path);
-	for (const path of plan.deletePreview.remote) add('Trash on Drive', path);
+	const { local, remote } = plan.deletePreview;
+	if (local.length) groups.set('Trash on this device', local);
+	if (remote.length) groups.set('Trash on Drive', remote);
 	for (const action of plan.actions) {
+		if (action.kind === 'renameFolder') {
+			groups.set(action, action.descendants);
+			continue;
+		}
 		if ('fromPath' in action) {
-			const drive = action.kind === 'remoteMove' || (action.kind === 'renameFolder' && action.onDrive);
+			const drive = action.kind === 'remoteMove';
 			add(drive ? 'Move on Drive' : 'Move on this device', action.fromPath + ' → ' + action.toPath);
 			continue;
 		}
@@ -50,13 +62,24 @@ function showEffects(el: HTMLElement, plan: SyncPlan) {
 		const list = el.createDiv({ cls: 'gdrive-modal-list' });
 		for (const [label, paths] of groups) {
 			const details = list.createEl('details');
-			details.createEl('summary', { text: label + ' · ' + paths.length });
+			let title: string;
+			if (typeof label === 'string') {
+				const trash = paths === plan.deletePreview.local || paths === plan.deletePreview.remote;
+				title = label + ' · ' + (trash ? itemCounts(paths) : paths.length);
+			} else {
+				title = (label.onDrive ? 'Move on Drive' : 'Move on this device') + ' · ' +
+					label.fromPath + '/ → ' + label.toPath + '/ · ' + itemCounts(paths, 1);
+			}
+			details.createEl('summary', { text: title });
 			details.ontoggle = () => {
 				if (!details.open || details.querySelector('ul')) return;
 				const ul = details.createEl('ul');
 				let start = 0;
 				const more = () => {
-					for (const text of paths.slice(start, start + 100)) ul.createEl('li', { text });
+					for (const path of paths.slice(start, start + 100)) {
+						const text = typeof label === 'string' ? path : path + ' → ' + label.toPath + path.slice(label.fromPath.length);
+						ul.createEl('li', { text });
+					}
 					start += 100;
 					if (start < paths.length) {
 						const button = details.createEl('button', { text: 'Show more' });

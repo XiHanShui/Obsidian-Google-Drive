@@ -14,8 +14,8 @@ export function affectedItems(plan: SyncPlan) {
 			case 'localCreateFolder':
 			case 'remoteCreateFolder':
 			case 'localMove':
-			case 'remoteMove':
-			case 'renameFolder': count++; break;
+			case 'remoteMove': count++; break;
+			case 'renameFolder': count += 1 + a.descendants.length; break;
 		}
 	}
 	return count;

@@ -34,7 +34,7 @@ function host(files: Record<string, string> = {}) {
 	const remote = { ...note };
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
-	const drive = { allowUpload: false, failUpload: false };
+	const drive = { allowUpload: false, failUpload: false, emptyFolder: false };
 	const settings = {
 		settingsVersion: 2, syncConfigDir: false, clientId: 'demo', clientSecret: 'sample', refreshToken: 'fixture',
 		remoteFolderName: 'Demo', oauthScope: 'drive.file', ignorePatterns: 'private.md',
@@ -50,6 +50,8 @@ function host(files: Record<string, string> = {}) {
 
 	class Element {
 		open = false;
+		onclick?: () => void;
+		remove() {}
 		ontoggle?: () => void;
 		querySelector() { return null; }
 		toggleClass() {}
@@ -59,6 +61,7 @@ function host(files: Record<string, string> = {}) {
 			if (options?.text) messages.push(options.text);
 			const child = new Element();
 			if (_tag === 'details') details.push(child);
+			if (_tag === 'button' && options?.text) buttons.set(options.text, () => child.onclick?.());
 			return child;
 		}
 		createDiv() { return new Element(); }
@@ -121,6 +124,11 @@ function host(files: Record<string, string> = {}) {
 					case '/drive/v3/about': return ok({ user: account });
 					case '/drive/v3/files/generateIds': return ok({ ids: ['copy'] });
 					case '/drive/v3/files':
+						if (drive.emptyFolder && !searchParams.get('q')?.includes('appProperties')) {
+							return ok({ files: searchParams.get('q')?.includes("'empty' in parents") ? [] : [
+								remote, { id: 'empty', name: 'Empty', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' },
+							] });
+						}
 						return ok({ files: searchParams.get('q')?.includes('appProperties') ? [{ id: 'folder' }]
 							: remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents") ? [remote]
 							: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
@@ -492,5 +500,51 @@ it('preserves the edit deadline across focus review without reopening after the 
 	await select('Close preview');
 	await vi.advanceTimersByTimeAsync(90000);
 	expect(cursors).toHaveLength(2);
+	stop();
+});
+
+it.each(['Receive only', 'Merge both sides'])('reports creating only an empty local folder via %s', async mode => {
+	const { load, drive, select, messages, expand, folders } = host({ 'note.md': 'abc' });
+	drive.emptyFolder = true;
+	const stop = await load();
+	await select('preview-sync');
+	expand();
+	expect(messages).toContain('Create local folder · 1');
+	expect(messages).toContain('Empty');
+	expect(folders.has('Empty')).toBe(false);
+	await select(mode);
+	expect(folders.has('Empty')).toBe(true);
+	expect(messages.at(-1)).toContain('1 folder created');
+	stop();
+});
+
+it('loads folder move descendants only on expansion and shows the next page on request', async () => {
+	const { load, settings, snapshot, adapter, folders, select, expand, messages } = upgrade(true);
+	settings.syncOnStartup = false;
+	const saved = JSON.parse(snapshot) as { remoteNodes: Record<string, object>; base: Record<string, [string, number]> };
+	folders.add('new');
+	const root = { id: 'old', name: 'old', type: 'folder', parentId: 'folder', size: 0, md5: '', modifiedTime: note.modifiedTime, trashed: false };
+	saved.remoteNodes.old = root;
+	saved.base.old = ['old', 1000];
+	for (let i = 0; i < 101; i++) {
+		const id = 'file' + String(i).padStart(3, '0');
+		const name = id + '.md';
+		saved.remoteNodes[id] = { ...root, id, name, type: 'file', parentId: 'old', size: id.length,
+			md5: createHash('md5').update(id).digest('hex') };
+		saved.base['old/' + name] = [id, 1000];
+		await adapter.write('new/' + name, id);
+	}
+	await adapter.write(statePath, JSON.stringify(saved));
+	const stop = await load();
+	await select('preview-sync');
+	expect(messages).toContain('Move on Drive · old/ → new/ · 101 files, 1 folder');
+	const visible = () => messages.filter(text => text.startsWith('old/file'));
+	expect(visible()).toHaveLength(0);
+	expand();
+	expect(visible()).toHaveLength(100);
+	await select('Show more');
+	expect(visible()).toHaveLength(101);
+	expect(visible().at(-1)).toBe('old/file100.md → new/file100.md');
+	await select('Close preview');
 	stop();
 });
