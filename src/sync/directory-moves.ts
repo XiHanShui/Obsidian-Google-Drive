@@ -161,6 +161,10 @@ export async function renameDirectory(
 	if (listed !== children.size || (onDrive && (await vault.adapter.exists(src))))
 		throw new Error('Local folder changed during sync.');
 	if (onDrive) {
+		// 本地逐项校验可能耗时较长。改名会影响整棵子树，写入前再核对 Drive。
+		check();
+		await verifyChildren(drive, state, root.id, src, children);
+		await drive.requireUnchanged(root);
 		check();
 		const name = baseNameOf(dst);
 		const updated = await drive.moveOrRename(root.id, { name });

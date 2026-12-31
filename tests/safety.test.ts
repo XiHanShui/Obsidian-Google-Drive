@@ -607,6 +607,19 @@ it('keeps the local folder when an empty Drive subfolder appears after a matchin
 	expect(await env.adapter.read('box/nested/b.md')).toBe('second');
 });
 
+it('protects a Drive child added while verifying the local directory after review', async () => {
+	const { run, move, env, drive } = renameFixture(true);
+	const list = env.adapter.list.getMockImplementation()!;
+	const children = await drive.listSubtree() as Record<string, RemoteNode>;
+	drive.listSubtree = async () => ({ ...children });
+	env.adapter.list.mockImplementation(async path => {
+		if (path === 'new') children.late = node('late', 'unreviewed.md', 'dir', 'unreviewed');
+		return list(path);
+	});
+	expect(await run({}, { preview: true })).toMatchObject({ status: 'partial', moves: 0 });
+	expect(move).not.toHaveBeenCalled();
+});
+
 it('keeps the Drive folder when a local child changes during the final subtree check', async () => {
 	const { env, drive, move, run } = renameFixture(true);
 	const listSubtree = drive.listSubtree;
