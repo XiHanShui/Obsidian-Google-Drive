@@ -734,10 +734,44 @@ it('protects an unlisted new child on the final subtree check even when the coun
 	stop();
 });
 
+it('reviews a revised child again when only the parent appears in Drive trash changes', async () => {
+	const { select, stop, tree, adapter, messages } = await trackedNotes(1, true);
+	const [parent, child] = tree.items;
+	parent!.trashed = true;
+	tree.changes.push({ fileId: 'box', file: parent! });
+	Object.assign(child!, { trashed: true, version: '2' });
+	await select('sync-now');
+	expect(messages).toContain('Trash on this device · 1 file, 1 folder');
+	child!.version = '3';
+	await select('Sync now');
+	expect(messages.join(' ')).toMatch(/changes detected during review/i);
+	expect(await adapter.read('Box/0.md')).toBe('abc');
+	await select('Close preview');
+	stop();
+});
+
+it.each(['moved', 'inaccessible'])('keeps the %s child when the deletion feed still reports trash', async mode => {
+	const { select, stop, tree, drive, adapter, messages, fileManager } = await trackedNotes(1, true);
+	for (const item of tree.items) {
+		item.trashed = true;
+		tree.changes.push({ fileId: item.id, file: { ...item } });
+	}
+	await select('sync-now');
+	expect(messages).toContain('Trash on this device · 1 file, 1 folder');
+	if (mode === 'moved') Object.assign(tree.items[1]!, { trashed: false, parents: ['outside'] });
+	else drive.failedPath = '/drive/v3/files/id0';
+	await select('Sync now');
+	expect(fileManager.trashFile).not.toHaveBeenCalled();
+	expect(await adapter.read('Box/0.md')).toBe('abc');
+	expect(messages.at(-1)).toMatch(/1 failed/);
+	stop();
+});
+
 it('sends a reviewed Drive deletion through the vault trash preference', async () => {
-	const { load, settings, tree, fileManager, select, adapter, messages } = upgrade(true);
+	const { load, settings, tree, fileManager, select, adapter, messages, remote } = upgrade(true);
 	settings.syncOnStartup = false;
-	tree.changes.push({ fileId: note.id, file: { ...note, trashed: true } });
+	Object.assign(remote, { trashed: true });
+	tree.changes.push({ fileId: note.id, file: remote });
 	const stop = await load();
 	await select('preview-sync');
 	expect(messages).toContain('Trash on this device · 1 file, 0 folders');
@@ -1333,6 +1367,45 @@ it.each(['completion', 'failed settings save'])('keeps an unrelated deadline thr
 	expect(uploads).toContain('other edit');
 	expect(cursors).toHaveLength(checked + 1);
 	stop();
+});
+
+it.each(['file', 'vault'])('keeps one copy across reloads and repeated original failures starting with %s sync', async start => {
+	const { load, settings, select, panel, tree, adapter, cursors, drive, writes, uploads, remote, requests } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.allowUpload = drive.failUpdate = true;
+	await adapter.write('note.md', 'mine');
+	remote.md5Checksum = createHash('md5').update('def').digest('hex');
+	tree.items.push(remote);
+	tree.media.set('note.md', 'def');
+	tree.changes.push({ fileId: remote.id, file: remote });
+	async function sync(mode: string) {
+		const stop = await load();
+		if (mode === 'file') {
+			const before = cursors.length;
+			await panel();
+			await select('Sync this file with Drive');
+			expect(cursors).toHaveLength(before);
+		} else await select('sync-now');
+		stop();
+	}
+	await sync(start);
+	const [copy] = writes.keys();
+	expect(copy).toMatch(/^note \(conflict .+\)\.md$/);
+	expect(await adapter.read(copy!)).toBe('def');
+	const uploaded = { ...remote, id: 'copy', name: copy! };
+	tree.items.push(uploaded);
+	tree.changes.push({ fileId: uploaded.id, file: uploaded });
+	await sync(start === 'file' ? 'vault' : 'file');
+	expect([...writes]).toEqual([[copy, 'def']]);
+	drive.failUpdate = false;
+	await sync(start);
+	expect([...writes]).toEqual([[copy, 'def'], ['note.md', 'mine']]);
+	expect(uploads).toEqual(['def', 'mine', 'mine', 'mine']);
+	remote.md5Checksum = createHash('md5').update('mine').digest('hex');
+	remote.size = '4';
+	await sync('vault');
+	expect(uploads).toHaveLength(4);
+	expect(requests.filter(path => path.endsWith('?alt=media'))).toHaveLength(1);
 });
 
 it('syncs a selected note past unrelated Drive duplicates without consuming the next edit or a stale account', async () => {

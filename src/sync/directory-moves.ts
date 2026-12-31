@@ -135,17 +135,19 @@ export async function renameDirectory(
 ) {
 	const { fromPath: src, toPath: dst, onDrive } = act;
 	const { vault } = app;
-	const entries = Object.values(state.base).filter((b) => inside(b.path, src));
+	const entries = [state.base[src]!, ...act.descendants.map(path => state.base[path.replace(/\/$/, '')]!)];
 	const root = state.remoteNodes[state.base[src]!.id]!;
 	const children = new Map<string, string>();
+	for (const b of entries) if (b.path !== src) children.set(b.id, b.path);
+	await verifyChildren(drive, state, root.id, src, children);
+	await drive.requireUnchanged(root);
 	const localRoot = onDrive ? dst : src;
 	let listed = 0;
 	for (const b of entries) {
 		check();
-		if (b.path !== src) children.set(b.id, b.path);
 		const path = localRoot + b.path.slice(src.length);
 		if (b.type === 'file') {
-			if (!onDrive) await verify(path);
+			await verify(path);
 			continue;
 		}
 		const contents = await vault.adapter.list(path);
@@ -159,8 +161,6 @@ export async function renameDirectory(
 	if (listed !== children.size || (onDrive && (await vault.adapter.exists(src))))
 		throw new Error('Local folder changed during sync.');
 	if (onDrive) {
-		await verifyChildren(drive, state, root.id, src, children);
-		await drive.requireUnchanged(root);
 		check();
 		const name = baseNameOf(dst);
 		const updated = await drive.moveOrRename(root.id, { name });

@@ -821,7 +821,9 @@ it.each(['write', 'replace'])('keeps the receive-only checkpoint across interrup
 	expect(drive.uploadFile).not.toHaveBeenCalled();
 });
 
-it('reuses the verified sibling on single-file retry after Drive lost the upload response', async () => {
+it.each([
+	['file', 'file'], ['file', 'vault'], ['vault', 'file'],
+])('recognizes a lost copy upload after restarting from %s to %s sync', async (start, retry) => {
 	const onlyFile = 'a.md';
 	const { run, adapter, drive, cloud } = setup({ [onlyFile]: 'base' });
 	await run();
@@ -831,14 +833,43 @@ it('reuses the verified sibling on single-file retry after Drive lost the upload
 		cloud[name] = new TextDecoder().decode(content);
 		throw new Error('response lost');
 	});
-	const first = await run({ onlyFile });
+	const restart = (mode: string) => run({
+		store: new SyncStore(adapter as never, '.obsidian', 'test'),
+		...(mode === 'file' ? { onlyFile } : { forceFullScan: true }),
+	});
+	const first = await restart(start);
 	expect(first.status).toBe('partial');
 	const copy = first.conflicts[0]!;
-	const store = new SyncStore(adapter as never, '.obsidian', 'test');
-	expect(await run({ onlyFile, store })).toMatchObject({ status: 'ok', uploads: 1, downloads: 0, conflicts: [] });
+	expect(await restart(retry)).toMatchObject({ status: 'ok', uploads: 1, downloads: 0, conflicts: [] });
 	expect(cloud).toEqual({ 'a.md': 'mine', [copy]: 'theirs' });
 	expect(await adapter.read(copy)).toBe('theirs');
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
 	expect((await store.load()).base[copy]?.id).toBe(copy);
+	expect(await run({ store })).toMatchObject({ status: 'ok', uploads: 0, downloads: 0 });
+	expect(drive.downloadFile).toHaveBeenCalledOnce();
+});
+
+it.each(['ambiguous', 'edited'])('stops a file retry if the verified sibling becomes %s before updating the original', async change => {
+	const onlyFile = 'a.md';
+	const { run, adapter, drive, cloud } = setup({ [onlyFile]: 'base' });
+	await run();
+	await adapter.write(onlyFile, 'mine');
+	cloud[onlyFile] = 'theirs';
+	drive.updateFile.mockRejectedValueOnce(new Error('offline'));
+	const first = await run({ forceFullScan: true });
+	expect(first.status).toBe('partial');
+	const copy = first.conflicts[0]!;
+	drive.requireUnchanged.mockImplementation(async item => {
+		if (item.id !== copy) return;
+		if (change === 'edited') cloud[copy] = 'edited';
+		const siblings = change === 'edited' ? [node(copy, 'edited')]
+			: [node(copy, 'theirs'), { ...node(copy, 'other'), id: 'duplicate' }];
+		drive.listChildren.mockResolvedValue([node(onlyFile, 'theirs'), ...siblings]);
+	});
+	const store = new SyncStore(adapter as never, '.obsidian', 'test');
+	expect(await run({ onlyFile, store })).toMatchObject({ status: 'partial', uploads: 0, downloads: 0 });
+	expect(cloud).toEqual({ [onlyFile]: 'theirs', [copy]: change === 'edited' ? 'edited' : 'theirs' });
+	expect(await adapter.read(onlyFile)).toBe('mine');
 });
 
 it('does not resurrect a file after an unacknowledged local write and subsequent deletion', async () => {
