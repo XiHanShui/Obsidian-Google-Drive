@@ -3,7 +3,32 @@ import type { SyncStore } from '../state/sync-store';
 import type { LocalSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
 import { ancestorDirsOf } from '../utils/path';
 import type { LocalWrite } from './local';
+import { checkpointCopies } from './conflict-copies';
 import { reserveRecoveryCopies, summarize } from './effects';
+
+// 意向缺少完成回执时没有共同基线。跟随原 ID 保留新旧路径，避免改名后重新下载。
+export function refreshReceiptPaths(state: SyncState, previous: SyncState['remoteNodes']) {
+	if (!state.pendingMerge || !state.receiptPaths?.length || previous === state.remoteNodes) return;
+	const pathOf = (nodes: SyncState['remoteNodes'], id: string) => {
+		const parts: string[] = [];
+		const seen = new Set<string>();
+		while (id !== state.rootFolderId) {
+			const node = nodes[id];
+			if (!node || node.trashed || seen.has(id)) return;
+			seen.add(id);
+			parts.push(node.name.normalize('NFC'));
+			id = node.parentId;
+		}
+		return parts.reverse().join('/');
+	};
+	const held = new Set(state.receiptPaths);
+	for (const id in previous) {
+		const before = pathOf(previous, id);
+		if (!before || !held.has(before)) continue;
+		const after = pathOf(state.remoteNodes, id);
+		if (after && before !== after) state.receiptPaths.push(after);
+	}
+}
 
 export async function receiveOnly(
 	plan: SyncPlan, vault: Vault, date: Date, state: SyncState, local: LocalSnapshot,
@@ -64,10 +89,15 @@ export function applyReceiptChoice(prepared: {
 	checkpoint.dirty = true;
 }
 
-export async function receiptWriter(
+export async function prepareLocalWrites(
 	state: SyncState, actions: SyncAction[], store: SyncStore, check: () => void, errors: string[],
 ): Promise<LocalWrite | undefined> {
+	// 接收意向和副本预留共用一个快照。日志只绑定已成功安装的版本。
+	let saved: Promise<void> | undefined;
+	const checkpoint = () => saved ??= store.save(state, check);
+	await checkpointCopies(state, actions, checkpoint);
 	if (!state.pendingMerge) return;
+	await checkpoint();
 	const targets = new Map<string, string>();
 	for (const action of actions) {
 		if (action.kind === 'download' || action.kind === 'localCreateFolder') targets.set(action.path, action.remote.id);

@@ -7,11 +7,11 @@ import { renameDirectory } from './directory-moves';
 import { trashRemote } from './deletions';
 import { remoteFolders } from './folders';
 import { localFiles } from './local';
-import { receiptWriter } from './receive-only';
+import { prepareLocalWrites } from './receive-only';
 import { requireRoot } from './remote';
 import { rememberFile, transfers } from './transfers';
 import { saveRecoveryCopy } from './recovery';
-import { checkpointCopies, syncConflict } from './conflict-copies';
+import { syncConflict } from './conflict-copies';
 
 export async function runSync(options: SyncExecutorOptions): Promise<SyncResult> {
 	const started = Date.now();
@@ -70,8 +70,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
-	await checkpointCopies(state, actions, () => store.save(state, check));
-	const commit = await receiptWriter(state, actions, store, check, result.errors);
+	const commit = await prepareLocalWrites(state, actions, store, check, result.errors);
 	const folderCreated = () => { result.folderCreates++; };
 	const local = localFiles(app, snapshot, check, folderCreated, commit);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);

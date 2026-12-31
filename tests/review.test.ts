@@ -875,8 +875,8 @@ it.each([
 	expect(await adapter.read(onlyFile)).toBe('mine');
 });
 
-it('does not resurrect a file after an unacknowledged local write and subsequent deletion', async () => {
-	const { run, adapter, app } = setup({}, { note: 'new' });
+it.each(['note', 'renamed'])('does not resurrect a deleted unacknowledged local write as %s', async name => {
+	const { run, adapter, app, drive } = setup({}, { note: 'new' });
 	const create = app.vault.createBinary.getMockImplementation()!;
 	app.vault.createBinary.mockImplementationOnce(async (...args) => {
 		await create(...args);
@@ -884,9 +884,12 @@ it('does not resurrect a file after an unacknowledged local write and subsequent
 	});
 	expect(await run({ review: async () => 'receive' })).toMatchObject({ status: 'partial' });
 	await adapter.remove('note');
+	drive.listSubtree.mockResolvedValue({ note: { ...node(name, 'new'), id: 'note' } });
 	const store = new SyncStore(adapter as never, '.obsidian', 'test');
-	expect(await run({ review: async () => 'receive', store })).toMatchObject({ downloads: 0 });
-	expect(await adapter.exists('note')).toBe(false);
+	for (const forceFullScan of [true, false]) {
+		expect(await run({ review: async () => 'receive', store, forceFullScan })).toMatchObject({ downloads: 0 });
+		expect(await adapter.exists(name)).toBe(false);
+	}
 });
 
 it('limits failure receipts to three affected paths and three copies while preserving retry advice', () => {

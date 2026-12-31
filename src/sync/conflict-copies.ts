@@ -151,7 +151,7 @@ export async function checkpointCopies(state: SyncState, actions: SyncAction[], 
 		(state.recoveryCopies ??= {})[id] = { path: effect.path, md5, modifiedTime };
 		changed = true;
 	}
-	if (changed || state.pendingMerge) await save();
+	if (changed) await save();
 	// 预存新位置以防移动后立即卸载，但暂停或移动失败时仍保留原位置。
 	for (const [id, source] of moves) state.recoveryCopies![id]!.path = source;
 	// 丢失响应后认领的副本 ID 应与共同基线一起保存，即便执行阶段暂停。

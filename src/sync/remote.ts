@@ -1,3 +1,4 @@
+import { refreshReceiptPaths } from './receive-only';
 import { refreshRecoveryEvidence } from './conflict-copies';
 import { sameRemote, type GoogleDriveClient } from '../drive/client';
 import {
@@ -155,6 +156,7 @@ export async function fetchRemote(
 		trashed = await verifyMissing(drive, state, current, changes, filter);
 		state.remoteNodes = current;
 	}
+	refreshReceiptPaths(state, previousNodes);
 	refreshRecoveryEvidence(state, previousNodes);
 	if (!token || !root) throw new Error('Missing Drive checkpoint or root.');
 	return { token, dirty, verified, folderName, trashed };
