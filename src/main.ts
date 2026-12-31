@@ -324,7 +324,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				this.setStatus('Drive: Setup required', 'idle');
 				return null;
 			}
-			const accountId = await this.auth.getAccountId(fileTool || opts.resumeAutomatic);
+			const accountId = await this.auth.getAccountId(!!opts.tool || !!opts.onlyFile || opts.resumeAutomatic);
 			signal.throwIfAborted();
 			const context = {
 				accountId, signal, app: this.app, pluginId: this.manifest.id,
@@ -340,13 +340,15 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 					signal.throwIfAborted();
 					if (await this.auth.getAccountId(true) !== accountId) throw new Error('Google account changed. Review again.');
 				}
-				await showTool(context, opts.tool);
+				const check = await showTool(context, opts.tool);
 				signal.throwIfAborted();
-				this.setStatus('Drive: Idle', 'idle');
+				if (check === 'incomplete') this.setStatus('Drive: Check incomplete', 'error');
+				else this.setStatus('Drive: Idle', 'idle');
 				return null;
 			}
 			const result = await runSync({
 				...context, dirtyPaths, loaded,
+				reviewChanges: () => this.scheduler?.reviewChanges() ?? null,
 				allowInitial: opts.manual && !opts.resumeAutomatic,
 				resumeAutomatic: opts.resumeAutomatic,
 				pauseRequested: () => !paused && !!this.settings.automaticPause,

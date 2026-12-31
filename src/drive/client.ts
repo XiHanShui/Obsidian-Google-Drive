@@ -8,7 +8,7 @@ import { DRIVE_FOLDER_MIME, toRemoteNode, type DriveApiFile, type DriveChangeIte
 export { DRIVE_FOLDER_MIME, toRemoteNode, type DriveApiFile, type DriveChangeItem };
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/';
-const FILE_FIELDS = 'id,name,parents,mimeType,md5Checksum,modifiedTime,size,trashed';
+const FILE_FIELDS = 'id,name,parents,mimeType,md5Checksum,modifiedTime,size,trashed,version';
 const MULTIPART_LIMIT_BYTES = 5 * 1024 * 1024;
 const MAX_RETRIES = 4;
 const PARENT_QUERY_BATCH_SIZE = 20;
@@ -72,6 +72,7 @@ function isRetryableResponse(status: number, body: string): boolean {
 export function sameRemote(expected: RemoteNode, actual: RemoteNode) {
 	return (
 		actual.id === expected.id &&
+		(expected.version === undefined || expected.version === actual.version) &&
 		actual.name === expected.name &&
 		actual.parentId === expected.parentId &&
 		actual.type === expected.type &&
@@ -107,14 +108,14 @@ export class GoogleDriveClient {
 	}
 
 	async getNode(id: string): Promise<RemoteNode> {
-		const response = await this.request('GET', 'drive/v3/files/' + id + '?fields=' + FILE_FIELDS + ',version');
+		const response = await this.request('GET', 'drive/v3/files/' + id + '?fields=' + FILE_FIELDS);
 		const file = response.json as DriveApiFile;
-		return { ...toRemoteNode(file), version: file.version };
+		return toRemoteNode(file);
 	}
 
 	async requireUnchanged(node: RemoteNode): Promise<void> {
 		const actual = await this.getNode(node.id);
-		if (!sameRemote(node, actual) || (node.version !== undefined && node.version !== actual.version))
+		if (!sameRemote(node, actual))
 			throw new Error('Drive item changed during sync: ' + node.name);
 	}
 
@@ -264,14 +265,14 @@ export class GoogleDriveClient {
 		}
 	}
 
-	private async listFilesByQuery(query: string, pageSize = 1000, fields = FILE_FIELDS): Promise<DriveApiFile[]> {
+	private async listFilesByQuery(query: string, pageSize = 1000): Promise<DriveApiFile[]> {
 		const files: DriveApiFile[] = [];
 		let pageToken: string | undefined;
 
 		do {
 			const params = new URLSearchParams({
 				q: query,
-				fields: `nextPageToken,incompleteSearch,files(${fields})`,
+				fields: `nextPageToken,incompleteSearch,files(${FILE_FIELDS})`,
 				pageSize: String(pageSize),
 				spaces: 'drive',
 			});
@@ -295,8 +296,8 @@ export class GoogleDriveClient {
 
 	async listChildren(parentId: string): Promise<RemoteNode[]> {
 		const query = `'${escapeDriveQueryValue(parentId)}' in parents and trashed=false`;
-		const files = await this.listFilesByQuery(query, 1000, FILE_FIELDS + ',version');
-		return files.map(file => ({ ...toRemoteNode(file), version: file.version }));
+		const files = await this.listFilesByQuery(query);
+		return files.map(toRemoteNode);
 	}
 
 	/**
@@ -338,6 +339,16 @@ export class GoogleDriveClient {
 		const resp = await this.request('GET', 'drive/v3/changes/startPageToken');
 		const data = resp.json as { startPageToken: string };
 		return data.startPageToken;
+	}
+
+	// 诊断只确认游标可用，不拉取积压变更，也不使用返回的游标。
+	async checkCursor(pageToken: string): Promise<void> {
+		const params = new URLSearchParams({
+			pageToken, pageSize: '1', spaces: 'drive', fields: 'nextPageToken,newStartPageToken',
+		});
+		const response = await this.request('GET', 'drive/v3/changes?' + params.toString());
+		const data = response.json as { nextPageToken?: string; newStartPageToken?: string };
+		if (!data.nextPageToken && !data.newStartPageToken) throw new Error('Missing Drive change cursor.');
 	}
 
 	async listChanges(

@@ -3,7 +3,7 @@ import type { App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
 import type { SyncStore } from '../state/sync-store';
 import type { PluginSettings, SyncPlan, SyncProgress, SyncState } from '../types';
-import { ancestorDirsOf, syncFilter } from '../utils/path';
+import { ancestorDirsOf, isConfigPath, syncFilter } from '../utils/path';
 import { foldDirectoryMove } from './directory-moves';
 import { receiveOnly, reserveCopies } from './effects';
 import { buildSyncPlan } from './planner';
@@ -47,11 +47,12 @@ export interface SyncExecutorOptions {
 	signal?: AbortSignal;
 	forceFullScan?: boolean;
 	dirtyPaths?: ReadonlySet<string> | null;
+	reviewChanges?: () => ReadonlySet<string> | null;
 	onCommitted?: (base: SyncState['base']) => Promise<void> | undefined;
 	onProgress?: (progress: SyncProgress) => void;
 }
 
-export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncState, copyDate = new Date()) {
+export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncState, copyDate = new Date(), reviewed?: SyncPlan) {
 	const { app, store, settings, pluginId, drive, accountId, onProgress, signal } = options;
 	const check = () => signal?.throwIfAborted();
 	const { vault } = app;
@@ -103,8 +104,25 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 	);
 	check();
 	onProgress?.({ phase: 'scanning', completed: 0, total: 1, detail: 'Scanning local vault' });
-	const cached = options.forceFullScan || options.dirtyPaths === null
-		? {} : previous || resumePath ? { ...state.base } : state.base;
+	const dirtyPaths = reviewed ? options.reviewChanges?.() ?? null : options.dirtyPaths;
+	const cached = options.forceFullScan || dirtyPaths === null
+		? {} : previous || resumePath || reviewed ? { ...state.base } : state.base;
+	if (reviewed) {
+		// 受影响文件和无 Vault 事件的配置不能只靠时间戳判断。
+		for (const action of reviewed.actions) {
+			if ('path' in action) delete cached[action.path];
+			else {
+				delete cached[action.fromPath];
+				delete cached[action.toPath];
+				if (action.kind === 'renameFolder') {
+					for (const path of action.descendants) delete cached[path];
+				}
+			}
+		}
+		if (syncConfigDir) {
+			for (const path of Object.keys(cached)) if (isConfigPath(path, configDir)) delete cached[path];
+		}
+	}
 	if (previous) {
 		for (const entry of Object.values(state.base)) {
 			if (!previous(entry.path, entry.type)) delete cached[entry.path];
@@ -116,7 +134,7 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 		cached,
 		filter,
 		settings.syncConfigDir,
-		options.dirtyPaths ?? undefined,
+		dirtyPaths ?? undefined,
 	);
 	store.log('info', 'Local scan: ' + reusedCount + ' cached, ' + hashedCount + ' hashed.');
 	check();
@@ -126,7 +144,7 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 		? { snapshot: subset.remote, protectedFolders: new Set<string>() }
 		: remoteTree(state, filter);
 	if (resumePath) {
-		if (!checkpoint.verified) await requireRoot(drive, state.rootFolderId);
+		await verifyReviewRoot(drive, { state, checkpoint });
 		const current = remote.snapshot.files[resumePath];
 		if (current) await drive.requireUnchanged(state.remoteNodes[current.id]!);
 		check();
@@ -165,6 +183,12 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 
 type Prepared = Awaited<ReturnType<typeof prepareSync>>;
 
+async function verifyReviewRoot(drive: GoogleDriveClient, { state, checkpoint }: Pick<Prepared, 'state' | 'checkpoint'>) {
+	if (!state.rootFolderId || checkpoint.verified) return;
+	checkpoint.folderName = await requireRoot(drive, state.rootFolderId);
+	checkpoint.verified = true;
+}
+
 function reviewData(p: Prepared, changed: boolean, options: SyncExecutorOptions): ReviewData {
 	return {
 		compareConfig: path => compareConfig(options, p.plan, path),
@@ -190,6 +214,11 @@ function signature(data: Prepared) {
 	};
 	for (const path of [...plan.deletePreview.local, ...plan.deletePreview.remote]) capture(path);
 	for (const action of plan.actions) {
+		if ('remote' in action) {
+			const { id } = action.remote;
+			versions.push(JSON.stringify([id, state.remoteNodes[id]?.version]));
+		}
+		if (action.kind === 'remoteMove') capture(action.fromPath, action.toPath);
 		if (action.kind !== 'renameFolder') continue;
 		const { fromPath, toPath, onDrive, descendants } = action;
 		for (const path of [fromPath, ...descendants]) {
@@ -212,10 +241,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 	let current = await prepareSync(options, saved, copyDate);
 	if (options.pauseRequested?.()) return;
 	if (options.resumeAutomatic) {
-		if (!current.checkpoint.verified) {
-			await requireRoot(drive, current.state.rootFolderId);
-			current.checkpoint.verified = true;
-		}
+		await verifyReviewRoot(drive, current);
 		if (!current.returning.length && current.plan.actions.every(a =>
 			a.kind === 'converge' || a.kind === 'convergeFolder' || a.kind === 'pruneBase')) return current;
 	}
@@ -226,6 +252,7 @@ export async function approvedSync(options: SyncExecutorOptions) {
 	const required = options.resumeAutomatic || current.returning.length || options.forceFullScan || options.preview || current.initial || current.state.pendingMerge || bulk || directory;
 	if (!required) return current;
 	if (!review) return;
+	await verifyReviewRoot(drive, current);
 	let changed = false;
 	for (;;) {
 		signal?.throwIfAborted();
@@ -233,7 +260,8 @@ export async function approvedSync(options: SyncExecutorOptions) {
 		signal?.throwIfAborted();
 		if (!decision) return;
 		const before = signature(current);
-		current = await prepareSync({ ...options, dirtyPaths: null }, undefined, copyDate);
+		current = await prepareSync(options, undefined, copyDate, current.plan);
+		await verifyReviewRoot(drive, current);
 		signal?.throwIfAborted();
 		if (options.pauseRequested?.()) return;
 		if (before !== signature(current)) {

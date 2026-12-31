@@ -92,11 +92,16 @@ export class GDriveSettingTab extends PluginSettingTab {
 					);
 			},
 		);
-		row('Review sync', 'Inspect both sides before making changes. Health checks never apply changes.', (s) => {
+		row('Review sync', 'Inspect both sides before making changes.', (s) => {
 			s.addButton(b => b.setButtonText('Preview sync').onClick(() => {
 				void plugin.triggerSync({ manual: true, preview: true });
-			})).addButton(b => b.setButtonText('Check health').onClick(() => {
-				void plugin.triggerSync({ manual: true, tool: { kind: 'health' } });
+			}));
+		});
+		row('Diagnostics', 'Read only. Quick check skips file contents. Deep verification reads all included files and lists the Drive tree.', s => {
+			s.addButton(b => b.setButtonText('Quick check').onClick(() => {
+				void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'quick' } });
+			})).addButton(b => b.setButtonText('Deep verification').onClick(() => {
+				void plugin.triggerSync({ manual: true, tool: { kind: 'health', mode: 'deep' } });
 			}));
 		});
 		row(
