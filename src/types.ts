@@ -60,6 +60,7 @@ export interface AccessTokenState {
 }
 
 export interface BaseEntry {
+	verifiedTrash?: boolean;
 	id: string;
 	parentId: string;
 	type: 'file' | 'folder';
@@ -94,6 +95,7 @@ export interface SyncTarget {
 }
 
 export interface SyncState {
+	selection?: Pick<PluginSettings, 'syncNotes' | 'syncAttachments' | 'syncConfigDir' | 'configGroups' | 'ignorePatterns' | 'pausedPaths'>;
 	target?: SyncTarget;
 	pendingMerge?: boolean;
 	recoveryCopies?: Record<string, { path: string; md5: string; modifiedTime: string; copyId?: string }>;

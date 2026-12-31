@@ -116,6 +116,7 @@ export class SyncStore {
 				) {
 					state.changesPageToken = cursor.changesPageToken;
 					state.lastSyncAt = cursor.lastSyncAt;
+					if (cursor.selection) state.selection = cursor.selection;
 				}
 			} catch {
 				this.log('warn', 'Replaying changes from the last full checkpoint.');
@@ -124,10 +125,10 @@ export class SyncStore {
 		return state;
 	}
 
-	async saveCursor({ revision, changesPageToken, lastSyncAt }: SyncState): Promise<void> {
+	async saveCursor({ revision, changesPageToken, lastSyncAt, selection }: SyncState): Promise<void> {
 		await this.adapter.write(
 			this.cursorPath,
-			JSON.stringify({ revision, changesPageToken, lastSyncAt }),
+			JSON.stringify({ revision, changesPageToken, lastSyncAt, selection }),
 		);
 	}
 

@@ -296,6 +296,41 @@ it('previews an offline edit after upgrade without merging or advancing the chec
 	stop();
 });
 
+it('keeps a paused path on dismissal and reviews a missing shared version before resuming', async () => {
+	const { load, select, adapter, settings, listeners, messages } = upgrade(true);
+	settings.syncOnStartup = false;
+	const saved = JSON.parse(await adapter.read(statePath)) as { base: object };
+	saved.base = {};
+	await adapter.write(statePath, JSON.stringify(saved));
+	const menu = async (label: string) => {
+		const actions = new Map<string, () => void>();
+		const item = {
+			title: '', setSection() { return this; }, setIcon() { return this; },
+			setTitle(title: string) { this.title = title; return this; },
+			onClick(fn: () => void) { actions.set(this.title, fn); },
+		};
+		const open = listeners.get('file-menu') as unknown as (menu: object, file: TFile) => void;
+		open({ addItem: (render: (i: typeof item) => void) => render(item) }, Object.assign(new TFile(), { path: 'note.md' }));
+		expect(actions.has(label)).toBe(true);
+		actions.get(label)!();
+		await vi.advanceTimersByTimeAsync(0);
+	};
+	const stop = await load();
+	await menu('Pause Drive sync for this path');
+	expect(messages.join(' ')).toMatch(/renam/i);
+	await menu('Resume Drive sync for this path');
+	expect(messages.join(' ')).toMatch(/no shared version/i);
+	expect(settings).toMatchObject({ pausedPaths: ['note.md'] });
+	await select('Close preview');
+	stop();
+	const unload = await load();
+	await menu('Resume Drive sync for this path');
+	await select('Resume and sync');
+	expect(settings).toMatchObject({ pausedPaths: [] });
+	expect(await adapter.read('note.md')).toBe('abc');
+	unload();
+});
+
 it('shows the two-way conflict transfers and uses the exact copy name approved in preview', async () => {
 	const { load, select, adapter, messages, expand, requests, writes, drive } = host({ 'note.md': 'mine' });
 	drive.allowUpload = true;

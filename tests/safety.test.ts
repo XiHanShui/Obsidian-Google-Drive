@@ -792,3 +792,44 @@ it.each(['rename', 'trash'])('requires fresh approval for a revised descendant b
 	expect(move).not.toHaveBeenCalled();
 	expect(drive.trashFile).not.toHaveBeenCalled();
 });
+
+it('omits ancestor removals from review while a local child is excluded', async () => {
+	const { run, drive, env } = fixture({ 'box/private.md': 'private' }, ['box'], [['box', folder]]);
+	drive.listChanges.mockResolvedValue({
+		changes: [{ fileId: 'dir', file: { id: 'dir', name: 'box', mimeType: 'application/vnd.google-apps.folder', trashed: true } }],
+		newStartPageToken: 'next',
+	});
+	const result = await run({ ignorePatterns: 'box/private.md' }, {
+		preview: true, review: async ({ plan }) => {
+			expect(plan.deletePreview.local).toEqual([]);
+			return 'sync';
+		},
+	});
+	expect(result.deletes).toBe(0);
+	expect(await env.adapter.read('box/private.md')).toBe('private');
+});
+
+it.each([
+	{ dir: 'box', file: 'photo.png', exclude: { syncAttachments: false } },
+	{ dir: '.obsidian', file: 'bookmarks.json', exclude: { configGroups: [] } },
+])('reviews a one-sided change after restoring $file', async ({ dir, file, exclude }) => {
+	const path = dir + '/' + file;
+	const { env, run, drive, store } = fixture({ [path]: 'old' }, [dir], [
+		[dir, node('dir', dir, 'root', null)], [path, node('f', file, 'dir')],
+	]);
+	const config = dir === '.obsidian';
+	expect((await run({ syncConfigDir: config, ...exclude })).deletes).toBe(0);
+	await env.adapter.write(path, 'new');
+	drive.updateFile.mockResolvedValue(node('f', file, 'dir', 'new'));
+	const result = await runSync({
+		app: env.app as never, accountId: 'account', pluginId,
+		drive: drive as unknown as GoogleDriveClient, store,
+		settings: { ...DEFAULT_SETTINGS, syncConfigDir: config },
+		review: async ({ plan }) => {
+			expect(plan.actions).toContainEqual(expect.objectContaining({ kind: 'uploadUpdate', path }));
+			return 'sync';
+		},
+	});
+	expect(result).toMatchObject({ uploads: 1, deletes: 0, conflicts: [] });
+	expect(await env.adapter.read(path)).toBe('new');
+});

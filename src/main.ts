@@ -9,12 +9,13 @@ import {
 	type SyncProgress,
 	type SyncResult,
 } from './types';
-import type { DesktopClient, ExportedCredentials } from './drive/credentials';
-import { CredentialTransferModal, SyncLogModal } from './ui/modals';
+import type { ExportedCredentials } from './drive/credentials';
+import { SyncLogModal } from './ui/modals';
 import { DriveSetupModal } from './ui/setup-modal';
 import { GDriveSettingTab } from './ui/settings-tab';
 import { reviewSync } from './ui/review-modal';
 import { registerTools, showTool, type Tool } from './ui/file-tools';
+import { normalizeVaultPath } from './utils/path';
 import { SyncScheduler } from './sync/scheduler';
 
 function receipt(result: SyncResult) {
@@ -39,11 +40,12 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	private statusBarEl: HTMLElement | null = null;
 	private active?: AbortController;
 	private resetting = false;
+	private savingConnection = false;
 	private disposed = false;
 	private scheduler?: SyncScheduler;
 
 	get isBusy() {
-		return !!this.active || this.resetting;
+		return !!this.active || this.resetting || this.savingConnection;
 	}
 
 	cancelSync() {
@@ -139,6 +141,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			| (Partial<PluginSettings> & { settingsVersion?: number })
 			| null;
 		this.settings = { ...DEFAULT_SETTINGS, ...saved };
+		this.settings.pausedPaths = [...new Set(this.settings.pausedPaths.map(normalizeVaultPath))];
 		// 旧版默认开启后台同步，迁移时等待用户主动选择。
 		if (saved?.settingsVersion !== 2) {
 			this.settings.autoSync = this.settings.syncOnFocus = this.settings.syncOnStartup = false;
@@ -149,38 +152,13 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		}
 	}
 
-	openSetup(client?: DesktopClient) {
-		if (this.disposed) return;
-		if (this.setup) {
-			if (client) this.setup.fillClient(client);
-			return;
-		}
+	openSetup(importJson = false) {
+		if (this.disposed || this.setup) return;
 		this.setup = new DriveSetupModal(this, () => {
 			this.setup = undefined;
-		}, client);
-		this.setup.open();
-	}
-
-	importCredentials(done?: () => void) {
-		const modal = new CredentialTransferModal(this.app, 'import', this.settings, async (result) => {
-			if (this.disposed) return;
-			if (result.kind === 'google') {
-				if (!Platform.isDesktopApp) {
-					throw new Error('Sign in on desktop first, then import the JSON exported by the plugin.');
-				}
-				this.openSetup(result.data);
-				return;
-			}
-			try {
-				await this.applyCredentials(result.data);
-			} catch {
-				throw new Error('Could not save credentials. Check local storage and try again.');
-			}
-			new Notice('Credentials restored. Check your sync folder before syncing.');
-			done?.();
 		});
-		modal.open();
-		return modal;
+		this.setup.open();
+		if (importJson) this.setup.openImport();
 	}
 
 	async applyCredentials(data: ExportedCredentials) {
@@ -192,12 +170,17 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			oauthScope: data.oauthScope ?? 'drive.file',
 			remoteFolderName: data.remoteFolderName?.trim() ?? '',
 		};
-		this.cancelSync();
-		await this.saveData({ ...this.settings, ...next, settingsVersion: 2 });
-		if (this.disposed) return;
-		this.auth.clearCachedAccessToken();
-		Object.assign(this.settings, next);
-		this.scheduler?.refresh();
+		if (this.isBusy) throw new Error('Wait for sync to finish.');
+		this.savingConnection = true;
+		try {
+			await this.saveData({ ...this.settings, ...next, settingsVersion: 2 });
+			if (this.disposed) return;
+			this.auth.clearCachedAccessToken();
+			Object.assign(this.settings, next);
+		} finally {
+			this.savingConnection = false;
+			if (!this.disposed) this.scheduler?.finish();
+		}
 		this.updateConnectionStatus();
 		this.settingsTab.redrawIfOpen();
 	}
@@ -228,13 +211,18 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			new Notice('Wait for sync to finish.');
 			return;
 		}
+		path = normalizeVaultPath(path);
 		const previous = this.settings.pausedPaths;
 		const resume = previous.includes(path);
+		if (resume) {
+			const result = await this.triggerSync({ manual: true, preview: true, resumePath: path });
+			if (result?.status !== 'ok' || this.disposed) return;
+		}
 		this.settings.pausedPaths = resume ? previous.filter(p => p !== path) : [...previous, path];
 		try {
 			await this.saveSettings();
 			this.settingsTab.redrawIfOpen();
-			new Notice(resume ? 'Sync resumed for ' + path : 'Sync paused for ' + path);
+			new Notice(resume ? 'Sync resumed for ' + path : 'Paused on this device · ' + path + '. Renaming creates a new path that can sync.');
 		} catch {
 			this.settings.pausedPaths = previous;
 			this.scheduler?.refresh();
@@ -243,7 +231,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	}
 
 	async triggerSync(opts: {
-		manual: boolean; forceFullScan?: boolean; preview?: boolean; onlyFile?: string; tool?: Tool;
+		manual: boolean; forceFullScan?: boolean; preview?: boolean; resumePath?: string; onlyFile?: string; tool?: Tool;
 	}): Promise<SyncResult | null> {
 		if (this.disposed) return null;
 		if (!this.auth.hasCredentials()) {
@@ -283,6 +271,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				drive: new GoogleDriveClient(this.auth, signal),
 				store: this.store, settings: { ...this.settings },
 			};
+			if (opts.resumePath)
+				context.settings.pausedPaths = context.settings.pausedPaths.filter(path => path !== opts.resumePath);
 			if (opts.tool) {
 				await showTool(context, opts.tool);
 				signal.throwIfAborted();
@@ -293,6 +283,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				...context, dirtyPaths,
 				allowInitial: opts.manual,
 				preview: opts.preview,
+				resumePath: opts.resumePath,
 				onlyFile: opts.onlyFile,
 				onCommitted: (base) => this.scheduler?.reconcile(base),
 				forceFullScan: opts.forceFullScan,

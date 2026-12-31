@@ -41,20 +41,32 @@ async function verifyMissing(
 	state: SyncState,
 	current: SyncState['remoteNodes'],
 	changes?: DriveChangeItem[],
+	filter?: (path: string, kind: RemoteNode['type']) => boolean,
 ) {
 	let last: Map<string, DriveChangeItem> | undefined;
 	for (const path in state.base) {
 		const entry = state.base[path]!;
-		if (current[entry.id]) continue;
+		if (current[entry.id]) {
+			delete entry.verifiedTrash;
+			continue;
+		}
 		last ??= new Map(changes?.map((change) => [change.fileId, change]));
 		const event = last.get(entry.id);
-		if (event?.file?.trashed && event.file.id === entry.id) continue;
+		if (event?.file?.trashed && event.file.id === entry.id) {
+			entry.verifiedTrash = true;
+			continue;
+		}
+		// 仅排除期间复用回收证据。重新纳入、全扫或有新事件时重新核对。
+		if (changes && !event && entry.verifiedTrash && filter && !filter(path, entry.type)) continue;
 		const parent = state.base[parentPathOf(path)];
 		if (!event && parent?.type === 'folder' && parent.id === entry.parentId && !current[parent.id])
 			continue;
 		if (!changes || (!event && !state.remoteNodes[entry.id])) {
 			const actual = await drive.getNode(entry.id);
-			if (actual.id === entry.id && actual.trashed) continue;
+			if (actual.id === entry.id && actual.trashed) {
+				entry.verifiedTrash = true;
+				continue;
+			}
 		}
 		throw new Error('Drive item unavailable. Check access and location before syncing: ' + path);
 	}
@@ -77,6 +89,7 @@ export async function fetchRemote(
 	target: SyncTarget,
 	force: boolean,
 	allowInitial: boolean,
+	filter?: (path: string, kind: RemoteNode['type']) => boolean,
 ) {
 	const previous = state.target;
 	if (state.rootFolderId) {
@@ -123,7 +136,7 @@ export async function fetchRemote(
 			}
 			dirty = true;
 		}
-		await verifyMissing(drive, state, current, changes);
+		await verifyMissing(drive, state, current, changes, filter);
 		state.remoteNodes = current;
 	}
 	if (!token || !root) throw new Error('Missing Drive checkpoint or root.');
