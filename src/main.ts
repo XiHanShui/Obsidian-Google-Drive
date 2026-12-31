@@ -249,6 +249,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		const { signal } = controller;
 		const dirtyPaths = opts.tool || opts.onlyFile ? undefined : this.scheduler?.begin();
 		const inspecting = opts.tool || opts.preview;
+		let closedPreview = false;
 		this.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
 
 		const progressNotice = opts.manual ? new Notice(inspecting ? 'Checking Google Drive…' : 'Syncing with Google Drive...', 0) : null;
@@ -288,7 +289,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				review: async (data) => {
 					progressNotice?.hide();
 					this.setStatus('Drive: Review', 'idle');
-					const decision = await reviewSync(this.app, data, signal);
+					const decision = await reviewSync(this.app, data, signal, context.settings);
+					closedPreview = !decision;
 					if (decision && await this.auth.getAccountId(true) !== accountId)
 						throw new Error('Google account changed. Preview again.');
 					return decision;
@@ -327,7 +329,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		} finally {
 			progressNotice?.hide();
 			this.active = undefined;
-			if (!this.disposed) this.scheduler?.finish(!signal.aborted);
+			if (!this.disposed) this.scheduler?.finish(!signal.aborted, closedPreview);
 		}
 	}
 
@@ -338,8 +340,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		});
 
 		if (result.status === 'cancelled') {
-			this.setStatus('GDrive: Cancelled', 'idle');
-			if (manual) new Notice('Sync cancelled.');
+			this.setStatus('Drive: Preview closed', 'idle');
+			if (manual) new Notice('Preview closed. No changes applied.');
 			return;
 		}
 
