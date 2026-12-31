@@ -1,5 +1,6 @@
 import type { Vault } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
+import { sameRemote } from '../drive/tree';
 import type { RemoteNode, RemoteSnapshot, SyncAction, SyncPlan, SyncResult, SyncState } from '../types';
 import { md5 } from '../utils/md5';
 import { baseNameOf, numberedRecoveryPath, parentPathOf, recoveryPath, RECOVERY_DIR } from '../utils/path';
@@ -146,6 +147,13 @@ interface CopyContext {
 	result: SyncResult;
 }
 
+export function verifyCopyDestination(siblings: RemoteNode[], path: string, expected?: RemoteNode) {
+	const name = baseNameOf(path);
+	const copies = siblings.filter(n => n.name.normalize('NFC') === name);
+	if (expected ? copies.length !== 1 || !sameRemote(expected, copies[0]!) : copies.length > 0)
+		throw new Error('Conflict copy destination changed. Preview again.');
+}
+
 export async function syncConflict(action: Conflict, context: CopyContext) {
 	const { drive, state, local, transfer, saveRecovery, verifyTarget, result } = context;
 	const { local: file, remote } = action;
@@ -170,10 +178,9 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 			: await transfer.fetchFile(remote);
 		if (effect.reuse && md5(content) !== hash) throw new Error('Recovery copy changed. Preview again.');
 		result.downloads += effect.downloads;
-		if (verifyTarget) {
-			await verifyTarget(path);
-			await local.verify(file.path);
-		}
+		if (verifyTarget) await verifyTarget(path);
+		else verifyCopyDestination(await drive.listChildren(remote.parentId), path);
+		await local.verify(file.path);
 		const stat = effect.mode === 'move' ? await local.moveRecovery(effect.reuse, path)
 			: effect.reuse ? { mtime, size: content.byteLength }
 				: await local.writeLocalBinary(path, content, mtime, false, true);
@@ -189,8 +196,14 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 	const copy = reservation.copyId && state.remoteNodes[reservation.copyId];
 	if (!copy || copy.id === remote.id || copy.md5 !== reservation.md5) throw new Error('Cannot verify conflict copy.');
 	await drive.requireUnchanged(copy);
-	if (md5(await local.readLocalBinary(path, false)) !== reservation.md5) throw new Error('Conflict copy changed. Preview again.');
-	await transfer.upload(file, remote.id);
+	await transfer.upload(file, remote.id, {
+		async verifyCopy() {
+			if (!verifyTarget && effect.mode === 'saved')
+				verifyCopyDestination(await drive.listChildren(remote.parentId), path, copy);
+			if (md5(await local.readLocalBinary(path, false)) !== reservation.md5)
+				throw new Error('Conflict copy changed. Preview again.');
+		},
+	});
 	result.uploads++;
 	delete reservations[remote.id];
 }

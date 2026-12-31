@@ -75,8 +75,11 @@ export async function prepareSync(options: SyncContext, state: SyncState, copyDa
 	check();
 	onProgress?.({ phase: 'scanning', completed: 0, total: 1, detail: 'Scanning local vault' });
 	const dirtyPaths = reviewed ? options.reviewChanges?.() ?? null : options.dirtyPaths;
+	const unresolved = syncConfigDir ? state.configConflicts : undefined;
 	const cached = options.forceFullScan || dirtyPaths === null
-		? {} : previous || resumePath || reviewed ? { ...state.base } : state.base;
+		? {} : previous || resumePath || reviewed || unresolved?.length ? { ...state.base } : state.base;
+	// 未决配置不能凭相同的时间戳和大小判定两端已一致。
+	for (const path of unresolved ?? []) delete cached[path];
 	if (reviewed) {
 		// 受影响文件和无 Vault 事件的配置不能只靠时间戳判断。
 		for (const path of reviewed) delete cached[path];

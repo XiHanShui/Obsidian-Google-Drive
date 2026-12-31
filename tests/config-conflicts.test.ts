@@ -142,3 +142,31 @@ it('requires an explicit configuration choice after temporary exclusion and a lo
 	expect(await b.adapter.read(path)).toBe('shared');
 	expect(cloud.get('bookmarks.json')).toBe('first device');
 });
+
+it('cannot reuse a prior comparison after the current comparison failed', async () => {
+	const { b, drive, cloud } = await twoDevices();
+	await b.run({ preview: true, review: async data => {
+		await data.compareConfig(path);
+		return false;
+	} });
+	drive.downloadFile.mockRejectedValueOnce(new Error('offline'));
+	const result = await b.run({ preview: true, review: async data => {
+		await expect(data.compareConfig(path)).rejects.toThrow('offline');
+		return { config: new Map([[path, 'local']]) };
+	} });
+	expect(result).toMatchObject({ status: 'partial', uploads: 0, downloads: 0, configConflicts: [path] });
+	expect(cloud.get('bookmarks.json')).toBe('first device');
+	expect(await b.adapter.read(path)).toBe('second device');
+});
+
+it('does not retire an unresolved comparison on a cached match with the same timestamp and size', async () => {
+	const { b, cloud } = await twoDevices();
+	expect((await b.run()).configConflicts).toEqual([path]);
+	cloud.set('bookmarks.json', 'shared');
+	await b.adapter.writeBinary(path, encode('edited'), { mtime: 1000 });
+	expect(await b.run()).toMatchObject({ status: 'partial', configConflicts: [path], uploads: 0, downloads: 0 });
+	expect(await b.adapter.read(path)).toBe('edited');
+	expect(cloud.get('bookmarks.json')).toBe('shared');
+	await b.adapter.writeBinary(path, encode('shared'), { mtime: 1000 });
+	expect(await b.run()).toMatchObject({ status: 'ok', uploads: 0, downloads: 0 });
+});

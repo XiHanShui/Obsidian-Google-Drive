@@ -42,6 +42,7 @@ async function pair() {
 			changes: changes.slice(Number(token)), newStartPageToken: String(changes.length),
 		}),
 		listSubtree: async () => ({ ...nodes }),
+		listChildren: async () => Object.values(nodes),
 		requireUnchanged: async (n: RemoteNode) => expect(nodes[n.id]).toEqual(n),
 		uploadFile: async (name: string, _parent: string, content: ArrayBuffer) =>
 			write(String(changes.length), name, content),

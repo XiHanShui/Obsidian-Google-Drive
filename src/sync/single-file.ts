@@ -1,8 +1,8 @@
-import { sameRemote } from '../drive/client';
-import { buildRemoteSnapshot } from '../drive/tree';
+import { verifyCopyDestination } from './conflict-copies';
+import { buildRemoteSnapshot, sameRemote } from '../drive/tree';
 import type { LocalSnapshot, SyncState } from '../types';
 import { md5 } from '../utils/md5';
-import { baseNameOf, isConfigPath, parentPathOf, syncFilter } from '../utils/path';
+import { isConfigPath, parentPathOf, syncFilter } from '../utils/path';
 import { reserveCopies } from './effects';
 import { buildSyncPlan } from './planner';
 import type { SyncContext } from './prepare';
@@ -55,13 +55,8 @@ export async function prepareFile(options: SyncContext, state: SyncState, path: 
 	if (sibling) state.remoteNodes[sibling.remote.id] = sibling.remote;
 	const verifyTarget = async (copyPath?: string) => {
 		const current = await lookupTargetFile(options, state, path, true);
-		if (copyPath && current.siblings.some(n => n.name.normalize('NFC') === baseNameOf(copyPath)))
-			throw new Error('Conflict copy destination changed. Preview vault sync again.');
-		if (sibling) {
-			const copies = current.siblings.filter(n => n.name.normalize('NFC') === baseNameOf(sibling.path));
-			if (copies.length !== 1 || !sameRemote(sibling.remote, copies[0]!))
-				throw new Error('Conflict copy changed. Preview vault sync to review it.');
-		}
+		if (copyPath) verifyCopyDestination(current.siblings, copyPath);
+		if (sibling) verifyCopyDestination(current.siblings, sibling.path, sibling.remote);
 		if (current.nodes.length !== nodes.length || nodes.some((node, i) => {
 			const actual = current.nodes[i]!;
 			return !sameRemote(node, actual) || node.version !== actual.version || node.size !== actual.size;

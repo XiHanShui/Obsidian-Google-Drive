@@ -849,7 +849,9 @@ it.each([
 	expect(drive.downloadFile).toHaveBeenCalledOnce();
 });
 
-it.each(['ambiguous', 'edited'])('stops a file retry if the verified sibling becomes %s before updating the original', async change => {
+it.each([
+	['file', 'ambiguous'], ['file', 'edited'], ['vault', 'ambiguous'], ['vault', 'edited'],
+])('stops a %s retry if the verified sibling becomes %s before updating the original', async (scope, change) => {
 	const onlyFile = 'a.md';
 	const { run, adapter, drive, cloud } = setup({ [onlyFile]: 'base' });
 	await run();
@@ -867,7 +869,8 @@ it.each(['ambiguous', 'edited'])('stops a file retry if the verified sibling bec
 		drive.listChildren.mockResolvedValue([node(onlyFile, 'theirs'), ...siblings]);
 	});
 	const store = new SyncStore(adapter as never, '.obsidian', 'test');
-	expect(await run({ onlyFile, store })).toMatchObject({ status: 'partial', uploads: 0, downloads: 0 });
+	expect(await run({ onlyFile: scope === 'file' ? onlyFile : undefined, store }))
+		.toMatchObject({ status: 'partial', uploads: 0, downloads: 0 });
 	expect(cloud).toEqual({ [onlyFile]: 'theirs', [copy]: change === 'edited' ? 'edited' : 'theirs' });
 	expect(await adapter.read(onlyFile)).toBe('mine');
 });
@@ -897,4 +900,52 @@ it('limits failure receipts to three affected paths and three copies while prese
 	expect(summary.match(/copy-path\d/g)).toHaveLength(3);
 	expect(summary).toMatch(/configuration.*preview sync/i);
 	expect(summary.length).toBeLessThanOrEqual(1200);
+});
+
+it.each(['original', 'copy'])('preserves a late local %s edit during Drive verification of a conflict update', async edit => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	drive.requireUnchanged.mockImplementation(async item => {
+		if (item.id !== 'a.md') return;
+		const copy = Object.keys(cloud).find(name => name !== 'a.md');
+		if (copy) await adapter.write(edit === 'copy' ? copy : 'a.md', 'edited');
+	});
+	const result = await run();
+	const copy = result.conflicts[0]!;
+	expect(result).toMatchObject({ status: 'partial', uploads: 1, errors: ['a.md'] });
+	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: 'theirs' });
+	expect(await adapter.read(copy)).toBe(edit === 'copy' ? 'edited' : 'theirs');
+	expect(await adapter.read('a.md')).toBe(edit === 'original' ? 'edited' : 'mine');
+});
+
+it('requires fresh approval if a saved conflict copy has a different Drive revision with identical bytes', async () => {
+	const { run, drive, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	drive.updateFile.mockRejectedValueOnce(new Error('offline'));
+	const copy = (await run()).conflicts[0]!;
+	let version = '1';
+	drive.listSubtree.mockImplementation(async () => ({
+		'a.md': node('a.md', 'theirs'), [copy]: { ...node(copy, 'theirs'), version },
+	}));
+	const result = await run({ forceFullScan: true, review: async data => {
+		if (data.changed) return false;
+		version = '2';
+		return 'sync';
+	} });
+	expect(result.status).toBe('cancelled');
+	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: 'theirs' });
+});
+
+it('does not upload over a Drive destination occupied while creating the local copy', async () => {
+	const { run, app, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	const create = app.vault.createBinary.getMockImplementation()!;
+	app.vault.createBinary.mockImplementationOnce(async (...args) => {
+		const file = await create(...args);
+		cloud[file.path] = 'other';
+		return file;
+	});
+	const result = await run();
+	const copy = result.conflicts[0]!;
+	expect(result).toMatchObject({ status: 'partial', uploads: 0 });
+	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: 'other' });
+	expect(await adapter.read(copy)).toBe('theirs');
+	expect(await adapter.read('a.md')).toBe('mine');
 });

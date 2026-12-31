@@ -460,6 +460,7 @@ describe('runSync executor', () => {
 				],
 			})),
 			downloadFile: vi.fn(async () => remoteBuf),
+			listChildren: vi.fn(async () => []),
 			uploadFile: vi.fn(async (name: string) => ({
 				id: 'conflict-id',
 				name,

@@ -34,9 +34,18 @@ export interface SyncExecutorOptions extends Omit<SyncContext, 'accountId'> {
 	onCommitted?: (base: SyncState['base']) => Promise<void> | undefined;
 }
 
-function reviewData(p: Prepared, changed: boolean, options: SyncContext): ReviewData {
-	return {
-		compareConfig: path => compareConfig(options, p.plan, path),
+async function reviewChoice(
+	p: Prepared, changed: boolean, options: SyncContext, review: NonNullable<SyncExecutorOptions['review']>,
+): Promise<Decision> {
+	// 每轮只接受本次已核对内容的配置选择，重新预览后旧选择失效。
+	const compared = new Set<string>();
+	const decision = await review({
+		compareConfig: async path => {
+			compared.delete(path);
+			const versions = await compareConfig(options, p.plan, path);
+			compared.add(path);
+			return versions;
+		},
 		resumePath: p.resumePath,
 		missingBaseline: p.returning.some(path => !p.state.base[path]),
 		initial: p.initial, plan: p.plan, receivePlan: p.receivePlan, changed,
@@ -44,7 +53,9 @@ function reviewData(p: Prepared, changed: boolean, options: SyncContext): Review
 		root: p.state.rootFolderId, folderName: p.checkpoint.folderName ?? p.state.target!.folderName,
 		accountId: p.state.target!.accountId, vaultName: p.state.target!.vaultName,
 		remoteCount: Object.keys(p.state.remoteNodes).length,
-	};
+	});
+	if (typeof decision !== 'object') return decision;
+	return { config: new Map([...decision.config].filter(([path]) => compared.has(path))) };
 }
 
 // 异步读盘完成顺序可能不同，比较内容时忽略动作排列顺序。
@@ -76,6 +87,10 @@ function reviewEffects(data: Prepared, decision: Exclude<Decision, false>) {
 			const { id } = action.remote;
 			versions.push(JSON.stringify([id, state.remoteNodes[id]?.version]));
 		}
+		if (action.kind === 'conflict' && action.copyPath) {
+			paths.add(action.copyPath);
+			if (action.copyId) versions.push(JSON.stringify([action.copyId, state.remoteNodes[action.copyId]?.version]));
+		}
 		if (action.kind === 'remoteMove') capture(action.fromPath, action.toPath);
 		if (action.kind !== 'renameFolder') continue;
 		const { fromPath, toPath, onDrive, descendants } = action;
@@ -89,7 +104,7 @@ function reviewEffects(data: Prepared, decision: Exclude<Decision, false>) {
 		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
 		plan.summary.skipped,
 	]);
-	return { signature, paths };
+	return { signature, paths, plan };
 }
 
 async function recheckAccount(auth: SyncExecutorOptions['auth'], accountId: string) {
@@ -191,7 +206,7 @@ export async function approvedSync(request: SyncExecutorOptions) {
 	let changed = false;
 	for (;;) {
 		signal?.throwIfAborted();
-		const decision = await review(reviewData(current, changed, options));
+		const decision = await reviewChoice(current, changed, options, review);
 		signal?.throwIfAborted();
 		if (!decision) return;
 		await recheckAccount(auth, accountId);
@@ -205,7 +220,8 @@ export async function approvedSync(request: SyncExecutorOptions) {
 		await verifyReviewRoot(drive, current);
 		signal?.throwIfAborted();
 		if (options.pauseRequested?.()) return;
-		if (before.signature !== reviewEffects(current, decision).signature) {
+		const after = reviewEffects(current, decision);
+		if (before.signature !== after.signature) {
 			changed = true;
 			continue;
 		}
@@ -221,7 +237,7 @@ export async function approvedSync(request: SyncExecutorOptions) {
 			throw new Error('The sync target changed. Preview again.');
 		}
 		applyReceiptChoice(current, decision === 'receive');
-		if (typeof decision === 'object') current.plan = resolveConfig(current.plan, decision.config);
+		if (typeof decision === 'object') current.plan = after.plan;
 		return current;
 	}
 }

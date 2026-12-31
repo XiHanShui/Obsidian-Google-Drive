@@ -1792,3 +1792,21 @@ it.each(['export', 'report', 'log'])('closes the %s panel on unload', async pane
 	stop();
 	expect(buttons.size).toBe(0);
 });
+
+it('blocks a late Drive collision at the reviewed conflict destination before writing either version', async () => {
+	const { load, select, adapter, messages, expand, writes, drive, tree, remote } = host({ 'note.md': 'mine' });
+	drive.allowUpload = true;
+	const stop = await load();
+	await select('preview-sync');
+	await select('Merge both sides');
+	expand();
+	const copy = messages.find(text => text.startsWith('note.md · Keep local and update Drive'))!.split(' → ')[1]!;
+	drive.onDownload = () => {
+		tree.items.push(remote, { ...remote, id: 'occupied', name: copy });
+	};
+	await select('Confirm merge');
+	expect(writes.size).toBe(0);
+	expect(await adapter.exists(copy)).toBe(false);
+	expect(await adapter.read('note.md')).toBe('mine');
+	stop();
+});

@@ -201,7 +201,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				await transfer.upload(
 					act.local,
 					act.kind === 'uploadUpdate' ? act.fileId : undefined,
-					parallelCheck,
+					{ verifyRoot: parallelCheck },
 				);
 				result.uploads++;
 			}),
