@@ -259,7 +259,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		const { signal } = controller;
 		const dirtyPaths = opts.tool || opts.onlyFile ? undefined : this.scheduler?.begin();
 		const inspecting = opts.tool || opts.preview;
-		const fileTool = opts.tool && opts.tool.kind !== 'health';
+		const fileTool = !!opts.onlyFile || (opts.tool && opts.tool.kind !== 'health');
 		let closedPreview = false;
 		this.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
 
@@ -326,9 +326,13 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 					'Automatic sync paused. Select Sync now to review two-way sync before enabling it.', 10000);
 				return result;
 			}
-			if (opts.onlyFile && result.status === 'ok' && !result.conflicts.length) {
+			if (opts.onlyFile && result.status === 'ok') {
 				this.setStatus('Drive: Idle', 'idle');
-				new Notice('File synced · ' + opts.onlyFile);
+				const copy = result.conflicts[0];
+				new Notice('File synced · ' + opts.onlyFile + (copy ? ' · Drive version saved as ' + copy : ''));
+			} else if (opts.onlyFile && result.status === 'partial') {
+				this.setStatus('Drive: File sync incomplete', 'error');
+				new Notice('Could not finish syncing ' + opts.onlyFile + '. Check access and preview vault sync.');
 			} else this.handleSyncResult(result, opts.manual);
 			return result;
 		} catch (err) {

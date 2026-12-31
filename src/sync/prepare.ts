@@ -8,6 +8,7 @@ import { receiveOnly, reserveCopies } from './effects';
 import { buildSyncPlan } from './planner';
 import { changedFiles } from './incremental';
 import { fetchRemote, remoteTree, requireRoot } from './remote';
+import { prepareFile } from './single-file';
 import { scanLocalVault } from './scanner';
 
 export type Decision = 'receive' | 'sync' | 'create' | false;
@@ -57,26 +58,29 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 	check();
 	const initial = !state.rootFolderId;
 	const { resumePath } = options;
-	if ((options.onlyFile || resumePath) && (initial || state.pendingMerge)) throw new Error('Complete vault setup first.');
+	if ((options.onlyFile !== undefined || resumePath) && (initial || state.pendingMerge)) throw new Error('Complete vault setup first.');
 	// 只保留筛选规则，不记录被忽略的本地文件名。重新纳入时也能识别从未建立基线的草稿。
 	const { syncNotes, syncAttachments, syncConfigDir, configGroups, ignorePatterns, pausedPaths } = settings;
 	const selection = { syncNotes, syncAttachments, syncConfigDir, configGroups, ignorePatterns, pausedPaths };
 	const previous = state.selection && JSON.stringify(state.selection) !== JSON.stringify(selection)
 		? syncFilter(configDir, pluginId, { ...settings, ...state.selection }) : undefined;
-	if (!options.onlyFile) state.selection = selection;
 	const returning = new Set<string>(resumePath ? [resumePath] : []);
 	const includes = syncFilter(configDir, pluginId, settings);
 	const protectedFolders = new Set<string>();
 	const filter = (path: string, type: 'file' | 'folder') => {
 		if (includes(path, type)) {
-			if (previous && (!options.onlyFile || options.onlyFile === path) && !previous(path, type)) returning.add(path);
+			if (previous && !previous(path, type)) returning.add(path);
 			return true;
 		}
 		for (const dir of ancestorDirsOf(path)) protectedFolders.add(dir);
 		return false;
 	};
 	if (resumePath && !filter(resumePath, 'file')) throw new Error('Include this path in your sync settings first.');
-	if (options.onlyFile && !filter(options.onlyFile, 'file')) throw new Error('File is paused or excluded.');
+	if (options.onlyFile !== undefined) {
+		if (!filter(options.onlyFile, 'file')) throw new Error('File is paused or excluded.');
+		return { ...await prepareFile(options, state, options.onlyFile, copyDate), returning: [...returning] };
+	}
+	state.selection = selection;
 	const vaultName = vault.getName();
 	onProgress?.({ phase: 'fetching', completed: 0, total: 1, detail: 'Fetching Drive changes' });
 	const checkpoint = await fetchRemote(
@@ -108,12 +112,12 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 		cached,
 		filter,
 		settings.syncConfigDir,
-		options.onlyFile ? new Set([options.onlyFile]) : options.dirtyPaths ?? undefined,
+		options.dirtyPaths ?? undefined,
 	);
 	store.log('info', 'Local scan: ' + reusedCount + ' cached, ' + hashedCount + ' hashed.');
 	check();
 	const subset =
-		!options.onlyFile && !resumePath && !checkpoint.dirty && !settings.syncConfigDir ? changedFiles(state, snapshot) : undefined;
+		!resumePath && !checkpoint.dirty && !settings.syncConfigDir ? changedFiles(state, snapshot) : undefined;
 	const remote = subset
 		? { snapshot: subset.remote, protectedFolders: new Set<string>() }
 		: remoteTree(state, filter);
@@ -145,20 +149,9 @@ export async function prepareSync(options: SyncExecutorOptions, loaded?: SyncSta
 		protectedFolders: remote.protectedFolders,
 	});
 	if (!subset) foldDirectoryMove(plan, state, snapshot, remote.snapshot, remote.protectedFolders);
-	const file = options.onlyFile;
-	if (file) {
-		if (!snapshot.files[file]) throw new Error('Local file unavailable.');
-		if (plan.actions.some(a => 'fromPath' in a && [a.fromPath, a.toPath].some(
-			path => file === path || file.startsWith(path + '/'),
-		))) throw new Error('File is part of a move. Preview the whole vault.');
-		plan.actions = plan.actions.filter(a => 'path' in a && a.path === file);
-		if (plan.actions.some(a => !['converge', 'uploadCreate', 'uploadUpdate', 'download', 'conflict'].includes(a.kind)))
-			throw new Error('Review the deletion in a full vault preview.');
-		plan.deletePreview = { local: [], remote: [] };
-	}
 	await reserveCopies(plan, vault, state, remote.snapshot);
 	const receivePlan = initial && state.rootFolderId ? await receiveOnly(plan, vault, copyDate) : undefined;
-	return { state, snapshot, checkpoint, plan, receivePlan, remote, initial, returning: [...returning], resumePath };
+	return { state, snapshot, checkpoint, plan, targetFile: undefined, receivePlan, remote, initial, returning: [...returning], resumePath };
 }
 
 type Prepared = Awaited<ReturnType<typeof prepareSync>>;
@@ -194,7 +187,7 @@ function signature(data: Prepared) {
 		}
 	}
 	return JSON.stringify([
-		versions.sort(),
+		versions.sort(), data.targetFile?.nodes,
 		state.rootFolderId, state.revision, state.target, state.pendingMerge, data.checkpoint.folderName,
 		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
 		data.receivePlan?.actions.map(a => JSON.stringify(a)).sort(),

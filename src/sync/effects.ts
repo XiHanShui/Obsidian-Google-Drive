@@ -54,9 +54,11 @@ function sortedConflicts(plan: SyncPlan) {
 	return plan.actions.filter(a => a.kind === 'conflict').sort((a, b) => a.path.localeCompare(b.path));
 }
 
-export async function reserveCopies(plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot) {
+export async function reserveCopies(
+	plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot,
+	reserved = new Set<string>(), pendingCopy?: string,
+) {
 	const reused = new Set<SyncAction>();
-	const reserved = new Set<string>();
 	const conflicts = sortedConflicts(plan);
 	for (const action of conflicts) {
 		if (!action.copyPath) continue;
@@ -64,14 +66,15 @@ export async function reserveCopies(plan: SyncPlan, vault: Vault, state: SyncSta
 		const saved = state.recoveryCopies?.[version.id];
 		if (saved && version.md5 && saved.md5 === version.md5 && saved.modifiedTime === version.modifiedTime) {
 			const pending = plan.actions.find(a => a.kind === 'uploadCreate' && a.path === saved.path && a.local.md5 === version.md5);
+			const pendingUpload = pending || saved.path === pendingCopy;
 			const copy = remote.files[saved.path];
 			const onBoth = saved.copyId && copy?.id === saved.copyId && copy.md5 === version.md5 &&
 				state.base[saved.path]?.id === saved.copyId;
 			const recovery = !saved.copyId && saved.path === RECOVERY_DIR + '/' + baseNameOf(saved.path);
-			if ((onBoth || recovery || pending) && await vault.adapter.exists(saved.path) &&
+			if ((onBoth || recovery || pendingUpload) && await vault.adapter.exists(saved.path) &&
 				md5(await vault.adapter.readBinary(saved.path)) === version.md5) {
 				action.reuse = saved.path;
-				if (onBoth || pending) {
+				if (onBoth || pendingUpload) {
 					if (pending) reused.add(pending);
 					action.copyPath = saved.path;
 					action.copyId = onBoth ? saved.copyId : undefined;

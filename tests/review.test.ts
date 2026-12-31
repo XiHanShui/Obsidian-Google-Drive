@@ -35,7 +35,7 @@ function setup(local: Record<string, string> = {}, cloud: Record<string, string>
 		verifyFolderExists: vi.fn(async () => true),
 		getStartPageToken: vi.fn(async () => 'old'),
 		listChanges: vi.fn(async () => ({ changes: [], newStartPageToken: 'new' })),
-		listChildren: vi.fn(async () => Object.entries(cloud).map(([n, v]) => node(n, v))),
+		listChildren: vi.fn(async (_parent?: string) => Object.entries(cloud).map(([n, v]) => node(n, v))),
 		listSubtree: vi.fn(async () => Object.fromEntries(Object.entries(cloud).map(([n, v]) => [n, node(n, v)]))),
 		downloadFile: vi.fn(async (id: string) => bytes(cloud[id]!)),
 		requireUnchanged: vi.fn(async () => undefined),
@@ -310,4 +310,171 @@ it('retains a verified local conflict copy across a failed first upload without 
 	expect(await adapter.read(path)).toBe('theirs');
 	expect(await run()).toMatchObject({ status: 'ok', uploads: 2, downloads: 0 });
 	expect(cloud).toEqual({ 'a.md': 'mine', [path]: 'theirs' });
+});
+
+it('syncs a note independently and leaves the unreadable attachment pending for vault sync', async () => {
+	const { run, cloud, store, adapter, app, drive } = setup({ 'a.md': 'a', 'b.bin': 'b' });
+	await run();
+	const saved = await store.load();
+	await adapter.write('a.md', 'local');
+	await adapter.write('b.bin', 'pending');
+	const read = app.vault.readBinary.mockImplementation(file => {
+		if (file.path === 'b.bin') throw new Error('unreadable');
+		return adapter.readBinary(file.path);
+	});
+	expect(await run({ onlyFile: 'a.md' })).toMatchObject({ status: 'ok', uploads: 1 });
+	expect(cloud).toEqual({ 'a.md': 'local', 'b.bin': 'b' });
+	expect((await store.load()).lastSyncAt).toBe(saved.lastSyncAt);
+	expect(drive.listChanges).not.toHaveBeenCalled();
+	read.mockReset();
+	expect(await run()).toMatchObject({ uploads: 1 });
+	expect(cloud['b.bin']).toBe('pending');
+});
+
+it('uploads an untracked note but sends a possible local rename to vault review', async () => {
+	const { run, adapter, cloud } = setup({ 'old.md': 'original' });
+	await run();
+	await adapter.write('new.md', 'new note');
+	expect(await run({ onlyFile: 'new.md' })).toMatchObject({ status: 'ok', uploads: 1 });
+	await adapter.rename('old.md', 'renamed.md');
+	await expect(run({ onlyFile: 'renamed.md' })).rejects.toThrow(/preview/i);
+	expect(cloud).toEqual({ 'old.md': 'original', 'new.md': 'new note' });
+});
+
+it('does not replace a note if Drive changes revision during the download', async () => {
+	const { run, drive, cloud, adapter } = setup({ 'a.md': 'base' });
+	await run();
+	cloud['a.md'] = 'from Drive';
+	let version = '1';
+	drive.listChildren.mockImplementation(async () => [{ ...node('a.md', cloud['a.md']!), version }]);
+	drive.downloadFile.mockImplementation(async () => {
+		version = '2';
+		return bytes('from Drive');
+	});
+	expect(await run({ onlyFile: 'a.md' })).toMatchObject({ status: 'partial', downloads: 0 });
+	expect(await adapter.read('a.md')).toBe('base');
+});
+
+it('rechecks the destination before creating a new file when a duplicate arrives', async () => {
+	const { run, drive, adapter, cloud } = setup();
+	await run();
+	await adapter.write('draft.md', 'local draft');
+	drive.listChildren.mockResolvedValueOnce([]).mockResolvedValue([node('draft.md', 'remote draft')]);
+	expect(await run({ onlyFile: 'draft.md' })).toMatchObject({ status: 'partial', uploads: 0 });
+	expect(cloud).toEqual({});
+});
+
+it('keeps both edits and never overwrites an unindexed Drive conflict copy', async () => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'base' });
+	await run();
+	await adapter.write('a.md', 'local');
+	cloud['a.md'] = 'remote';
+	const time = new Date('2026-05-01T01:02:03Z');
+	vi.useFakeTimers({ now: time });
+	try {
+		let copy = '';
+		await run({ onlyFile: 'a.md', preview: true, review: async ({ plan }) => {
+			copy = plan.actions.find(a => a.kind === 'conflict')!.copyPath!;
+			return false;
+		} });
+		cloud[copy] = 'another file';
+		const result = await run({ onlyFile: 'a.md' });
+		expect(result).toMatchObject({ status: 'ok', uploads: 2, downloads: 1 });
+		expect(cloud[copy]).toBe('another file');
+		expect(cloud['a.md']).toBe('local');
+		expect(cloud[result.conflicts[0]!]).toBe('remote');
+		expect(await adapter.read(result.conflicts[0]!)).toBe('remote');
+		expect(drive.trashFile).not.toHaveBeenCalled();
+	} finally {
+		vi.useRealTimers();
+	}
+});
+
+it('blocks a missing checksum, lost access, duplicate target and paused or excluded selection', async () => {
+	const { run, drive, adapter, cloud, options } = setup({ 'a.md': 'base' });
+	await run();
+	await adapter.write('a.md', 'mine');
+	const onlyFile = 'a.md';
+	const original = node(onlyFile, 'base');
+	drive.listChildren.mockResolvedValueOnce([{ ...original, md5: '' }]);
+	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
+	drive.listChildren.mockResolvedValueOnce([]);
+	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
+	drive.listChildren.mockResolvedValueOnce([original, { ...original, id: 'other' }]);
+	await expect(run({ onlyFile })).rejects.toThrow(/ambiguous/i);
+	drive.requireUnchanged.mockRejectedValueOnce(new Error('access denied'));
+	await expect(run({ onlyFile })).rejects.toThrow(/access denied/i);
+	options.settings.pausedPaths = [onlyFile];
+	await expect(run({ onlyFile })).rejects.toThrow(/paused/i);
+	options.settings.pausedPaths = [];
+	options.settings.syncNotes = false;
+	await expect(run({ onlyFile })).rejects.toThrow(/excluded/i);
+	expect(cloud).toEqual({ 'a.md': 'base' });
+	expect(await adapter.read(onlyFile)).toBe('mine');
+});
+
+it('requires fresh approval for a changed Drive revision with unchanged metadata', async () => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'base' });
+	await run();
+	await adapter.write('a.md', 'edit');
+	let version = '1';
+	drive.listChildren.mockImplementation(async () => [{ ...node('a.md', 'base'), version }]);
+	expect(await run({ onlyFile: 'a.md', preview: true, review: async ({ changed }) => {
+		version = '2';
+		return changed ? false : 'sync';
+	} })).toMatchObject({ status: 'cancelled' });
+	expect(cloud['a.md']).toBe('base');
+});
+
+it('downloads only the selected nested note and stops for a folder move or local edit mid-download', async () => {
+	const onlyFile = 'notes/a.md';
+	const { run, drive, adapter, folders, store } = setup({ [onlyFile]: 'base' });
+	folders.add('notes');
+	const dir: RemoteNode = { ...node('notes', ''), type: 'folder', md5: '' };
+	const a = { ...node('a.md', 'base'), parentId: dir.id };
+	drive.listSubtree.mockResolvedValue({ notes: dir, 'a.md': a });
+	await run();
+	const change = { ...node('a.md', 'edit'), parentId: dir.id };
+	let current = change;
+	drive.listChildren.mockImplementation(async parent => parent === 'root' ? [dir] : [current]);
+	drive.downloadFile.mockResolvedValueOnce(bytes('edit'));
+	expect(await run({ onlyFile })).toMatchObject({ status: 'ok', downloads: 1 });
+	expect(await adapter.read(onlyFile)).toBe('edit');
+	const original = await store.load();
+	drive.listChildren.mockResolvedValueOnce([{ ...dir, name: 'moved' }]);
+	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
+	expect(await store.load()).toEqual(original);
+	current = a;
+	drive.downloadFile.mockImplementationOnce(async () => {
+		await adapter.write(onlyFile, 'concurrent');
+		return bytes('base');
+	});
+	expect(await run({ onlyFile })).toMatchObject({ status: 'partial', downloads: 0 });
+	expect(await adapter.read(onlyFile)).toBe('concurrent');
+	expect(drive.updateFile).not.toHaveBeenCalled();
+});
+
+it('cannot bypass the receive-only hold with a file-menu sync', async () => {
+	const { run, drive, store } = setup({ 'draft.md': 'private' }, { 'a.md': 'remote' });
+	await run({ review: async () => 'receive' });
+	await expect(run({ onlyFile: 'draft.md' })).rejects.toThrow(/setup/i);
+	expect((await store.load()).pendingMerge).toBe(true);
+	expect(drive.uploadFile).not.toHaveBeenCalled();
+});
+
+it.each(['copy', 'original'])('reuses the same conflict copy after a failed %s upload', async failure => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'base' });
+	await run();
+	const onlyFile = 'a.md';
+	await adapter.write(onlyFile, 'mine');
+	cloud[onlyFile] = 'remote';
+	if (failure === 'copy') drive.uploadFile.mockRejectedValueOnce(new Error('offline'));
+	else drive.updateFile.mockRejectedValueOnce(new Error('offline'));
+	const first = await run({ onlyFile });
+	expect(first.status).toBe('partial');
+	expect(cloud[onlyFile]).toBe('remote');
+	const copy = first.conflicts[0]!;
+	expect(await adapter.read(copy)).toBe('remote');
+	expect(await run({ onlyFile })).toMatchObject({ status: 'ok', downloads: 0, conflicts: [] });
+	expect(cloud).toEqual({ [onlyFile]: 'mine', [copy]: 'remote' });
 });

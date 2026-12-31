@@ -65,7 +65,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const folderCreated = () => { result.folderCreates++; };
 	const local = localFiles(app, snapshot, check, folderCreated);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
-	const transfer = transfers(state, drive, local, ensureRemote, check);
+	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget);
 	const byKind = <K extends SyncAction['kind']>(kind: K) =>
 		actions.filter((a): a is Extract<SyncAction, { kind: K }> => a.kind === kind);
 	let completed = 0;

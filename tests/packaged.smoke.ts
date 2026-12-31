@@ -964,3 +964,30 @@ it('opens and compares distinct recovery copies for same-named notes while prese
 	expect(await adapter.read(cursorPath)).toBe(cursor);
 	stop();
 });
+
+it('syncs a selected note past unrelated Drive duplicates without consuming the next edit or a stale account', async () => {
+	const { load, settings, select, panel, tree, messages, adapter, cursors, drive, writes, account, listeners } = upgrade(true);
+	settings.syncOnStartup = false;
+	drive.allowUpload = true;
+	tree.items.push(note, { ...note, id: 'a', name: 'duplicate.md' }, { ...note, id: 'b', name: 'duplicate.md' });
+	const stop = await load();
+	await adapter.write('pending.md', 'other edit');
+	listeners.get('modify')!({ path: 'pending.md' });
+	await adapter.write('note.md', 'edited');
+	await panel();
+	await select('Sync this file with Drive');
+	expect(messages).toContain('File synced · note.md');
+	expect([...writes.entries()]).toEqual([['note.md', 'edited']]);
+	expect(cursors).toEqual([]);
+	expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: 'current', lastSyncAt: 2000 });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(cursors).toEqual(['current']);
+	expect(writes.get('pending.md')).toBe('other edit');
+	await adapter.write('note.md', 'must stay local');
+	account.permissionId = 'other';
+	await panel();
+	await select('Sync this file with Drive');
+	expect(writes.get('note.md')).toBe('edited');
+	expect(messages.join(' ')).toMatch(/preview vault sync/i);
+	stop();
+});

@@ -30,6 +30,7 @@ export function transfers(
 	local: ReturnType<typeof localFiles>,
 	ensureFolder: (path: string) => Promise<string>,
 	check: () => void,
+	verifyTarget?: (copyPath?: string) => Promise<void>,
 ) {
 	async function fetchFile(remote: RemoteFileEntry) {
 		check();
@@ -42,6 +43,7 @@ export function transfers(
 
 	async function download(remote: RemoteFileEntry, isConfig: boolean) {
 		const { content, hash, mtime } = await fetchFile(remote);
+		if (verifyTarget) await verifyTarget();
 		const stat = await local.writeLocalBinary(remote.path, content, mtime, isConfig);
 		rememberFile(state, remote.path, remote, { ...stat, md5: hash });
 	}
@@ -49,9 +51,10 @@ export function transfers(
 	async function upload(file: LocalFileEntry, id?: string, verifyRoot = false) {
 		const { path, isConfig, mtime } = file;
 		const parent = id ? '' : await ensureFolder(parentPathOf(path));
+		if (verifyTarget) await verifyTarget();
 		const content = await local.readLocalBinary(path, isConfig);
 		if (md5(content) !== file.md5) throw new Error('Local content changed: ' + path);
-		if (id) {
+		if (id && !verifyTarget) {
 			const expected = state.remoteNodes[id];
 			if (!expected) throw new Error('Missing Drive metadata.');
 			if (verifyRoot) {
@@ -74,6 +77,10 @@ export function transfers(
 			? { content: await local.readLocalBinary(reuse, false), hash: remote.md5, mtime: Date.parse(remote.modifiedTime) || Date.now() }
 			: await fetchFile(remote);
 		if (reuse && md5(content) !== hash) throw new Error('Recovery copy changed. Preview again.');
+		if (verifyTarget) {
+			await verifyTarget(copyId ? undefined : path);
+			await local.verify(file.path);
+		}
 		if (copyId) {
 			await drive.requireUnchanged(state.remoteNodes[copyId]!);
 			return;
@@ -86,6 +93,7 @@ export function transfers(
 		if (reuse !== path) result.conflicts.push(path);
 		(state.recoveryCopies ??= {})[remote.id] = { path, md5: hash, modifiedTime: remote.modifiedTime };
 		const parent = await ensureFolder(parentPathOf(path));
+		if (verifyTarget) await verifyTarget(path);
 		check();
 		const copy = await drive.uploadFile(
 			baseNameOf(path),
