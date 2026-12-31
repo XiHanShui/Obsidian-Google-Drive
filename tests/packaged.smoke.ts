@@ -341,6 +341,48 @@ it('includes the latest edit in one overdue run and does not retry a rejected up
 	stop();
 });
 
+it('retains an edit approved after a changed preview without automatically retrying a rejected upload', async () => {
+	const { adapter, listeners, select, drive, uploads, cursors, stop } = await editPreview(false);
+	const mtime = (await adapter.stat('note.md'))!.mtime;
+	await adapter.writeBinary('note.md', new TextEncoder().encode('xyz').buffer, { mtime });
+	listeners.get('modify')!({ path: 'note.md' });
+	await select('Sync now');
+	drive.failUpload = true;
+	await select('Sync now');
+	expect(uploads).toEqual(['xyz']);
+	const runs = cursors.length;
+	await vi.advanceTimersByTimeAsync(90000);
+	expect(cursors).toHaveLength(runs);
+	expect(uploads).toEqual(['xyz']);
+	drive.failUpload = false;
+	await select('sync-now');
+	expect(uploads).toEqual(['xyz', 'xyz']);
+	stop();
+});
+
+it.each(['first', 'later'])('coalesces same-stat edits during an upload ending with %s', async text => {
+	const { adapter, listeners, select, remote, tree, uploads, cursors, stop } = await editPreview();
+	let finish!: () => void;
+	tree.wait = new Promise<void>(resolve => { finish = resolve; });
+	await select('Sync now');
+	expect(uploads).toEqual(['first']);
+	const runs = cursors.length;
+	const mtime = (await adapter.stat('note.md'))!.mtime;
+	for (const version of ['draft', text]) {
+		await adapter.writeBinary('note.md', new TextEncoder().encode(version).buffer, { mtime });
+		listeners.get('modify')!({ path: 'note.md' });
+	}
+	await vi.advanceTimersByTimeAsync(16000);
+	expect(cursors).toHaveLength(runs);
+	remote.md5Checksum = createHash('md5').update('first').digest('hex');
+	remote.size = '5';
+	finish();
+	await vi.advanceTimersByTimeAsync(90000);
+	expect(uploads).toEqual(text === 'first' ? ['first'] : ['first', 'later']);
+	expect(cursors).toHaveLength(runs + (text === 'first' ? 0 : 1));
+	stop();
+});
+
 it('consumes the scheduled edit after approval without an extra run at the deadline', async () => {
 	const { select, uploads, cursors, stop } = await editPreview();
 	await select('Sync now');

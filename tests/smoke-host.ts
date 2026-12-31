@@ -228,6 +228,7 @@ function host(files: Record<string, string> = {}) {
 				const metadata = JSON.parse(parts[1]!.split('\r\n')[0]!) as { name?: string; id?: string };
 				const content = parts[2]!.split('\r\n--')[0]!;
 				uploads.push(content);
+				if (tree.wait) await tree.wait;
 				if (drive.failUpdate && method === 'PATCH') return { status: 403, text: 'Bearer fixture raw response' };
 				if (drive.failUpload) return { status: 403, text: 'Insufficient permissions' };
 				const name = metadata.name ?? remote.name;

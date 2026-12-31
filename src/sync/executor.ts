@@ -1,4 +1,4 @@
-import type { BaseEntry, SyncAction, SyncResult } from '../types';
+import type { SyncAction, SyncResult } from '../types';
 import { approvedSync, type SyncExecutorOptions } from './approval';
 export type { SyncExecutorOptions } from './approval';
 import { mapBySize, mapConcurrent } from '../utils/async';
@@ -7,6 +7,7 @@ import { renameDirectory } from './directory-moves';
 import { trashRemote } from './deletions';
 import { remoteFolders } from './folders';
 import { localFiles } from './local';
+import { receiptWriter } from './receive-only';
 import { requireRoot } from './remote';
 import { rememberFile, transfers } from './transfers';
 import { saveRecoveryCopy } from './recovery';
@@ -69,15 +70,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
 	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
-	let received: ((entry: BaseEntry | string) => Promise<void>) | undefined;
 	await checkpointCopies(state, actions, () => store.save(state, check));
-	if (state.pendingMerge) {
-		if (actions.some(a => a.kind === 'download' || a.kind === 'localCreateFolder'))
-			received = await store.beginReceipt(state, check);
-		check();
-	}
+	const commit = await receiptWriter(state, actions, store, check, result.errors);
 	const folderCreated = () => { result.folderCreates++; };
-	const local = localFiles(app, snapshot, check, folderCreated, received);
+	const local = localFiles(app, snapshot, check, folderCreated, commit);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
 	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget);
 	const byKind = <K extends SyncAction['kind']>(kind: K) =>
@@ -96,9 +92,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		} catch {
 			// Drive 和磁盘异常可能包含响应正文或凭据。只传递计划中的相对路径。
 			result.errors.push(path);
-			if (state.pendingMerge && (act.kind === 'download' || act.kind === 'localCreateFolder') &&
-				await adapter.exists(path).catch(() => true))
-				(state.receiptPaths ??= []).push(path);
 		}
 		if (!signal?.aborted)
 			onProgress?.({ phase: 'executing', completed: ++completed, total, detail: path });
@@ -135,7 +128,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				md5: '',
 				remoteModifiedTime: modifiedTime,
 			};
-			if (act.kind === 'localCreateFolder') await received?.(state.base[act.path]!);
 		});
 	}
 	await mapConcurrent(byKind('remoteCreateFolder'), 4, (act) =>
@@ -188,7 +180,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			attempt(act, async () => {
 				await transfer.download(act);
 				result.downloads++;
-				await received?.(state.base[act.path]!);
 			}),
 	);
 	await mapBySize(
