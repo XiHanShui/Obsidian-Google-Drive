@@ -30,7 +30,7 @@ export function failureSummary(result: SyncResult, settings: PluginSettings) {
 	const review = result.pendingMerge
 		? 'Automatic sync paused. Select Sync now → Retry downloads.'
 		: 'Check access and local storage, then select Preview sync before retrying.';
-	const config = result.configConflicts?.length ? 'Configuration review needed · ' + paths(result.configConflicts, settings) + '. ' : '';
+	const config = result.configConflicts?.length ? 'Configuration review needed for ' + result.configConflicts.length + ' items. ' : '';
 	const changes = result.uploads + result.downloads + result.moves + result.deletes + result.folderCreates;
 	return `${changes ? 'Partial sync' : 'Sync failed'} · ${receipt(result)} · ${failed}${savedCopies(result, settings)}${config}${review}`;
 }

@@ -136,14 +136,20 @@ export class SyncStore {
 		return this.failure && new Date(this.failure.timestamp).toLocaleString() + ' · ' + this.failure.message;
 	}
 
-	async saveFailure(message?: string) {
-		if (!message && !this.failure) return;
-		this.failure = message ? { level: 'error', timestamp: Date.now(), message: message.slice(0, 1200) } : undefined;
+	async saveFailure(message?: string, clearUnreadable = false) {
+		if (!message && !this.failure && !clearUnreadable) return true;
 		try {
-			if (this.failure) await this.adapter.write(this.failurePath, JSON.stringify(this.failure));
-			else if (await this.adapter.exists(this.failurePath)) await this.adapter.remove(this.failurePath);
+			if (message) {
+				this.failure = { level: 'error', timestamp: Date.now(), message: message.slice(0, 1200) };
+				await this.adapter.write(this.failurePath, JSON.stringify(this.failure));
+			} else {
+				if (await this.adapter.exists(this.failurePath)) await this.adapter.remove(this.failurePath);
+				this.failure = undefined;
+			}
+			return true;
 		} catch {
 			this.log('warn', 'Could not update the local failure summary. Check local storage.');
+			return false;
 		}
 	}
 
@@ -267,8 +273,9 @@ export class SyncStore {
 		return this.failure ? [...this.logs, this.failure] : this.logs;
 	}
 
-	clearLogs(): void {
+	async clearLogs() {
+		if (!await this.saveFailure(undefined, true)) return false;
 		this.logs = [];
-		void this.saveFailure();
+		return true;
 	}
 }

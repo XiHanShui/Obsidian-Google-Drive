@@ -61,7 +61,7 @@ export function previewGroups(plan: SyncPlan) {
 	return groups;
 }
 
-function showEffects(el: HTMLElement, plan: SyncPlan) {
+function showEffects(el: HTMLElement, plan: SyncPlan, signal: AbortSignal) {
 	const groups = previewGroups(plan);
 	if (groups.size) {
 		const list = el.createDiv({ cls: 'gdrive-modal-list' });
@@ -76,7 +76,7 @@ function showEffects(el: HTMLElement, plan: SyncPlan) {
 					label.fromPath + '/ → ' + label.toPath + '/ · ' + itemCounts(paths, 1);
 			}
 			details.createEl('summary', { text: title });
-			details.ontoggle = () => {
+			details.addEventListener('toggle', () => {
 				if (!details.open || details.querySelector('ul')) return;
 				const ul = details.createEl('ul');
 				let start = 0;
@@ -88,11 +88,11 @@ function showEffects(el: HTMLElement, plan: SyncPlan) {
 					start += 100;
 					if (start < paths.length) {
 						const button = details.createEl('button', { text: 'Show more' });
-						button.onclick = () => { button.remove(); more(); };
+						button.addEventListener('click', () => { button.remove(); more(); }, { once: true, signal });
 					}
 				};
 				more();
-			};
+			}, { signal });
 		}
 	} else el.createEl('p', { text: 'No file changes.' });
 }
@@ -117,10 +117,17 @@ export function scheduleSummary(settings: PluginSettings, previewDeletions?: num
 class ReviewModal extends Modal {
 	private choices: ConfigChoices = new Map();
 	private closed = false;
+	private effects = new AbortController();
+
+	private clear() {
+		this.effects.abort();
+		this.effects = new AbortController();
+		this.contentEl.empty();
+	}
 
 	private async compare(path: string, back: () => void) {
 		const el = this.contentEl;
-		el.empty();
+		this.clear();
 		this.setTitle(preference(path));
 		const status = el.createEl('p', { text: 'Reading both versions…' });
 		try {
@@ -153,7 +160,7 @@ class ReviewModal extends Modal {
 
 	private render(mode?: 'receive' | 'sync' | 'copies') {
 		const { contentEl: el, data } = this;
-		el.empty();
+		this.clear();
 		const { initial, root, pendingMerge } = data;
 		const plan = resolveConfig(data.plan, this.choices);
 		const choose = (decision: Decision) => { this.done(decision); this.close(); };
@@ -196,7 +203,7 @@ class ReviewModal extends Modal {
 			const row = new Setting(el).addButton(b => b.setButtonText(initial ? 'Cancel' : 'Close preview').onClick(() => choose(false)));
 			if (!initial && !this.settings.automaticPause) {
 				row.addButton(b => b.setButtonText('Pause automatic sync').onClick(() => {
-					el.empty();
+					this.clear();
 					this.setTitle('Pause automatic sync');
 					pauseChoices(el, minutes => {
 						void this.plugin.pauseAutomatic(minutes, true);
@@ -229,7 +236,7 @@ class ReviewModal extends Modal {
 			note('Receive only · ↑ 0  ↓ ' + summary.downloads + ' (' + Math.ceil(size / 1024) + ' KiB) · ' +
 				affectedItems(data.receivePlan) + ' affected items · ' + summary.skipped + ' skipped');
 			note('Keep local drafts and matching files. No Drive writes or deletions. Conflicting Drive copies go to “' + RECOVERY_DIR + '”. Automatic sync waits for your approval.');
-			showEffects(el, data.receivePlan);
+			showEffects(el, data.receivePlan, this.effects.signal);
 			buttons().addButton(b => b.setButtonText('Confirm downloads').setCta().onClick(() => choose('receive')));
 			return;
 		}
@@ -243,7 +250,7 @@ class ReviewModal extends Modal {
 		note('Two-way sync · ↑ ' + summary.uploads + '  ↓ ' + summary.downloads + '  · ' +
 			affectedItems(plan) + ' affected items · ' + summary.moves + ' moves · ' + summary.conflicts + ' conflicts · ' +
 			(summary.localDeletes + summary.remoteDeletes) + ' deletions');
-		showEffects(el, plan);
+		showEffects(el, plan, this.effects.signal);
 		for (const action of data.plan.actions) {
 			if (action.kind !== 'conflict' || !action.local.isConfig) continue;
 			const { path } = action;
@@ -263,7 +270,7 @@ class ReviewModal extends Modal {
 		});
 	}
 
-	onClose() { this.closed = true; this.done(false); }
+	onClose() { this.closed = true; this.effects.abort(); this.contentEl.empty(); this.done(false); }
 }
 
 export function reviewSync(plugin: GDriveVaultSyncPlugin, data: ReviewData, signal: AbortSignal, settings: PluginSettings, resumeAutomatic = false): Promise<Decision> {

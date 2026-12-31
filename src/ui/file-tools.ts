@@ -1,4 +1,5 @@
-import { Modal, Notice, TFile, type App, type Menu } from 'obsidian';
+import { ScopedModal } from './scoped-modal';
+import { Notice, TFile, type App, type Menu } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
 import { DriveApiError } from '../drive/client';
 import { matchesTarget, SyncCheckError } from '../sync/remote';
@@ -10,7 +11,7 @@ import { folderLink } from './review-modal';
 
 export type Tool = { kind: 'health'; mode: 'quick' | 'deep' } | { kind: 'view' | 'recover' | 'open'; path: string };
 
-class ReportModal extends Modal {
+class ReportModal extends ScopedModal {
 	actions = new Map<string, () => void>();
 	constructor(app: App, private heading: string, private lines: string[], private root?: string, private text?: string) {
 		super(app);
@@ -20,10 +21,10 @@ class ReportModal extends Modal {
 		for (const text of this.lines) this.contentEl.createEl('p', { text });
 		const actions = this.actions.size ? this.contentEl.createDiv({ cls: 'gdrive-file-actions' }) : this.contentEl;
 		for (const [text, action] of this.actions) {
-			actions.createEl('button', { text }).onclick = () => {
+			actions.createEl('button', { text }).addEventListener('click', () => {
 				this.close();
 				action();
-			};
+			}, { signal: this.lifetime.signal });
 		}
 		if (this.root) folderLink(this.contentEl, this.root);
 		if (this.text !== undefined)
@@ -43,14 +44,14 @@ async function openCopy(app: App, path: string, original?: string) {
 	}
 }
 
-export async function showTool(options: SyncExecutorOptions, tool: Tool) {
+export async function showTool(options: SyncExecutorOptions, tool: Tool, unload: AbortSignal) {
 	const { app, signal } = options;
 	const check = () => signal?.throwIfAborted();
 	if (tool.kind === 'health') {
 		try {
 			const { messages, root, incomplete } = await checkHealth(options, tool.mode);
 			check();
-			new ReportModal(app, incomplete ? 'Check incomplete' : 'Sync health', messages, root).open();
+			new ReportModal(app, incomplete ? 'Check incomplete' : 'Sync health', messages, root).openUntil(unload);
 			return incomplete ? 'incomplete' as const : undefined;
 		} catch (error) {
 			check();
@@ -59,7 +60,7 @@ export async function showTool(options: SyncExecutorOptions, tool: Tool) {
 					error instanceof SyncCheckError ? error.message : 'Unable to verify the sync target and files.',
 				'Conflicts and proposed deletions · Unknown. No changes applied.',
 				'Check the account, folder and access, then retry.',
-			]).open();
+			]).openUntil(unload);
 			return 'incomplete' as const;
 		}
 	}
@@ -77,11 +78,11 @@ export async function showTool(options: SyncExecutorOptions, tool: Tool) {
 		const panel = new ReportModal(app, 'Saved a local Drive copy', [tool.path, path]);
 		panel.actions.set('Open copy', () => { void openCopy(app, path); });
 		panel.actions.set('Compare with original', () => { void openCopy(app, path, tool.path); });
-		panel.open();
+		panel.openUntil(unload);
 		return;
 	}
 	check();
-	new ReportModal(app, 'Current Drive version', [tool.path, remote.modifiedTime], undefined, new TextDecoder().decode(content)).open();
+	new ReportModal(app, 'Current Drive version', [tool.path, remote.modifiedTime], undefined, new TextDecoder().decode(content)).openUntil(unload);
 	return;
 }
 
@@ -90,7 +91,7 @@ async function showActions(plugin: GDriveVaultSyncPlugin, path: string) {
 	const panel = new ReportModal(plugin.app, 'Drive actions', lines);
 	if (!plugin.auth.hasCredentials()) {
 		panel.actions.set('Connect Google Drive', () => plugin.openSetup());
-		return panel.open();
+		return panel.openUntil(plugin.unloadSignal);
 	}
 	const state = await plugin.store.load().catch(() => null);
 	if (!plugin.auth.hasCredentials()) return;
@@ -102,7 +103,7 @@ async function showActions(plugin: GDriveVaultSyncPlugin, path: string) {
 	});
 	if (!bound || state.pendingMerge) {
 		panel.actions.set('Review vault setup', () => { void plugin.triggerSync({ manual: true, preview: true }); });
-		if (!bound) return panel.open();
+		if (!bound) return panel.openUntil(plugin.unloadSignal);
 	}
 	lines.push('Retrieve the current accessible Drive version.');
 	const paused = settings.pausedPaths.includes(path);
@@ -117,7 +118,7 @@ async function showActions(plugin: GDriveVaultSyncPlugin, path: string) {
 	panel.actions.set('Open in Google Drive', () => run('open'));
 	if (!state.pendingMerge) panel.actions.set(paused ? 'Resume Drive sync for this path' : 'Pause Drive sync for this path',
 		() => { void plugin.togglePaused(path); });
-	panel.open();
+	panel.openUntil(plugin.unloadSignal);
 }
 
 export function registerTools(plugin: GDriveVaultSyncPlugin) {

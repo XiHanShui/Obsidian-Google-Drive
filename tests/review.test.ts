@@ -8,6 +8,7 @@ import { cloudFile, saveRecoveryCopy } from '../src/sync/recovery';
 import { DEFAULT_SETTINGS, type RemoteNode } from '../src/types';
 import { md5String } from '../src/utils/md5';
 import { RECOVERY_DIR, syncFilter } from '../src/utils/path';
+import { failureSummary } from '../src/ui/receipt';
 import { previewGroups } from '../src/ui/review-modal';
 
 vi.mock('obsidian', () => ({
@@ -738,4 +739,17 @@ it('does not resurrect a file after an unacknowledged local write and subsequent
 	const store = new SyncStore(adapter as never, '.obsidian', 'test');
 	expect(await run({ review: async () => 'receive', store })).toMatchObject({ downloads: 0 });
 	expect(await adapter.exists('note')).toBe(false);
+});
+
+it('limits failure receipts to three affected paths and three copies while preserving retry advice', () => {
+	const names = (kind: string) => [1, 2, 3].map(n => 'x'.repeat(150) + kind + n);
+	const summary = failureSummary({
+		status: 'partial', uploads: 1, downloads: 3, folderCreates: 0, folderRemovals: 0, deletes: 0,
+		moves: 0, movedItems: 0, skipped: 0, durationMs: 0, errors: names('failed-file'),
+		conflicts: names('copy-path'), configConflicts: names('config-file'),
+	}, DEFAULT_SETTINGS);
+	expect(summary.match(/(?:failed-file|config-file)\d/g)).toHaveLength(3);
+	expect(summary.match(/copy-path\d/g)).toHaveLength(3);
+	expect(summary).toMatch(/configuration.*preview sync/i);
+	expect(summary.length).toBeLessThanOrEqual(1200);
 });

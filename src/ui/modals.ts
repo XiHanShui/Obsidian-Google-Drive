@@ -1,12 +1,13 @@
-import { App, Modal, Notice, Platform, Setting } from 'obsidian';
+import { ScopedModal, confirmAction } from './scoped-modal';
+import { App, Notice, Platform, Setting } from 'obsidian';
 import { parseCredentialJson, type CredentialImport, type ExportedCredentials } from '../drive/credentials';
 import type { PluginSettings, SyncLogEntry } from '../types';
 
-export class SyncLogModal extends Modal {
+export class SyncLogModal extends ScopedModal {
 	constructor(
 		app: App,
 		private readonly getLogs: () => readonly SyncLogEntry[],
-		private readonly clearLogs: () => void,
+		private readonly clearLogs: () => Promise<boolean>,
 	) {
 		super(app);
 	}
@@ -36,9 +37,11 @@ export class SyncLogModal extends Modal {
 
 		new Setting(contentEl)
 			.addButton((btn) =>
-				btn.setButtonText('Clear log').onClick(() => {
-					this.clearLogs();
-					this.render();
+				btn.setButtonText('Clear log').onClick(async () => {
+					const cleared = await this.clearLogs();
+					if (this.lifetime.signal.aborted) return;
+					if (cleared) this.render();
+					else new Notice('Could not clear the log. Check local storage and try again.');
 				}),
 			)
 			.addButton((btn) =>
@@ -50,7 +53,7 @@ export class SyncLogModal extends Modal {
 	}
 }
 
-export class CredentialTransferModal extends Modal {
+export class CredentialTransferModal extends ScopedModal {
 	constructor(
 		app: App,
 		private readonly transfer: PluginSettings | ((data: CredentialImport) => void),
@@ -75,7 +78,8 @@ export class CredentialTransferModal extends Modal {
 				oauthScope: transfer.oauthScope,
 				remoteFolderName: transfer.remoteFolderName.trim() || this.app.vault.getName(),
 			};
-			const json = JSON.stringify(payload, null, 2);
+			let json = JSON.stringify(payload, null, 2);
+			this.lifetime.signal.addEventListener('abort', () => { json = ''; }, { once: true });
 			new Setting(contentEl)
 				.addButton((btn) =>
 					btn
@@ -83,6 +87,7 @@ export class CredentialTransferModal extends Modal {
 						.setCta()
 						.onClick(async () => {
 							try {
+								if (!json) return;
 								await navigator.clipboard.writeText(json);
 								new Notice('Credentials copied to clipboard.');
 							} catch {
@@ -109,10 +114,11 @@ export class CredentialTransferModal extends Modal {
 			cls: 'gdrive-transfer-input',
 			attr: { type: 'password', autocomplete: 'off', placeholder: 'Or paste JSON here', 'aria-label': 'Paste JSON', spellcheck: 'false' },
 		});
-		file.onchange = () => {
+		const { signal } = this.lifetime;
+		file.addEventListener('change', () => {
 			if (file.files?.length) paste.value = '';
-		};
-		paste.oninput = () => { file.value = ''; };
+		}, { signal });
+		paste.addEventListener('input', () => { file.value = ''; }, { signal });
 
 		new Setting(contentEl)
 			.addButton((btn) => btn.setButtonText('Cancel').onClick(() => this.close()))
@@ -131,7 +137,7 @@ export class CredentialTransferModal extends Modal {
 					const text = selected ? await selected.text().catch(() => {
 						throw new Error('Could not read the selected file. Choose it again or paste the JSON.');
 					}) : paste.value;
-					if (this.closed || selected !== file.files?.[0]) return;
+					if (signal.aborted || selected !== file.files?.[0]) return;
 					let parsed: CredentialImport;
 					try {
 						parsed = parseCredentialJson(text);
@@ -144,48 +150,17 @@ export class CredentialTransferModal extends Modal {
 					transfer(parsed);
 					this.close();
 				} catch (error) {
-					if (!this.closed) new Notice(error instanceof Error ? error.message : 'Could not import credentials.');
+					if (!signal.aborted) new Notice(error instanceof Error ? error.message : 'Could not import credentials.');
 				} finally {
 					btn.setDisabled(false);
 				}
 			}));
 	}
-
-	private closed = false;
-
-	onClose() {
-		this.closed = true;
-		this.contentEl.empty();
-	}
 }
 
 export function confirmReset(app: App, signal: AbortSignal) {
-	return new Promise<boolean>(resolve => {
-		const close = () => modal.close();
-		const modal = new class extends Modal {
-			onOpen() {
-				this.setTitle('Reset local index?');
-				this.contentEl.createEl('p', {
-					text: 'This device will forget the folder binding, the last shared baseline and the change ' +
-						'cursor. Both sides keep all files.',
-				});
-				this.contentEl.createEl('p', {
-					text: 'A later merge can restore previously deleted content. Set up this vault manually before automatic sync can resume.',
-				});
-				new Setting(this.contentEl)
-					.addButton(b => b.setButtonText('Cancel').onClick(close))
-					.addButton(b => b.setButtonText('Reset local index').setClass('mod-warning').onClick(() => {
-						resolve(true);
-						close();
-					}));
-			}
-
-			onClose() {
-				signal.removeEventListener('abort', close);
-				resolve(false);
-			}
-		}(app);
-		signal.addEventListener('abort', close, { once: true });
-		modal.open();
-	});
+	return confirmAction(app, signal, 'Reset local index', [
+		'This device will forget the folder binding, the last shared baseline and the change cursor. Both sides keep all files.',
+		'A later merge can restore previously deleted content. Set up this vault manually before automatic sync can resume.',
+	], true);
 }

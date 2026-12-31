@@ -1,5 +1,6 @@
+import { ScopedModal, confirmAction } from './scoped-modal';
 import { RECOVERY_DIR } from '../utils/path';
-import { Modal, Setting, type App } from 'obsidian';
+import { Setting, type App } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
 import type { PluginSettings } from '../types';
 
@@ -17,7 +18,7 @@ export function pauseChoices(el: HTMLElement, choose: (minutes?: number) => void
 		.addButton(b => b.setButtonText('Pause until resumed manually').onClick(() => choose()));
 }
 
-export class AutomaticSyncModal extends Modal {
+export class AutomaticSyncModal extends ScopedModal {
 	constructor(private plugin: GDriveVaultSyncPlugin) {
 		super(plugin.app);
 	}
@@ -40,28 +41,8 @@ export class AutomaticSyncModal extends Modal {
 }
 
 export function confirmRecovery(app: App, path: string, signal: AbortSignal) {
-	return new Promise<boolean>(resolve => {
-		const close = () => modal.close();
-		const modal = new class extends Modal {
-			onOpen() {
-				this.setTitle('Save local copy?');
-				this.contentEl.createEl('p', {
-					text: 'Download the current Drive version of “' + path + '” into “' + RECOVERY_DIR +
-						'”. Both originals stay unchanged. Automatic sync stays paused.',
-				});
-				new Setting(this.contentEl)
-					.addButton(b => b.setButtonText('Cancel').onClick(close))
-					.addButton(b => b.setButtonText('Save local copy').setCta().onClick(() => {
-						resolve(true);
-						close();
-					}));
-			}
-			onClose() {
-				signal.removeEventListener('abort', close);
-				resolve(false);
-			}
-		}(app);
-		signal.addEventListener('abort', close, { once: true });
-		modal.open();
-	});
+	return confirmAction(app, signal, 'Save local copy', [
+		'Download the current Drive version of “' + path + '” into “' + RECOVERY_DIR +
+			'”. Both originals stay unchanged. Automatic sync stays paused.',
+	]);
 }

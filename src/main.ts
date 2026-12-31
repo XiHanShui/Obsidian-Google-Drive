@@ -1,3 +1,4 @@
+import { readSettings } from './state/settings';
 import { preference } from './sync/config-conflicts';
 import { Notice, Platform, Plugin } from 'obsidian';
 import { AuthError, GoogleAuthManager } from './drive/auth';
@@ -26,18 +27,22 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	auth!: GoogleAuthManager;
 	store!: SyncStore;
 
-	private pauseModal?: AutomaticSyncModal;
+	private lifetime = new AbortController();
+
+	get unloadSignal() { return this.lifetime.signal; }
 	private setup?: DriveSetupModal;
 	private settingsTab!: GDriveSettingTab;
 	private ribbonEl: HTMLElement | null = null;
 	private statusBarEl: HTMLElement | null = null;
 	private active?: AbortController;
 	private savingConnection = false;
+	private pendingSettings = 0;
+	private settingsWrite = Promise.resolve();
 	private disposed = false;
 	private scheduler?: SyncScheduler;
 
 	get isBusy() {
-		return !!this.active || this.savingConnection;
+		return !!this.active || this.savingConnection || this.pendingSettings > 0;
 	}
 
 	cancelSync() {
@@ -69,6 +74,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 	async onload(): Promise<void> {
 		this.disposed = false;
+		this.lifetime = new AbortController();
 		await this.loadSettings();
 
 		this.store = new SyncStore(this.app.vault.adapter, this.app.vault.configDir, this.manifest.id);
@@ -77,8 +83,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.auth = new GoogleAuthManager(
 			() => this.settings,
 			async (refreshToken) => {
-				this.settings.refreshToken = refreshToken;
-				await this.saveData({ ...this.settings, settingsVersion: 2 });
+				await this.persistSettings(() => ({ refreshToken }));
 			},
 		);
 		this.register(() => this.auth.dispose());
@@ -120,13 +125,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.addCommand({
 			id: 'open-sync-log',
 			name: 'View sync log',
-			callback: () => {
-				new SyncLogModal(
-					this.app,
-					() => this.store.getLogs(),
-					() => this.store.clearLogs(),
-				).open();
-			},
+			callback: () => this.openLog(),
 		});
 
 		this.app.workspace.onLayoutReady(() => {
@@ -139,25 +138,15 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	onunload(): void {
 		this.disposed = true;
 		this.setup?.close();
-		this.pauseModal?.close();
+		this.lifetime.abort();
 		this.cancelSync();
 		this.scheduler?.stop();
 	}
 
 	async loadSettings(): Promise<void> {
-		const saved = (await this.loadData()) as
-			| (Partial<PluginSettings> & { settingsVersion?: number })
-			| null;
-		this.settings = { ...DEFAULT_SETTINGS, ...saved };
-		this.settings.pausedPaths = [...new Set(this.settings.pausedPaths.map(normalizeVaultPath))];
-		// 旧版默认开启后台同步，迁移时等待用户主动选择。
-		if (saved?.settingsVersion !== 2) {
-			this.settings.autoSync = this.settings.syncOnFocus = this.settings.syncOnStartup = false;
-			this.settings.pollIntervalMin = 0;
-		}
-		if (!Number.isInteger(this.settings.massDeleteThreshold) || this.settings.massDeleteThreshold < 0) {
-			this.settings.massDeleteThreshold = DEFAULT_SETTINGS.massDeleteThreshold;
-		}
+		const { settings, needsReview } = readSettings(await this.loadData());
+		this.settings = settings;
+		if (needsReview) new Notice('Automatic sync paused. Some settings were invalid. Check sync content and paused paths before resuming.', 10000);
 	}
 
 	openSetup(importJson = false) {
@@ -181,10 +170,9 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		if (this.isBusy) throw new Error('Wait for sync to finish.');
 		this.savingConnection = true;
 		try {
-			await this.saveData({ ...this.settings, ...next, settingsVersion: 2 });
+			await this.persistSettings(() => next);
 			if (this.disposed) return;
 			this.auth.clearCachedAccessToken();
-			Object.assign(this.settings, next);
 		} finally {
 			this.savingConnection = false;
 			if (!this.disposed) this.scheduler?.finish();
@@ -194,8 +182,11 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	}
 
 	openAutomaticSync() {
-		this.pauseModal = new AutomaticSyncModal(this);
-		this.pauseModal.open();
+		new AutomaticSyncModal(this).openUntil(this.unloadSignal);
+	}
+
+	openLog() {
+		new SyncLogModal(this.app, () => this.store.getLogs(), () => this.store.clearLogs()).openUntil(this.unloadSignal);
 	}
 
 	async pauseAutomatic(minutes?: number, reviewing = false) {
@@ -205,7 +196,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.scheduler?.refresh();
 		this.updateConnectionStatus();
 		try {
-			await this.saveData({ ...this.settings, settingsVersion: 2 });
+			await this.persistSettings();
 			this.settingsTab.redrawIfOpen();
 			new Notice(pauseLabel(this.settings.automaticPause));
 		} catch {
@@ -223,11 +214,38 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.statusBarEl?.setText(this.auth.hasCredentials() ? 'Drive: Idle' : 'Connect Google Drive');
 	}
 
-	async saveSettings(): Promise<void> {
-		if (this.disposed) return;
+	// 输入框可能连续提交。串行合并已保存的设置，失败时保持原调度与筛选规则。
+	private persistSettings(change: () => Partial<PluginSettings> = () => ({})) {
+		const signal = this.unloadSignal;
+		const write = this.settingsWrite.then(async () => {
+			signal.throwIfAborted();
+			const patch = change();
+			await this.saveData({ ...this.settings, ...patch, settingsVersion: 2 });
+			signal.throwIfAborted();
+			Object.assign(this.settings, patch);
+		});
+		this.settingsWrite = write.catch(() => {});
+		return write;
+	}
+
+	async saveSettings(change: () => Partial<PluginSettings>) {
+		if (this.disposed) return false;
+		this.pendingSettings++;
 		this.cancelSync();
-		this.scheduler?.refresh();
-		await this.saveData({ ...this.settings, settingsVersion: 2 });
+		try {
+			await this.persistSettings(change);
+			this.scheduler?.refresh();
+			return true;
+		} catch {
+			if (!this.disposed) {
+				this.settingsTab.redrawIfOpen();
+				new Notice('Could not save settings. Check local storage and try again.');
+			}
+			return false;
+		} finally {
+			this.pendingSettings--;
+			if (!this.disposed && !this.isBusy) this.scheduler?.finish();
+		}
 	}
 
 	private setStatus(text: string, state: 'idle' | 'syncing' | 'conflict' | 'error'): void {
@@ -254,16 +272,10 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			const result = await this.triggerSync({ manual: true, preview: true, resumePath: path });
 			if (result?.status !== 'ok' || this.disposed) return;
 		}
-		this.settings.pausedPaths = resume ? previous.filter(p => p !== path) : [...previous, path];
-		try {
-			await this.saveSettings();
-			this.settingsTab.redrawIfOpen();
-			new Notice(resume ? 'Sync resumed for ' + path : 'Paused on this device · ' + path + '. Renaming creates a new path that can sync.');
-		} catch {
-			this.settings.pausedPaths = previous;
-			this.scheduler?.refresh();
-			new Notice('Unable to save the paused path.');
-		}
+		const pausedPaths = resume ? previous.filter(p => p !== path) : [...previous, path];
+		if (!await this.saveSettings(() => ({ pausedPaths }))) return;
+		this.settingsTab.redrawIfOpen();
+		new Notice(resume ? 'Sync resumed for ' + path : 'Paused on this device · ' + path + '. Renaming creates a new path that can sync.');
 	}
 
 	async triggerSync(opts: {
@@ -312,7 +324,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				// 先把到期转为手动暂停，关闭预览或重启都不再触发。
 				this.settings.automaticPause = 'manual';
 				this.scheduler?.refresh();
-				await this.saveData({ ...this.settings, settingsVersion: 2 });
+				await this.persistSettings();
 			}
 			const loaded = opts.manual && !opts.resumeAutomatic ? undefined : await this.store.load();
 			signal.throwIfAborted();
@@ -321,7 +333,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				new Notice('Receive only is still active. Review two-way sync first.');
 				return null;
 			}
-			if (loaded && !loaded.rootFolderId) {
+			if (loaded && (!loaded.rootFolderId || !loaded.target?.accountId)) {
 				if (opts.resumeAutomatic) new Notice('Run a manual sync to finish setup before resuming.');
 				this.setStatus('Drive: Setup required', 'idle');
 				return null;
@@ -342,7 +354,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 					signal.throwIfAborted();
 					if (await this.auth.getAccountId(true) !== accountId) throw new Error('Google account changed. Review again.');
 				}
-				const check = await showTool(context, opts.tool);
+				const check = await showTool(context, opts.tool, this.unloadSignal);
 				signal.throwIfAborted();
 				if (check === 'incomplete') this.setStatus('Drive: Check incomplete', 'error');
 				else this.setStatus('Drive: Idle', 'idle');
@@ -376,9 +388,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 			signal.throwIfAborted();
 			if (opts.resumeAutomatic && result.status === 'ok' && !result.pendingMerge) {
-				await this.saveData({ ...this.settings, automaticPause: null, settingsVersion: 2 });
+				await this.persistSettings(() => ({ automaticPause: null }));
 				signal.throwIfAborted();
-				this.settings.automaticPause = null;
 				this.scheduler?.refresh();
 				new Notice('Automatic sync resumed.');
 			}

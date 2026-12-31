@@ -11,7 +11,7 @@ import type { ConfigGroup } from '../types';
 import { pauseLabel } from './pause-modal';
 import { matchesTarget } from '../sync/remote';
 import { folderLink, scheduleSummary } from './review-modal';
-import { CredentialTransferModal, SyncLogModal } from './modals';
+import { CredentialTransferModal } from './modals';
 
 type Page = 'Automatic triggers' | 'Sync content' | 'Paused paths' | 'Connection' | 'Maintenance';
 
@@ -132,7 +132,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 							.setDisabled(!plugin.auth.hasCredentials())
 							.onClick(() => {
 								if (plugin.auth.hasCredentials())
-									new CredentialTransferModal(this.app, settings).open();
+									new CredentialTransferModal(this.app, settings).openUntil(plugin.unloadSignal);
 							}),
 					).addButton((b) =>
 						b.setButtonText('Import JSON').onClick(() => {
@@ -150,8 +150,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 							.setPlaceholder(this.app.vault.getName())
 							.setValue(settings.remoteFolderName)
 							.onChange(async (value) => {
-								settings.remoteFolderName = value.trim();
-								await plugin.saveSettings();
+								await plugin.saveSettings(() => ({ remoteFolderName: value.trim() }));
 							}),
 					);
 				},
@@ -165,8 +164,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 							.setPlaceholder('Laptop')
 							.setValue(settings.deviceName)
 							.onChange(async (value) => {
-								settings.deviceName = value.trim();
-								await plugin.saveSettings();
+								await plugin.saveSettings(() => ({ deviceName: value.trim() }));
 							}),
 					),
 			);
@@ -183,8 +181,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 				(s) =>
 					void s.addToggle((t) =>
 						t.setValue(settings[key]).onChange(async (value) => {
-							settings[key] = value;
-							await plugin.saveSettings();
+							await plugin.saveSettings(() => ({ [key]: value }));
 							if (key === 'syncConfigDir' || key === 'autoSync') this.redraw();
 						}),
 					),
@@ -209,8 +206,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 						t.setValue(String(settings[key])).onChange(async (value) => {
 							const n = Number(value);
 							if (!value.trim() || !Number.isInteger(n) || n < min || n > max) return;
-							settings[key] = n;
-							await plugin.saveSettings();
+							await plugin.saveSettings(() => ({ [key]: n }));
 						});
 					}),
 			);
@@ -252,10 +248,11 @@ export class GDriveSettingTab extends PluginSettingTab {
 				for (const key of Object.keys(groups) as ConfigGroup[]) {
 					row(groups[key], '', s => {
 						s.addToggle(t => t.setValue(settings.configGroups.includes(key)).onChange(async enabled => {
-							settings.configGroups = enabled
-								? [...settings.configGroups, key]
-								: settings.configGroups.filter(group => group !== key);
-							await plugin.saveSettings();
+							await plugin.saveSettings(() => ({
+								configGroups: enabled
+									? [...settings.configGroups, key]
+									: settings.configGroups.filter(group => group !== key),
+							}));
 						}));
 					});
 				}
@@ -269,17 +266,14 @@ export class GDriveSettingTab extends PluginSettingTab {
 						t.setPlaceholder('private/**\n*.tmp')
 							.setValue(settings.ignorePatterns)
 							.onChange(async (value) => {
-								settings.ignorePatterns = value;
-								await plugin.saveSettings();
+								await plugin.saveSettings(() => ({ ignorePatterns: value }));
 							});
 					}),
 			);
 			return rows;
 		}
 		row('Sync log', 'Review recent operations.', s => {
-			s.addButton(b => b.setButtonText('View log').onClick(() =>
-				new SyncLogModal(this.app, () => plugin.store.getLogs(), () => plugin.store.clearLogs()).open(),
-			));
+			s.addButton(b => b.setButtonText('View log').onClick(() => plugin.openLog()));
 		});
 		row('Diagnostics', 'Read only. Quick check skips file contents. Deep verification reads all included files and lists the Drive tree.', s => {
 			s.addButton(b => b.setButtonText('Quick check').onClick(() => {

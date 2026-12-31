@@ -11,8 +11,8 @@ let settingsTab: GDriveSettingTab;
 const messages: string[] = [];
 const disabled = new Map<string, boolean>();
 const buttons = new Map<string, () => Promise<void>>();
-const fileInput = { files: [] as File[], value: '' };
-const pasteInput = { value: '', type: '' };
+const fileInput = Object.assign(new EventTarget(), { files: [] as File[], value: '' });
+const pasteInput = Object.assign(new EventTarget(), { value: '', type: '' });
 const values = new Map<string, string>();
 const fields = new Map<string, (value: string | boolean) => void | Promise<void>>();
 vi.mock('obsidian', () => ({
@@ -451,4 +451,43 @@ it('keeps the edit delay inactive until enabled and preserves independent trigge
 	expect(values.get('Sync on startup')).toBe(true);
 	expect(values.get('Sync on window focus')).toBe(false);
 	expect(values.get('Background poll interval (minutes)')).toBe('5');
+});
+
+it.each([
+	{ pausedPaths: null, configGroups: null },
+	{ pausedPaths: ['notes//a.md', 12], configGroups: ['bookmarks', null] },
+	{ pausedPaths: 'notes/a.md', configGroups: 'bookmarks' },
+])('holds automation and keeps only valid exclusions and preference groups on a damaged settings file', async invalid => {
+	vi.mocked(plugin.loadData).mockResolvedValue({
+		settingsVersion: 2, autoSync: true, syncConfigDir: true, ...invalid,
+	});
+	plugin.onunload();
+	await plugin.onload();
+	openSettings();
+	expect(messages.join(' ')).toMatch(/paused.*sync content.*paused paths/i);
+	expect(plugin.settings.automaticPause).toBe('manual');
+	expect(plugin.settings.autoSync).toBe(true);
+	expect(plugin.settings.pausedPaths).toEqual(Array.isArray(invalid.pausedPaths) ? ['notes/a.md'] : []);
+	await buttons.get('Sync content')!();
+	expect(values.get('Hotkeys')).toBe(false);
+	expect(values.get('Bookmarks and starred items')).toBe(Array.isArray(invalid.configGroups));
+	expect(plugin.saveData).not.toHaveBeenCalled();
+});
+
+it('keeps the effective schedule and filters on rejected settings saves and allows retry', async () => {
+	vi.mocked(plugin.saveData).mockRejectedValueOnce(new Error('disk full'));
+	openSettings();
+	await buttons.get('Automatic triggers')!();
+	const edit = 'Auto sync after local edits';
+	await fields.get(edit)!(true);
+	expect(messages.join(' ')).toMatch(/could not save.*storage/i);
+	expect(disabled.get('Auto sync delay (seconds)')).toBe(true);
+	expect(plugin.settings.autoSync).toBe(false);
+	await fields.get(edit)!(true);
+	expect(plugin.settings.autoSync).toBe(true);
+	await buttons.get('Back to overview')!();
+	await buttons.get('Sync content')!();
+	vi.mocked(plugin.saveData).mockRejectedValueOnce(new Error('disk full'));
+	await fields.get('Additional ignore patterns')!('drafts/**');
+	expect(plugin.settings.ignorePatterns).toBe('');
 });
