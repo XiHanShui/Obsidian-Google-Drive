@@ -24,6 +24,7 @@ export interface DriveChangeItem {
 export function toRemoteNode(file: DriveApiFile): RemoteNode {
 	return {
 		id: file.id,
+		version: file.version,
 		name: file.name,
 		parentId: file.parents?.[0] ?? '',
 		type: file.mimeType === DRIVE_FOLDER_MIME ? 'folder' : 'file',

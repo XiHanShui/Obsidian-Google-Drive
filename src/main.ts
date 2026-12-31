@@ -350,6 +350,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			}
 			const result = await runSync({
 				...context, dirtyPaths, loaded,
+				reviewChanges: () => this.scheduler?.reviewChanges() ?? null,
 				allowInitial: opts.manual && !opts.resumeAutomatic,
 				resumeAutomatic: opts.resumeAutomatic,
 				pauseRequested: () => !paused && !!this.settings.automaticPause,

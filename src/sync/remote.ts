@@ -82,7 +82,7 @@ function affectsVault(change: DriveChangeItem, state: SyncState) {
 	}
 	if (change.removed || !change.file) return true;
 	const actual = toRemoteNode(change.file);
-	return actual.size !== node.size || !sameRemote(node, actual);
+	return actual.version !== node.version || actual.size !== node.size || !sameRemote(node, actual);
 }
 
 export function matchesTarget(state: SyncState, target: SyncTarget) {

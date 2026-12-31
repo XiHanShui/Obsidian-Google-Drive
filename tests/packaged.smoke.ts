@@ -1,3 +1,4 @@
+import { Buffer } from 'node:buffer';
 import { createHash } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { runInNewContext } from 'node:vm';
@@ -32,6 +33,7 @@ function host(files: Record<string, string> = {}) {
 	const cursors: string[] = [];
 	const unexpected: string[] = [];
 	const requests: string[] = [];
+	const driveIO: { method: string; sent: number; received: number }[] = [];
 	const details: Element[] = [];
 	const writes = new Map<string, string>();
 	const remote = { ...note, version: '1' };
@@ -130,7 +132,17 @@ function host(files: Record<string, string> = {}) {
 		async requestUrl({ url, method = 'GET', body }: RequestUrlParam) {
 			const { pathname, searchParams } = new URL(url);
 			requests.push(searchParams.get('alt') === 'media' ? pathname + '?alt=media' : pathname);
-			const ok = (json: object) => ({ status: 200, json });
+			const io = { method, sent: typeof body === 'string' ? Buffer.byteLength(body) : body?.byteLength ?? 0, received: 0 };
+			if (pathname.includes('/drive/v3/')) driveIO.push(io);
+			const ok = (json: object) => {
+				io.received = Buffer.byteLength(JSON.stringify(json));
+				return { status: 200, json };
+			};
+			const media = (text: string) => {
+				const arrayBuffer = new TextEncoder().encode(text).buffer;
+				io.received = arrayBuffer.byteLength;
+				return { status: 200, arrayBuffer };
+			};
 			if (pathname === '/token' && method === 'POST' && typeof body === 'string') {
 				const params = new URLSearchParams(body);
 				if (params.get('client_id') === 'demo' && params.get('client_secret') === 'sample' &&
@@ -147,7 +159,7 @@ function host(files: Record<string, string> = {}) {
 					return ok({ files: tree.items.filter(f => !f.trashed && query.includes("'" + f.parents![0] + "' in parents")) });
 				const item = tree.items.find(f => pathname === '/drive/v3/files/' + f.id);
 				if (item && method === 'GET' && searchParams.get('alt') === 'media')
-					return { status: 200, arrayBuffer: new TextEncoder().encode(item.id === 'second' ? 'def' : 'abc').buffer };
+					return media(item.id === 'second' ? 'def' : 'abc');
 				if (item && method === 'GET') return ok(item);
 				if (item && method === 'PATCH' && body === '{"trashed":true}') {
 					if (item.id === tree.deny) return { status: 404, text: 'File not found' };
@@ -178,7 +190,7 @@ function host(files: Record<string, string> = {}) {
 						if (drive.inaccessible) return { status: 403, text: 'token=fixture' };
 						if (searchParams.get('alt') !== 'media') return ok(remote);
 						drive.onDownload();
-						return { status: 200, arrayBuffer: new TextEncoder().encode('abc').buffer };
+						return media('abc');
 					case '/drive/v3/changes/startPageToken': return ok({ startPageToken: 'initial' });
 					case '/drive/v3/changes':
 						cursors.push(searchParams.get('pageToken')!);
@@ -262,7 +274,7 @@ function host(files: Record<string, string> = {}) {
 		await flush();
 		return [...buttons.keys()];
 	}
-	return { load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	return { driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 it('cancels setup, receives a note and holds automatic sync across reload until explicit approval', async () => {
@@ -766,7 +778,7 @@ it('keeps all files after a confirmed reset and blocks background requests until
 	unload();
 });
 
-async function removedFiles(count: number, folder = false, threshold?: number) {
+async function trackedNotes(count = 337, folder = false, threshold?: number) {
 	const fixture = host();
 	const { load, settings, tree, select, adapter, folders } = fixture;
 	settings.syncOnStartup = false;
@@ -787,6 +799,14 @@ async function removedFiles(count: number, folder = false, threshold?: number) {
 	await select('sync-now');
 	await select('Merge both sides');
 	await select('Confirm merge');
+	fixture.vault.readBinary.mockClear();
+	fixture.driveIO.length = fixture.messages.length = fixture.requests.length = 0;
+	return { ...fixture, stop, paths };
+}
+
+async function removedFiles(count: number, folder = false, threshold?: number) {
+	const fixture = await trackedNotes(count, folder, threshold);
+	const { paths, adapter, folders, stop } = fixture;
 	for (const path of paths) await adapter.remove(path);
 	folders.delete('Box');
 	return { ...fixture, stop };
@@ -1229,5 +1249,125 @@ it('syncs a selected note past unrelated Drive duplicates without consuming the 
 	await select('Sync this file with Drive');
 	expect(writes.get('note.md')).toBe('edited');
 	expect(messages.join(' ')).toMatch(/preview vault sync/i);
+	stop();
+});
+
+it('confirms 337 tracked notes without reading unchanged bodies', async () => {
+	const { select, stop, vault, driveIO, adapter, messages } = await trackedNotes();
+	const measure = async (command: string) => {
+		vault.readBinary.mockClear();
+		adapter.readBinary.mockClear();
+		driveIO.length = 0;
+		await select(command);
+		const reads = vault.readBinary.mock.calls.length + adapter.readBinary.mock.calls.filter(([p]) => p.endsWith('.md')).length;
+		return {
+			reads, requests: driveIO.length, sent: driveIO.reduce((n, io) => n + io.sent, 0),
+			received: driveIO.reduce((n, io) => n + io.received, 0),
+		};
+	};
+	const idle = await measure('sync-now');
+	const preview = await measure('preview-sync');
+	const confirm = await measure('Sync now');
+	expect({ idle, preview, confirm }).toEqual({
+		idle: { reads: 0, requests: 1, sent: 0, received: 41 },
+		preview: { reads: 0, requests: 2, sent: 0, received: 129 },
+		confirm: { reads: 0, requests: 3, sent: 0, received: 164 },
+	});
+	expect(messages.at(-1)).toMatch(/up to date/i);
+	stop();
+});
+
+it('rechecks same-stat edits with edit sync off and shows the same operations as a full rescan', async () => {
+	const { select, stop, load, settings, listeners, vault, messages, expand, adapter, uploads } = await trackedNotes(3);
+	stop();
+	settings.autoSync = false;
+	const unload = await load();
+	await select('full-rescan-sync');
+	await select('Sync now');
+	await select('preview-sync');
+	const path = '1.md';
+	const mtime = (await adapter.stat(path))!.mtime;
+	await adapter.writeBinary(path, new TextEncoder().encode('def').buffer, { mtime });
+	listeners.get('modify')!({ path });
+	vault.readBinary.mockClear();
+	messages.length = 0;
+	await select('Sync now');
+	expand();
+	expect(messages.join(' ')).toMatch(/Changes detected during review.*Update on Drive · 1.*1.md/);
+	expect(vault.readBinary.mock.calls.map(([f]) => f.path)).toEqual([path]);
+	expect(uploads).toEqual([]);
+	const effects = messages.slice(messages.indexOf('Update on Drive · 1'));
+	await select('Close preview');
+	messages.length = 0;
+	await select('full-rescan-sync');
+	expand();
+	expect(messages.slice(messages.indexOf('Update on Drive · 1'))).toEqual(effects);
+	await select('Close preview');
+	unload();
+});
+
+it('includes same-stat changes made while tracking was offline on the first review after reload', async () => {
+	const { stop, load, select, messages, adapter, vault } = await trackedNotes(2);
+	stop();
+	const mtime = (await adapter.stat('1.md'))!.mtime;
+	await adapter.writeBinary('1.md', new TextEncoder().encode('def').buffer, { mtime });
+	const unload = await load();
+	await select('sync-now');
+	expect(vault.readBinary).not.toHaveBeenCalled();
+	await select('preview-sync');
+	await select('Sync now');
+	expect(messages.join(' ')).toMatch(/Changes detected during review.*Update on Drive · 1/);
+	await select('Close preview');
+	unload();
+});
+
+it('rechecks the bound folder even when the preview had no transfers', async () => {
+	const { stop, select, drive, messages } = await trackedNotes(1);
+	await select('preview-sync');
+	drive.folderName = 'Other name';
+	await select('Sync now');
+	expect(messages.join(' ')).toMatch(/Changes detected during review.*Drive folder: Other name/);
+	await select('Close preview');
+	stop();
+});
+
+it('rejects an upload approval when only the Drive revision changed', async () => {
+	const { select, stop, adapter, tree, messages } = await trackedNotes(1);
+	await adapter.write('0.md', 'edited');
+	await select('preview-sync');
+	const file = { ...tree.items[0]!, version: '2' };
+	tree.items[0] = file;
+	tree.changes.push({ file, fileId: file.id });
+	await select('Sync now');
+	expect(messages.join(' ')).toMatch(/Changes detected during review.*Update on Drive · 1/);
+	await select('Close preview');
+	stop();
+});
+
+it('rechecks affected local content before approving a deletion even without a modify event', async () => {
+	const { select, stop, adapter, tree, messages, fileManager, vault } = await trackedNotes(3);
+	tree.changes.push({ fileId: 'id1', file: { ...tree.items[1]!, trashed: true } });
+	await select('preview-sync');
+	expect(messages).toContain('Trash on this device · 1 file, 0 folders');
+	const mtime = (await adapter.stat('1.md'))!.mtime;
+	await adapter.writeBinary('1.md', new TextEncoder().encode('def').buffer, { mtime });
+	await select('Sync now');
+	expect(messages.join(' ')).toMatch(/Changes detected during review/);
+	expect(fileManager.trashFile).not.toHaveBeenCalled();
+	expect(vault.readBinary.mock.calls.map(([f]) => f.path)).toEqual(['1.md']);
+	await select('Close preview');
+	stop();
+});
+
+it('includes edits beyond the tracking limit when the queue fills during review', async () => {
+	const { select, stop, paths, adapter, listeners, messages, expand } = await trackedNotes(514);
+	await select('preview-sync');
+	const mtime = (await adapter.stat('513.md'))!.mtime;
+	await adapter.writeBinary('513.md', new TextEncoder().encode('def').buffer, { mtime });
+	for (const path of paths) listeners.get('modify')!({ path });
+	await select('Sync now');
+	expand();
+	expect(messages.join(' ')).toMatch(/Changes detected during review.*Update on Drive · 1.*513.md/);
+	await select('Close preview');
 	stop();
 });
