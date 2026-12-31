@@ -1,8 +1,7 @@
 import type { Vault } from 'obsidian';
-import type { LocalSnapshot, RemoteSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
-import { ancestorDirsOf } from '../utils/path';
-import { conflictEffect, planConflictCopies, reserveRecoveryCopies } from './conflict-copies';
-export { conflictEffect } from './conflict-copies';
+import type { RemoteSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
+import { conflictEffect, planConflictCopies } from './conflict-copies';
+export { conflictEffect, reserveRecoveryCopies } from './conflict-copies';
 
 export function affectedItems(plan: SyncPlan) {
 	let count = plan.deletePreview.local.length + plan.deletePreview.remote.length;
@@ -57,32 +56,4 @@ export async function reserveCopies(
 ) {
 	plan.actions = await planConflictCopies(plan, vault, state, remote, reserved, pendingCopy);
 	plan.summary = summarize(plan.actions, plan.deletePreview);
-}
-
-export async function receiveOnly(
-	plan: SyncPlan, vault: Vault, date: Date, state: SyncState, local: LocalSnapshot,
-): Promise<SyncPlan> {
-	// 冲突和本地草稿没有共同基线，也要记住它们曾在本机存在。
-	const seen = new Set(state.receiptPaths);
-	const existed = (path: string) => seen.has(path) || !!state.base[path];
-	const missing = (path: string) => !existed(path) &&
-		!ancestorDirsOf(path).some(dir => existed(dir) && !local.folders[dir]);
-	const actions: SyncAction[] = [];
-	for (const action of plan.actions) {
-		switch (action.kind) {
-			case 'download':
-				if (!action.local && missing(action.path) && !state.recoveryCopies?.[action.remote.id]) actions.push(action);
-				break;
-			case 'localCreateFolder':
-				if (missing(action.path)) actions.push(action);
-				break;
-			case 'converge':
-			case 'convergeFolder':
-				actions.push(action);
-				break;
-		}
-	}
-	actions.push(...await reserveRecoveryCopies(plan, vault, date));
-	const deletePreview = { local: [], remote: [] };
-	return { actions, deletePreview, summary: summarize(actions, deletePreview, plan.actions.length - actions.length) };
 }
