@@ -38,12 +38,18 @@ export function savedCopies(result: SyncResult, settings: PluginSettings) {
 
 export function failureSummary(result: SyncResult, settings: PluginSettings) {
 	const failed = tr(`${result.errors.length} failed · ${paths(result.errors, settings)}. `, `${result.errors.length} 项失败 · ${paths(result.errors, settings)}。`);
+	const rescue = result.revisionRescueFailures?.length
+		? tr(
+			`Concurrent Drive edit could not be rescued for ${paths(result.revisionRescueFailures, settings)}. Check Drive version history before retrying. `,
+			`无法抢救 ${paths(result.revisionRescueFailures, settings)} 的云端并发编辑，重试前请检查云端版本历史。`,
+		)
+		: '';
 	const review = result.pendingMerge
 		? tr('Automatic sync paused. Select Sync now → Retry downloads.', '自动同步已暂停。请点击“立即同步”→“重试下载”。')
 		: tr('Check access and local storage, then select Preview sync before retrying.', '请检查权限和本地存储，重试前先预览同步。');
 	const config = result.configConflicts?.length ? tr('Configuration review needed for ', '需要检查的配置共 ') + result.configConflicts.length + tr(' items. ', ' 项。') : '';
 	const changes = result.uploads + result.downloads + result.moves + result.deletes + result.folderCreates;
-	return `${changes ? tr('Partial sync', '部分同步完成') : tr('Sync failed', '同步失败')} · ${receipt(result)} · ${failed}${savedCopies(result, settings)}${config}${review}`;
+	return `${changes ? tr('Partial sync', '部分同步完成') : tr('Sync failed', '同步失败')} · ${receipt(result)} · ${failed}${rescue}${savedCopies(result, settings)}${config}${review}`;
 }
 
 export function failureAdvice(error: unknown, expired: boolean, fileTool: boolean) {

@@ -2308,7 +2308,7 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	// Compacted v3 snapshot on 337-note fixture is < 50% of legacy v2 (~70,696 B)
 	expect(v3SnapshotBytes).toBeLessThan(35000);
 
-	// 1. Idle poll (337 notes): 0 state reads from memory cache; 0 state writes when cursor is unchanged
+	// 1. Idle poll (337 notes): O(1) short-circuit — 0 vault scans, 0 body reads, 0 state reads, 0 writes when cursor unchanged
 	expect(idleCursorAdvance).toMatchObject({
 		driveRequests: 1,
 		driveSent: 0,
@@ -2317,7 +2317,7 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 		stateReadBytes: 0,
 		stateWrites: 1,
 		bodyReads: 0,
-		vaultScans: 1,
+		vaultScans: 0,
 		requests: ['/drive/v3/changes'],
 	});
 	expect(idleCursorAdvance.stateWriteBytes).toBeLessThan(320);
@@ -2330,14 +2330,14 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 		stateWrites: 0,
 		stateWriteBytes: 0,
 		bodyReads: 0,
-		vaultScans: 1,
+		vaultScans: 0,
 		requests: ['/drive/v3/changes'],
 	});
 
-	// 2. Single edited note (337 notes): 4 Drive calls (0 /about after #36) + 0 state reads + tiny WAL append (< 300 B)
+	// 2. Single edited note (337 notes): 2 Drive calls (optimistic PATCH, 0 /about, 0 requireRoot, 0 pre-PATCH GET) + 0 state reads + tiny WAL append (< 300 B)
 	expect(singleEdit).toMatchObject({
-		driveRequests: 4,
-		driveReceived: 473,
+		driveRequests: 2,
+		driveReceived: 213,
 		stateReads: 0,
 		stateReadBytes: 0,
 		stateWrites: 1,
@@ -2345,34 +2345,28 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 		vaultScans: 1,
 		requests: [
 			'/drive/v3/changes',
-			'/drive/v3/files/folder',
-			'/drive/v3/files/id0',
 			'/upload/drive/v3/files/id0',
 		],
 	});
 	expect(singleEdit.driveSent).toBeGreaterThan(240);
 	expect(singleEdit.stateWriteBytes).toBeLessThan(300);
 
-	// 3. Folder rename (183 notes): 7 Drive calls (0 /about after #36) + 0 state reads + compact v3 snapshot (< 20 KB)
+	// 3. Folder rename (183 notes): 3 Drive calls (0 subtree listings, 1 PATCH rename) + 0 body reads + 0 state reads
 	expect(folderRename).toMatchObject({
-		driveRequests: 7,
+		driveRequests: 3,
 		driveSent: 21,
-		driveReceived: 63432,
 		stateReads: 0,
 		stateReadBytes: 0,
 		stateWrites: 1,
-		bodyReads: 183,
+		bodyReads: 0,
 		vaultScans: 1,
 		requests: [
 			'/drive/v3/changes',
 			'/drive/v3/files/folder',
-			'/drive/v3/files',
-			'/drive/v3/files/box',
-			'/drive/v3/files',
-			'/drive/v3/files/box',
 			'/drive/v3/files/box',
 		],
 	});
+	expect(folderRename.driveReceived).toBeLessThan(500);
 	expect(folderRename.stateWriteBytes).toBeLessThan(20000);
 
 	// 4. Single-file sync at depth 3: 2 Drive calls (1 changes refresh + 1 uploadUpdate) + 0 state reads + tiny WAL append (< 300 B)
@@ -2521,6 +2515,507 @@ it('reuses cached accountId and plugin-scoped count=1000 ID pool across syncs, a
 	expect(requests.filter(p => p === '/drive/v3/about')).toEqual(['/drive/v3/about']);
 	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual([]);
 	stop();
+});
+
+it('short-circuits idle polls in O(1) on 337 notes and resumes full planning on local edits, remote changes, or retry after error', async () => {
+	const fx = await trackedNotes(337);
+	fx.drive.allowUpload = true;
+	fx.settings.autoSync = false;
+	// First poll advances cursor initial -> next in O(1)
+	await vi.advanceTimersByTimeAsync(180000);
+
+	// Steady-state idle poll: 0 vault scans, 0 body reads, 0 state reads, 0 state writes, 1 Drive changes request
+	fx.requests.length = 0;
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	fx.vault.getAllLoadedFiles.mockClear();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect({
+		vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+		bodyReads: fx.bodyReads.length,
+		stateReads: fx.stateIO.reads,
+		stateWrites: fx.stateIO.writes,
+		requests: [...fx.requests],
+	}).toEqual({
+		vaultScans: 0,
+		bodyReads: 0,
+		stateReads: 0,
+		stateWrites: 0,
+		requests: ['/drive/v3/changes'],
+	});
+
+	// Local edit breaks out of O(1) short-circuit on next poll
+	await fx.adapter.write('0.md', 'poll-edit');
+	fx.listeners.get('modify')!({ path: '0.md' });
+	fx.vault.getAllLoadedFiles.mockClear();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(fx.vault.getAllLoadedFiles.mock.calls.length).toBe(1);
+	expect(fx.writes.get('0.md')).toBe('poll-edit');
+
+	// Remote change that fails to download must NOT allow next poll to short-circuit until retried cleanly
+	const remoteFile = {
+		...note,
+		id: 'remote-retry',
+		name: 'remote-retry.md',
+		parents: ['folder'],
+		md5Checksum: createHash('md5').update('remote-body').digest('hex'),
+		size: '11',
+	};
+	fx.tree.items.push(remoteFile);
+	fx.tree.media.set('remote-retry.md', 'remote-body');
+	fx.tree.changes.push({ fileId: remoteFile.id, file: remoteFile });
+	fx.tree.interrupt = remoteFile.id;
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(await fx.adapter.exists('remote-retry.md')).toBe(false);
+
+	// Clear interrupt; next poll MUST scan and retry downloading remote-retry.md even though remoteNodes already contains it
+	fx.tree.interrupt = '';
+	fx.vault.getAllLoadedFiles.mockClear();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(fx.vault.getAllLoadedFiles.mock.calls.length).toBe(1);
+	expect(await fx.adapter.read('remote-retry.md')).toBe('remote-body');
+
+	// Once clean again, subsequent idle poll returns to O(1) short-circuit
+	fx.tree.changes.length = 0;
+	fx.requests.length = 0;
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	fx.vault.getAllLoadedFiles.mockClear();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect({
+		vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+		bodyReads: fx.bodyReads.length,
+		stateReads: fx.stateIO.reads,
+		stateWrites: fx.stateIO.writes,
+		requests: [...fx.requests],
+	}).toEqual({
+		vaultScans: 0,
+		bodyReads: 0,
+		stateReads: 0,
+		stateWrites: 0,
+		requests: ['/drive/v3/changes'],
+	});
+	fx.stop();
+});
+
+it('suppresses plugin self-write events without reconcile body reads while preserving immediate user edits including same-stat edits', async () => {
+	const fx = await trackedNotes(3);
+	fx.drive.allowUpload = true;
+	fx.settings.pollIntervalMin = 0;
+
+	// Wire realistic Obsidian vault event emissions on plugin-initiated local writes
+	const origCreateBinary = fx.vault.createBinary.getMockImplementation()!;
+	fx.vault.createBinary.mockImplementation(async (p, data, opts) => {
+		const created = await origCreateBinary(p, data, opts);
+		fx.listeners.get('create')!(created);
+		return created;
+	});
+	const origModifyBinary = fx.vault.modifyBinary.getMockImplementation()!;
+	fx.vault.modifyBinary.mockImplementation(async (file, data, opts) => {
+		await origModifyBinary(file, data, opts);
+		fx.listeners.get('modify')!(fx.vault.getFileByPath(file.path)!);
+	});
+	const origCreateFolder = fx.vault.createFolder.getMockImplementation()!;
+	fx.vault.createFolder.mockImplementation(async p => {
+		const folder = await origCreateFolder(p);
+		fx.listeners.get('create')!(folder);
+		return folder;
+	});
+	const origTrash = fx.fileManager.trashFile.getMockImplementation()!;
+	fx.fileManager.trashFile.mockImplementation(async file => {
+		await origTrash(file);
+		fx.listeners.get('delete')!(file);
+	});
+	const origRename = fx.fileManager.renameFile.getMockImplementation()!;
+	fx.fileManager.renameFile.mockImplementation(async (file, to) => {
+		const old = file.path;
+		await origRename(file, to);
+		const moved = fx.vault.getAbstractFileByPath(to);
+		if (moved) fx.listeners.get('rename')!(moved, old);
+	});
+
+	// 1. Remote creates Sub/added.md, modifies 0.md, moves 1.md -> Moved/1.md, and trashes 2.md
+	const subDir = { id: 'subDir', name: 'Sub', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: '2026-02-01T00:00:00Z' };
+	const movedDir = { id: 'movedDir', name: 'Moved', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: '2026-02-01T00:00:00Z' };
+	const added = {
+		...note, id: 'added', name: 'added.md', parents: ['subDir'],
+		modifiedTime: '2026-02-01T00:00:00Z',
+		md5Checksum: createHash('md5').update('from-drive').digest('hex'),
+		size: '10', version: '1',
+	};
+	const updated0 = {
+		...fx.tree.items[0]!,
+		modifiedTime: '2026-02-01T00:00:00Z',
+		md5Checksum: createHash('md5').update('remote-new').digest('hex'),
+		size: '10', version: '2',
+	};
+	const moved1 = { ...fx.tree.items[1]!, parents: ['movedDir'], version: '2' };
+	const trashed2 = { ...fx.tree.items[2]!, trashed: true, version: '2' };
+	fx.tree.items[0] = updated0;
+	fx.tree.items[1] = moved1;
+	fx.tree.items[2] = trashed2;
+	fx.tree.items.push(subDir, movedDir, added);
+	fx.tree.media.set('added.md', 'from-drive');
+	fx.tree.media.set('0.md', 'remote-new');
+	fx.tree.changes.push(
+		{ fileId: subDir.id, file: subDir },
+		{ fileId: movedDir.id, file: movedDir },
+		{ fileId: added.id, file: added },
+		{ fileId: updated0.id, file: updated0 },
+		{ fileId: moved1.id, file: moved1 },
+		{ fileId: trashed2.id, file: trashed2 },
+	);
+
+	fx.bodyReads.length = 0;
+	await fx.select('sync-now');
+	fx.tree.changes.length = 0;
+
+	expect(await fx.adapter.read('Sub/added.md')).toBe('from-drive');
+	expect(await fx.adapter.read('0.md')).toBe('remote-new');
+	expect(await fx.adapter.exists('Moved/1.md')).toBe(true);
+	expect(await fx.adapter.exists('2.md')).toBe(false);
+
+	// Self-write suppression: 0 reconcile reads on newly created Sub/added.md, and only the 1 pre-write verify read on 0.md (not 2!)
+	expect(fx.bodyReads.filter(r => r.path === 'Sub/added.md')).toHaveLength(0);
+	expect(fx.bodyReads.filter(r => r.path === '0.md')).toHaveLength(1);
+	expect(fx.bodyReads.filter(r => r.path === 'Moved/1.md')).toHaveLength(0);
+
+	// No spurious auto-sync triggered by self-write events
+	const cursorsAfterDownload = fx.cursors.length;
+	await vi.advanceTimersByTimeAsync(20000);
+	expect(fx.cursors).toHaveLength(cursorsAfterDownload);
+
+	// 2. User immediately performs a SAME-STAT edit on Sub/added.md (same mtime, same 10-byte length!)
+	const addedStat = (await fx.adapter.stat('Sub/added.md'))!;
+	await fx.adapter.writeBinary('Sub/added.md', new TextEncoder().encode('user-edit!').buffer, { mtime: addedStat.mtime });
+	fx.listeners.get('modify')!({ path: 'Sub/added.md' });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fx.writes.get('added.md')).toBe('user-edit!');
+
+	// 3. User immediately edits 0.md with a different size/mtime right after a plugin write -> detected and uploaded
+	await fx.adapter.write('0.md', 'user-longer-edit');
+	fx.listeners.get('modify')!({ path: '0.md' });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fx.writes.get('0.md')).toBe('user-longer-edit');
+	fx.stop();
+});
+
+it('renames a 183-note 10-subfolder directory with 0 body reads, 0 subtree listings and 1 Drive rename while keeping folder-trash subtree checks', async () => {
+	const fx = host();
+	fx.settings.syncOnStartup = false;
+	fx.drive.allowUpload = true;
+	fx.folders.add('Box');
+	fx.tree.items.push({ id: 'box', name: 'Box', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime });
+	const subfolders: string[] = [];
+	for (let s = 0; s < 9; s++) {
+		const sub = 'sub' + s;
+		subfolders.push(sub);
+		fx.folders.add('Box/' + sub);
+		fx.tree.items.push({ id: 'dir-' + s, name: sub, parents: ['box'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime });
+	}
+	const notePaths: string[] = [];
+	for (let i = 0; i < 183; i++) {
+		const sub = subfolders[i % 9]!;
+		const name = i + '.md';
+		const path = `Box/${sub}/${name}`;
+		notePaths.push(path);
+		const content = 'note-' + i;
+		await fx.adapter.write(path, content);
+		fx.tree.items.push({
+			...note, name, id: 'r' + i, parents: ['dir-' + (i % 9)], size: String(content.length),
+			md5Checksum: createHash('md5').update(content).digest('hex'),
+		});
+	}
+	const stop = await fx.load();
+	await fx.select('sync-now');
+	await fx.select('Merge both sides');
+	await fx.select('Confirm merge');
+
+	// Rename Box -> RenamedBox locally and emit realistic Obsidian folder + child rename events
+	await fx.fileManager.renameFile(fx.vault.getFolderByPath('Box')!, 'RenamedBox');
+	fx.listeners.get('rename')!({ path: 'RenamedBox', children: [] }, 'Box');
+	for (const sub of subfolders) {
+		fx.listeners.get('rename')!({ path: 'RenamedBox/' + sub, children: [] }, 'Box/' + sub);
+	}
+	for (const oldPath of notePaths) {
+		fx.listeners.get('rename')!({ path: 'RenamedBox' + oldPath.slice(3) }, oldPath);
+	}
+
+	fx.bodyReads.length = 0;
+	fx.requests.length = 0;
+	fx.driveIO.length = 0;
+	fx.stateIO.reset();
+	await vi.advanceTimersByTimeAsync(12000);
+
+	expect(fx.bodyReads).toEqual([]);
+	expect(fx.requests.filter(r => r === '/drive/v3/files')).toEqual([]);
+	expect(fx.requests.filter(r => r === '/drive/v3/files/box')).toEqual(['/drive/v3/files/box']);
+	expect(fx.tree.items.find(i => i.id === 'box')?.name).toBe('RenamedBox');
+	expect(fx.tree.trash).toEqual([]);
+
+	// Subsequent idle poll confirms all 183 notes are tracked cleanly at their new paths in O(1)
+	await vi.advanceTimersByTimeAsync(180000); // cursor initial -> next
+	fx.bodyReads.length = 0;
+	fx.requests.length = 0;
+	fx.stateIO.reset();
+	fx.vault.getAllLoadedFiles.mockClear();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect({
+		vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+		bodyReads: fx.bodyReads.length,
+		stateReads: fx.stateIO.reads,
+		stateWrites: fx.stateIO.writes,
+		requests: [...fx.requests],
+	}).toEqual({
+		vaultScans: 0,
+		bodyReads: 0,
+		stateReads: 0,
+		stateWrites: 0,
+		requests: ['/drive/v3/changes'],
+	});
+
+	// Destructive folder deletion STILL verifies the full Drive subtree and blocks if another device added an unlisted child
+	for (const oldPath of notePaths) await fx.adapter.remove('RenamedBox' + oldPath.slice(3));
+	for (const sub of subfolders) fx.folders.delete('RenamedBox/' + sub);
+	fx.folders.delete('RenamedBox');
+	await fx.select('sync-now');
+	expect(fx.messages.join(' ')).toMatch(/Trash on Drive · 183 files, 10 folders/);
+	fx.tree.items.push({ ...note, id: 'late-child', name: 'late.md', parents: ['dir-0'] });
+	fx.requests.length = 0;
+	await fx.select('Sync now');
+	expect(fx.requests.filter(r => r === '/drive/v3/files').length).toBeGreaterThan(0);
+	expect(fx.tree.trash).toEqual([]);
+	expect(fx.messages.at(-1)).toMatch(/1 failed/);
+	stop();
+});
+
+it('confirms unchanged preview and single-edit preview on 337 notes without re-reading unchanged files or re-parsing state from disk', async () => {
+	const fx = await trackedNotes(337);
+	fx.drive.allowUpload = true;
+	fx.settings.autoSync = false;
+	fx.settings.pollIntervalMin = 0;
+
+	// Advance cursor once so steady-state cursor is 'next'
+	await fx.select('sync-now');
+
+	// 1. Unchanged preview -> confirm: 0 body reads, 0 state reads, 0 state writes
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	await fx.select('preview-sync');
+	expect(fx.bodyReads).toEqual([]);
+	expect(fx.stateIO.reads).toBe(0);
+
+	await vi.advanceTimersByTimeAsync(3000);
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	await fx.select('Sync now');
+	expect(fx.bodyReads).toEqual([]);
+	expect(fx.stateIO.reads).toBe(0);
+	expect(fx.stateIO.writes).toBe(0);
+
+	// 2. Single edited note preview -> confirm (336 unchanged notes untouched, 0 state disk reads)
+	await fx.adapter.write('0.md', 'preview-edited');
+	fx.listeners.get('modify')!({ path: '0.md' });
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	await fx.select('preview-sync');
+	expect(fx.bodyReads.map(r => r.path)).toEqual(['0.md']);
+	expect(fx.stateIO.reads).toBe(0);
+
+	await vi.advanceTimersByTimeAsync(3000);
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	await fx.select('Sync now');
+	expect(fx.bodyReads.every(r => r.path === '0.md')).toBe(true);
+	expect(fx.stateIO.reads).toBe(0);
+	expect(fx.writes.get('0.md')).toBe('preview-edited');
+	fx.stop();
+});
+
+it('handles optimistic PATCH fast path, benign async version drift, concurrent revision rescue, and unrecoverable failures (#42)', async () => {
+	// 1. Optimistic PATCH fast path (1-file edit = 2 Drive requests, 3-file batch edit = 4 Drive requests)
+	const fast = host();
+	fast.settings.syncOnStartup = false;
+	fast.drive.allowUpload = true;
+	for (let i = 0; i < 3; i++) {
+		await fast.adapter.write(`${i}.md`, 'abc');
+		fast.tree.items.push({ ...note, id: `f${i}`, name: `${i}.md`, version: '1', headRevisionId: `rev-f${i}-1` });
+	}
+	fast.drive.onPatch = (id, base, _content, uploaded) => ({
+		...uploaded,
+		version: String(Number(base.version ?? '1') + 1),
+		headRevisionId: `rev-${id}-2`,
+	});
+	const stopFast = await fast.load();
+	await fast.select('sync-now');
+	await fast.select('Merge both sides');
+	await fast.select('Confirm merge');
+
+	// Single existing-note edit: <= 2 Drive requests (/changes + PATCH)
+	fast.requests.length = 0;
+	fast.driveIO.length = 0;
+	await fast.adapter.write('0.md', 'one-edit');
+	fast.listeners.get('modify')!({ path: '0.md' });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fast.writes.get('0.md')).toBe('one-edit');
+	expect(fast.driveIO.length).toBe(2);
+	expect(fast.requests).toEqual(['/drive/v3/changes', '/upload/drive/v3/files/f0']);
+
+	// 3-file batch edit: 4 Drive requests (/changes + 3x PATCH), 0 pre-PATCH GETs, 0 requireRoot
+	fast.requests.length = 0;
+	fast.driveIO.length = 0;
+	for (let i = 0; i < 3; i++) {
+		await fast.adapter.write(`${i}.md`, `batch-${i}`);
+		fast.listeners.get('modify')!({ path: `${i}.md` });
+	}
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fast.driveIO.length).toBe(4);
+	expect(fast.requests[0]).toBe('/drive/v3/changes');
+	expect(fast.requests.slice(1).sort()).toEqual([
+		'/upload/drive/v3/files/f0',
+		'/upload/drive/v3/files/f1',
+		'/upload/drive/v3/files/f2',
+	]);
+	stopFast();
+
+	// 2. Quirk A + Quirk B: async Drive version jump (+2) with NO concurrent edit and backdated local mtime -> 0 false conflicts
+	const drift = host();
+	drift.settings.syncOnStartup = false;
+	drift.drive.allowUpload = true;
+	await drift.adapter.write('note.md', 'abc');
+	drift.tree.items.push({ ...note, id: 'n1', name: 'note.md', version: '1', headRevisionId: 'rev-1' });
+	const driftLocalHash = createHash('md5').update('local-v2').digest('hex');
+	drift.drive.onPatch = (_id, _base, _content, uploaded) => ({
+		...uploaded,
+		version: '3',
+		headRevisionId: 'rev-2',
+		modifiedTime: '2025-12-31T23:55:00Z',
+	});
+	drift.drive.revisions.set('n1', {
+		pages: [
+			{
+				revisions: [
+					{ id: 'rev-2', modifiedTime: '2025-12-31T23:55:00Z', md5Checksum: driftLocalHash, size: '8' },
+					{ id: 'rev-1', modifiedTime: note.modifiedTime, md5Checksum: note.md5Checksum, size: '3' },
+				],
+			},
+		],
+		media: new Map(),
+	});
+	const stopDrift = await drift.load();
+	await drift.select('sync-now');
+	await drift.select('Merge both sides');
+	await drift.select('Confirm merge');
+	drift.requests.length = 0;
+	await drift.adapter.write('note.md', 'local-v2');
+	await drift.select('sync-now');
+	expect(drift.requests).toEqual([
+		'/drive/v3/changes',
+		'/upload/drive/v3/files/n1',
+		'/drive/v3/files/n1/revisions',
+	]);
+	expect(drift.vault.getAllLoadedFiles().filter(f => 'stat' in f && !f.path.startsWith('.obsidian/')).map(f => f.path)).toEqual(['note.md']);
+	expect(drift.messages.at(-1)).toBe('Sync complete · 1 file uploaded');
+	stopDrift();
+
+	// 3. Real concurrent edit on version jump (+2) with Quirk B backdated order -> rescues exact concurrent revision locally & on Drive
+	const race = host();
+	race.settings.syncOnStartup = false;
+	race.drive.allowUpload = true;
+	await race.adapter.write('note.md', 'abc');
+	race.tree.items.push({ ...note, id: 'n1', name: 'note.md', version: '1', headRevisionId: 'rev-1' });
+	const raceLocalHash = createHash('md5').update('local-race').digest('hex');
+	const concurrentBody = 'concurrent-device-b';
+	const concurrentHash = createHash('md5').update(concurrentBody).digest('hex');
+	race.drive.onPatch = (_id, _base, _content, uploaded) => ({
+		...uploaded,
+		version: '3',
+		headRevisionId: 'rev-3',
+		modifiedTime: '2025-12-31T23:55:00Z',
+	});
+	race.drive.revisions.set('n1', {
+		pages: [
+			{
+				revisions: [
+					{ id: 'rev-3', modifiedTime: '2025-12-31T23:55:00Z', md5Checksum: raceLocalHash, size: '10' },
+					{ id: 'rev-1', modifiedTime: note.modifiedTime, md5Checksum: note.md5Checksum, size: '3' },
+					{ id: 'rev-2', modifiedTime: '2026-01-01T00:05:00Z', md5Checksum: concurrentHash, size: String(concurrentBody.length) },
+				],
+			},
+		],
+		media: new Map([['rev-2', concurrentBody]]),
+	});
+	const stopRace = await race.load();
+	await race.select('sync-now');
+	await race.select('Merge both sides');
+	await race.select('Confirm merge');
+	await race.adapter.write('note.md', 'local-race');
+	await race.select('sync-now');
+	const vaultFiles = race.vault.getAllLoadedFiles().filter(f => 'stat' in f && !f.path.startsWith('.obsidian/')).map(f => f.path);
+	const conflictCopy = vaultFiles.find(f => f !== 'note.md');
+	expect(conflictCopy).toMatch(/^note \(conflict .+\)\.md$/);
+	expect(await race.adapter.read('note.md')).toBe('local-race');
+	expect(await race.adapter.read(conflictCopy!)).toBe(concurrentBody);
+	expect(race.writes.get(conflictCopy!)).toBe(concurrentBody);
+	expect(race.messages.at(-1)).toContain('Saved 1 conflict copy');
+	stopRace();
+
+	// 4. Unrecoverable version-jump failure during automatic sync (EN + ZH) -> halts cursor, shows warning Notice, logs & saves failure summary
+	for (const lang of ['en', 'zh'] as const) {
+		const fail = host();
+		fail.getLanguage.mockReturnValue(lang);
+		fail.settings.syncOnStartup = false;
+		fail.drive.allowUpload = true;
+		await fail.adapter.write('note.md', 'abc');
+		fail.tree.items.push({ ...note, id: 'n1', name: 'note.md', version: '1', headRevisionId: 'rev-1' });
+		const failLocalHash = createHash('md5').update('local-fail').digest('hex');
+		fail.drive.onPatch = (_id, _base, _content, uploaded) => ({
+			...uploaded,
+			version: '3',
+			headRevisionId: 'rev-3',
+		});
+		fail.drive.revisions.set('n1', {
+			pages: [
+				{
+					revisions: [
+						{ id: 'rev-1', modifiedTime: note.modifiedTime, md5Checksum: note.md5Checksum, size: '3' },
+						{ id: 'rev-2', modifiedTime: '2026-01-01T00:05:00Z', md5Checksum: concurrentHash, size: String(concurrentBody.length) },
+						{ id: 'rev-3', modifiedTime: '2026-01-01T00:06:00Z', md5Checksum: failLocalHash, size: '10' },
+					],
+				},
+			],
+			media: new Map(),
+			failDownload: new Set(['rev-2']),
+		});
+		const stopFail = await fail.load();
+		await fail.select('sync-now');
+		await fail.select(lang === 'zh' ? '双向合并' : 'Merge both sides');
+		await fail.select(lang === 'zh' ? '确认合并' : 'Confirm merge');
+
+		fail.cursors.length = 0;
+		fail.messages.length = 0;
+		await fail.adapter.write('note.md', 'local-fail');
+		fail.listeners.get('modify')!({ path: 'note.md' });
+		await vi.advanceTimersByTimeAsync(12000);
+
+		// Cursor MUST NOT advance past 'initial'
+		expect(fail.cursors).toEqual(['initial']);
+		// Visible warning Notice emitted even on automatic sync
+		expect(fail.messages.join(' ')).toMatch(
+			lang === 'zh' ? /无法抢救 note\.md 的云端并发编辑.*版本历史/ : /Concurrent Drive edit could not be rescued for note\.md.*version history/,
+		);
+		// Sync log modal records the revisionRescue error with path
+		fail.messages.length = 0;
+		await fail.select('open-sync-log');
+		expect(fail.messages.join(' ')).toMatch(
+			lang === 'zh' ? /失败 · 抢救云端并发版本 · note\.md/ : /Failed · Rescue concurrent Drive revision · note\.md/,
+		);
+		await fail.select(lang === 'zh' ? '关闭' : 'Close');
+		// Next poll re-reads from the unadvanced 'initial' cursor
+		await vi.advanceTimersByTimeAsync(180000);
+		expect(fail.cursors).toEqual(['initial', 'initial']);
+		stopFail();
+	}
 });
 
 it('syncs a depth-3 note via incremental changes in 2 requests, isolated from unrelated duplicates, unreadable files, and pending remote changes', async () => {
