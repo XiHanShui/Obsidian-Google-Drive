@@ -1,10 +1,13 @@
-import type { SyncAction, SyncResult } from '../types';
+import { Platform } from 'obsidian';
+import { DRIVE_BATCH_MAX_SIZE } from '../drive/batch';
+import { sameRemote } from '../drive/client';
+import type { RemoteNode, SyncAction, SyncResult } from '../types';
 import { approvedSync, deletionApproval, type SyncExecutorOptions } from './approval';
 export type { SyncExecutorOptions } from './approval';
-import { mapBySize, mapConcurrent } from '../utils/async';
+import { createTransferAimd, mapBySize, mapConcurrent } from '../utils/async';
 import { baseNameOf, parentPathOf } from '../utils/path';
 import { renameDirectory } from './directory-moves';
-import { trashRemote } from './deletions';
+import { trashRemoteBatch } from './deletions';
 import { remoteFolders } from './folders';
 import { localFiles } from './local';
 import { prepareLocalWrites } from './receive-only';
@@ -77,7 +80,8 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const commit = await prepareLocalWrites(state, actions, store, check, result.errors);
 	const folderCreated = () => { result.folderCreates++; };
 	const local = localFiles(app, snapshot, check, folderCreated, commit);
-	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
+	const folders = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
+	const ensureRemote = folders.ensure;
 	const markdown = options.settings.autoMergeMarkdown ? store.markdown : undefined;
 	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget, markdown);
 	const byKind = <K extends SyncAction['kind']>(kind: K) =>
@@ -139,11 +143,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			};
 		});
 	}
-	await mapConcurrent(byKind('remoteCreateFolder'), 4, (act) =>
-		attempt(act, async () => {
-			await ensureRemote(act.path);
-		}),
-	);
+	const transferAimd = createTransferAimd(Boolean(Platform.isDesktopApp));
+	drive.setRateLimitHandler?.(() => transferAimd.onRateLimit());
+	try {
+	await folders.createByLevel(byKind('remoteCreateFolder'), attempt, options.pauseRequested);
 	for (const act of byKind('localMove')) {
 		await attempt(act, async () => {
 			const { fromPath, toPath, isConfig } = act;
@@ -162,29 +165,148 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			result.movedItems++;
 		});
 	}
-	await mapConcurrent(byKind('remoteMove'), 4, (act) =>
-		attempt(act, async () => {
-			const parent = await ensureRemote(parentPathOf(act.toPath));
-			const source = state.remoteNodes[act.fileId];
-			if (!source) throw new Error('Missing move source.');
-			await drive.requireUnchanged(source);
-			check();
-			const node = await drive.moveOrRename(act.fileId, {
-				name: baseNameOf(act.toPath),
-				addParentId: parent,
-				removeParentId: source.parentId,
-			});
-			rememberFile(state, act.toPath, node, act.local);
-			state.remoteNodes[node.id] = node;
-			delete state.base[act.fromPath];
-			result.moves++;
-			result.movedItems++;
-		}),
-	);
+	const remoteMoves = byKind('remoteMove');
+	if (remoteMoves.length >= 2 && typeof drive.batchMoveOrRename === 'function') {
+		const candidates: { act: (typeof remoteMoves)[number]; parent: string; source: RemoteNode }[] = [];
+		for (const act of remoteMoves) {
+			if (options.pauseRequested?.()) break;
+			try {
+				check();
+				const parent = await ensureRemote(parentPathOf(act.toPath));
+				const source = state.remoteNodes[act.fileId];
+				if (!source) throw new Error('Missing move source.');
+				candidates.push({ act, parent, source });
+			} catch (err) {
+				check();
+				await attempt(act, async () => {
+					throw err;
+				});
+			}
+		}
+		if (candidates.length && !options.pauseRequested?.()) {
+			const verified: typeof candidates = [];
+			if (candidates.length >= 2 && typeof drive.batchGetNodes === 'function') {
+				check();
+				let fetched: Awaited<ReturnType<typeof drive.batchGetNodes>> | undefined;
+				try {
+					fetched = await drive.batchGetNodes(candidates.map((c) => c.source.id));
+				} catch (err) {
+					check();
+					for (const c of candidates) {
+						await attempt(c.act, async () => {
+							throw err;
+						});
+					}
+				}
+				if (fetched) {
+					for (let i = 0; i < candidates.length; i++) {
+						const c = candidates[i]!;
+						const res = fetched[i];
+						if (!res?.ok || !res.node || !sameRemote(c.source, res.node)) {
+							await attempt(c.act, async () => {
+								throw res?.error ?? new Error('Drive item changed during sync: ' + c.source.name);
+							});
+							continue;
+						}
+						verified.push(c);
+					}
+				}
+			} else {
+				for (const c of candidates) {
+					if (options.pauseRequested?.()) break;
+					try {
+						check();
+						await drive.requireUnchanged(c.source);
+						verified.push(c);
+					} catch (err) {
+						check();
+						await attempt(c.act, async () => {
+							throw err;
+						});
+					}
+				}
+			}
+			for (let offset = 0; offset < verified.length; offset += DRIVE_BATCH_MAX_SIZE) {
+				if (options.pauseRequested?.()) break;
+				const chunk = verified.slice(offset, offset + DRIVE_BATCH_MAX_SIZE);
+				if (chunk.length === 1) {
+					const v = chunk[0]!;
+					await attempt(v.act, async () => {
+						check();
+						const node = await drive.moveOrRename(v.act.fileId, {
+							name: baseNameOf(v.act.toPath),
+							addParentId: v.parent,
+							removeParentId: v.source.parentId,
+						});
+						rememberFile(state, v.act.toPath, node, v.act.local);
+						state.remoteNodes[node.id] = node;
+						delete state.base[v.act.fromPath];
+						result.moves++;
+						result.movedItems++;
+					});
+					continue;
+				}
+				check();
+				let moved: Awaited<ReturnType<typeof drive.batchMoveOrRename>> | undefined;
+				try {
+					moved = await drive.batchMoveOrRename(
+						chunk.map((v) => ({
+							fileId: v.act.fileId,
+							name: baseNameOf(v.act.toPath),
+							addParentId: v.parent,
+							removeParentId: v.source.parentId,
+						})),
+					);
+				} catch (err) {
+					check();
+					for (const v of chunk) {
+						await attempt(v.act, async () => {
+							throw err;
+						});
+					}
+					continue;
+				}
+				for (let i = 0; i < chunk.length; i++) {
+					const v = chunk[i]!;
+					const res = moved[i];
+					await attempt(v.act, async () => {
+						if (!res?.ok || !res.node) {
+							throw res?.error ?? new Error('Drive move failed.');
+						}
+						rememberFile(state, v.act.toPath, res.node, v.act.local);
+						state.remoteNodes[res.node.id] = res.node;
+						delete state.base[v.act.fromPath];
+						result.moves++;
+						result.movedItems++;
+					});
+				}
+			}
+		}
+	} else {
+		await mapConcurrent(remoteMoves, 4, (act) =>
+			attempt(act, async () => {
+				const parent = await ensureRemote(parentPathOf(act.toPath));
+				const source = state.remoteNodes[act.fileId];
+				if (!source) throw new Error('Missing move source.');
+				await drive.requireUnchanged(source);
+				check();
+				const node = await drive.moveOrRename(act.fileId, {
+					name: baseNameOf(act.toPath),
+					addParentId: parent,
+					removeParentId: source.parentId,
+				});
+				rememberFile(state, act.toPath, node, act.local);
+				state.remoteNodes[node.id] = node;
+				delete state.base[act.fromPath];
+				result.moves++;
+				result.movedItems++;
+			}),
+		);
+	}
 	await mapBySize(
 		byKind('download'),
 		(a) => a.remote.size,
-		4,
+		transferAimd,
 		(act) =>
 			attempt(act, async () => {
 				await transfer.download(act);
@@ -205,7 +327,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	await mapBySize(
 		[...byKind('uploadCreate'), ...byKind('uploadUpdate')],
 		(a) => a.local.size,
-		4,
+		transferAimd,
 		(act) =>
 			attempt(act, async () => {
 				await transfer.upload(
@@ -237,12 +359,19 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			await requireRoot(drive, state.rootFolderId);
 			check();
 		}
-		await mapConcurrent(byKind('remoteTrash'), 4, (act) =>
-			attempt(act, async () => {
-				const removed = await trashRemote(drive, state, act, deletes.remote, adapter, check);
+		await trashRemoteBatch(
+			byKind('remoteTrash'),
+			drive,
+			state,
+			deletes.remote,
+			adapter,
+			check,
+			attempt,
+			(removed) => {
 				result.deletes += removed.items;
 				result.folderRemovals += removed.folders;
-			}),
+			},
+			options.pauseRequested,
 		);
 		for (const act of [...byKind('localTrash'), ...byKind('localRemoveEmptyDir')]) {
 			if (result.errors.length) break;
@@ -253,6 +382,9 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				return;
 			});
 		}
+	}
+	} finally {
+		drive.setRateLimitHandler?.(undefined);
 	}
 
 	check();

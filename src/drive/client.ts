@@ -1,4 +1,10 @@
 import { requestUrl, type RequestUrlResponse } from 'obsidian';
+import {
+	buildBatchRequestBody,
+	DRIVE_BATCH_MAX_SIZE,
+	parseBatchResponse,
+	type BatchRequestItem,
+} from './batch';
 import { sendChunks } from './resumable';
 import type { RemoteNode } from '../types';
 import { mapConcurrent, sleep } from '../utils/async';
@@ -57,6 +63,14 @@ export function buildMultipartRelatedBody(
 	return combined.buffer;
 }
 
+function isRateLimitResponse(status: number, body: string): boolean {
+	if (status === 429) return true;
+	return (
+		status === 403 &&
+		/rateLimitExceeded|userRateLimitExceeded|sharingRateLimitExceeded/i.test(body)
+	);
+}
+
 function isRetryableResponse(status: number, body: string): boolean {
 	if (status === 429 || status === 500 || status === 502 || status === 503 || status === 504) {
 		return true;
@@ -70,12 +84,77 @@ function isRetryableResponse(status: number, body: string): boolean {
 	return false;
 }
 
+function readHeader(headers: Record<string, string> | undefined, name: string): string | undefined {
+	if (!headers) return undefined;
+	const target = name.toLowerCase();
+	for (const key of Object.keys(headers)) {
+		if (key.toLowerCase() === target) return headers[key];
+	}
+	return undefined;
+}
+
+function filterReachableNodes(
+	rootFolderId: string,
+	files: readonly DriveApiFile[],
+): Record<string, RemoteNode> {
+	const childrenByParent = new Map<string, RemoteNode[]>();
+	for (const file of files) {
+		const node = toRemoteNode(file);
+		if (node.trashed || node.id === rootFolderId) continue;
+		const group = childrenByParent.get(node.parentId);
+		if (group) group.push(node);
+		else childrenByParent.set(node.parentId, [node]);
+	}
+	const result: Record<string, RemoteNode> = {};
+	const queue = [rootFolderId];
+	for (let i = 0; i < queue.length; i++) {
+		const parentId = queue[i]!;
+		const children = childrenByParent.get(parentId);
+		if (!children) continue;
+		for (const node of children) {
+			if (result[node.id]) continue;
+			result[node.id] = node;
+			if (node.type === 'folder') queue.push(node.id);
+		}
+	}
+	return result;
+}
+
 export interface DriveRevision {
 	id: string;
 	modifiedTime: string;
 	md5Checksum?: string;
 	size?: string;
 	keepForever?: boolean;
+}
+
+export interface BatchSubRequest {
+	method: 'GET' | 'POST' | 'PATCH' | 'DELETE';
+	path: string;
+	body?: unknown;
+	createId?: string;
+}
+
+export interface BatchSubResult<T = unknown> {
+	ok: boolean;
+	status: number;
+	json?: T;
+	text: string;
+	headers: Record<string, string>;
+	error?: DriveApiError;
+}
+
+export interface BatchNodeResult {
+	ok: boolean;
+	status: number;
+	node?: RemoteNode;
+	error?: Error;
+}
+
+export interface BatchTrashResult {
+	ok: boolean;
+	status: number;
+	error?: Error;
 }
 
 export class DriveIdPool {
@@ -133,11 +212,17 @@ export class DriveIdPool {
 }
 
 export class GoogleDriveClient {
+	private onRateLimit?: () => void;
+
 	constructor(
 		private readonly auth: GoogleAuthManager,
 		private readonly signal?: AbortSignal,
 		private readonly idPool = new DriveIdPool(),
 	) {}
+
+	setRateLimitHandler(handler?: () => void): void {
+		this.onRateLimit = handler;
+	}
 
 	private async nextId(): Promise<string> {
 		this.signal?.throwIfAborted();
@@ -236,16 +321,18 @@ export class GoogleDriveClient {
 				continue;
 			}
 
+			if (isRateLimitResponse(response.status, response.text ?? '')) {
+				this.onRateLimit?.();
+			}
+
 			if (
 				attempt < MAX_RETRIES &&
 				((method !== 'PUT' && method !== 'PATCH') ||
 					response.status === 429 ||
 					response.status === 403) &&
-				isRetryableResponse(response.status, response.text)
+				isRetryableResponse(response.status, response.text ?? '')
 			) {
-				const retryAfterSec = Number(
-					response.headers['retry-after'] ?? response.headers['Retry-After'] ?? 0,
-				);
+				const retryAfterSec = Number(readHeader(response.headers, 'retry-after') ?? 0);
 				const backoffMs =
 					retryAfterSec > 0 ? retryAfterSec * 1000 : 500 * Math.pow(2, attempt) + Math.random() * 300;
 				await sleep(backoffMs);
@@ -314,30 +401,42 @@ export class GoogleDriveClient {
 		}
 	}
 
+	private async listFilesPage(
+		query: string,
+		pageSize = 1000,
+		pageToken?: string,
+	): Promise<{ files: DriveApiFile[]; nextPageToken?: string }> {
+		const params = new URLSearchParams({
+			q: query,
+			fields: `nextPageToken,incompleteSearch,files(${FILE_FIELDS})`,
+			pageSize: String(pageSize),
+			spaces: 'drive',
+		});
+		if (pageToken) params.set('pageToken', pageToken);
+
+		const resp = await this.request('GET', `drive/v3/files?${params.toString()}`);
+		const payload = resp.json as {
+			files?: DriveApiFile[];
+			incompleteSearch?: boolean;
+			nextPageToken?: string;
+		};
+		if (payload.incompleteSearch) throw new Error('Incomplete Drive listing. Sync stopped.');
+		return {
+			files: payload.files ?? [],
+			nextPageToken: payload.nextPageToken,
+		};
+	}
+
 	private async listFilesByQuery(query: string, pageSize = 1000): Promise<DriveApiFile[]> {
 		const files: DriveApiFile[] = [];
 		let pageToken: string | undefined;
 
 		do {
-			const params = new URLSearchParams({
-				q: query,
-				fields: `nextPageToken,incompleteSearch,files(${FILE_FIELDS})`,
-				pageSize: String(pageSize),
-				spaces: 'drive',
-			});
-			if (pageToken) params.set('pageToken', pageToken);
-
-			const resp = await this.request('GET', `drive/v3/files?${params.toString()}`);
-			const payload = resp.json as {
-				files?: DriveApiFile[];
-				incompleteSearch?: boolean;
-				nextPageToken?: string;
-			};
-			if (payload.incompleteSearch) throw new Error('Incomplete Drive listing. Sync stopped.');
-			if (payload.files) {
-				files.push(...payload.files);
+			const page = await this.listFilesPage(query, pageSize, pageToken);
+			if (page.files.length) {
+				files.push(...page.files);
 			}
-			pageToken = payload.nextPageToken;
+			pageToken = page.nextPageToken;
 		} while (pageToken);
 
 		return files;
@@ -350,9 +449,37 @@ export class GoogleDriveClient {
 	}
 
 	/**
-	 * 从 rootFolderId 出发按层批量列举整个子树（仅拉取当前 Vault，绝不扫描 Drive 中无关文件）。
+	 * 列举 rootFolderId 下的完整子树。
+	 * 在 drive.file 作用域（flatScope=true）下优先用单次全局分页查询并在内存中过滤可达节点；
+	 * 若存在后续分页且首页超过半数节点不在当前库内（多库共享应用），立即退回按层父目录批量 BFS。
 	 */
-	async listSubtree(rootFolderId: string): Promise<Record<string, RemoteNode>> {
+	async listSubtree(
+		rootFolderId: string,
+		options?: { flatScope?: boolean },
+	): Promise<Record<string, RemoteNode>> {
+		if (options?.flatScope) {
+			const firstPage = await this.listFilesPage('trashed=false', 1000);
+			if (!firstPage.nextPageToken) {
+				return filterReachableNodes(rootFolderId, firstPage.files);
+			}
+			const nonRootCount = firstPage.files.reduce(
+				(count, file) => count + (file.id !== rootFolderId && !file.trashed ? 1 : 0),
+				0,
+			);
+			const reachableCount = Object.keys(filterReachableNodes(rootFolderId, firstPage.files)).length;
+			const outsideCount = nonRootCount - reachableCount;
+			if (nonRootCount === 0 || outsideCount <= nonRootCount / 2) {
+				const allFiles = [...firstPage.files];
+				let pageToken: string | undefined = firstPage.nextPageToken;
+				while (pageToken) {
+					const page = await this.listFilesPage('trashed=false', 1000, pageToken);
+					if (page.files.length) allFiles.push(...page.files);
+					pageToken = page.nextPageToken;
+				}
+				return filterReachableNodes(rootFolderId, allFiles);
+			}
+		}
+
 		const nodes: Record<string, RemoteNode> = {};
 		let frontier: string[] = [rootFolderId];
 		const visitedFolders = new Set<string>([rootFolderId]);
@@ -614,5 +741,232 @@ export class GoogleDriveClient {
 	async downloadFile(fileId: string): Promise<ArrayBuffer> {
 		const resp = await this.request('GET', `drive/v3/files/${fileId}?alt=media`);
 		return resp.arrayBuffer;
+	}
+
+	/**
+	 * 通过 POST /batch/drive/v3 执行零依赖批量元数据请求（自动按 50 条分片），
+	 * 独立解析每个子响应，仅重试可重试子项且绝不重复执行已成功项。
+	 */
+	async batch(requests: readonly BatchSubRequest[]): Promise<BatchSubResult[]> {
+		if (requests.length === 0) return [];
+		const allResults: BatchSubResult[] = [];
+		for (let offset = 0; offset < requests.length; offset += DRIVE_BATCH_MAX_SIZE) {
+			const chunk = requests.slice(offset, offset + DRIVE_BATCH_MAX_SIZE);
+			const chunkResults = await this.executeBatchChunk(chunk);
+			allResults.push(...chunkResults);
+		}
+		return allResults;
+	}
+
+	private async executeBatchChunk(chunk: readonly BatchSubRequest[]): Promise<BatchSubResult[]> {
+		const results = new Array<BatchSubResult>(chunk.length);
+		let pending = chunk.map((_, idx) => idx);
+		let didForceRefresh = false;
+
+		for (let attempt = 0; attempt <= MAX_RETRIES && pending.length > 0; attempt++) {
+			this.signal?.throwIfAborted();
+			const boundary = `gdrive_batch_${Date.now()}_${Math.random().toString(36).slice(2)}`;
+			const items: BatchRequestItem[] = pending.map((idx) => {
+				const req = chunk[idx]!;
+				return {
+					contentId: `item-${idx}`,
+					method: req.method,
+					path: req.path,
+					body: req.body,
+				};
+			});
+			const body = buildBatchRequestBody(items, boundary);
+			const resp = await this.request('POST', 'batch/drive/v3', {
+				contentType: `multipart/mixed; boundary=${boundary}`,
+				body,
+			});
+
+			const parsed = parseBatchResponse(resp.headers, resp.text ?? '');
+			const nextPending: number[] = [];
+			let sawRateLimit = false;
+			let needsAuthRefresh = false;
+			let maxRetryAfterSec = 0;
+
+			for (const idx of pending) {
+				const req = chunk[idx]!;
+				const part = parsed.get(`item-${idx}`);
+				const status = part?.status ?? 503;
+				const text = part?.text ?? 'Missing Drive batch sub-response.';
+				const headers = part?.headers ?? {};
+
+				if (status >= 200 && status < 300) {
+					results[idx] = { ok: true, status, json: part?.json, text, headers };
+					continue;
+				}
+
+				if (status === 409 && req.createId && attempt > 0) {
+					const recovered = await this.request(
+						'GET',
+						`drive/v3/files/${req.createId}?fields=${FILE_FIELDS}`,
+					);
+					results[idx] = {
+						ok: true,
+						status: recovered.status,
+						json: recovered.json,
+						text: recovered.text ?? '',
+						headers: recovered.headers ?? {},
+					};
+					continue;
+				}
+
+				if (status === 401 && !didForceRefresh) {
+					needsAuthRefresh = true;
+					nextPending.push(idx);
+					continue;
+				}
+
+				const rateLimited = isRateLimitResponse(status, text);
+				if (rateLimited) {
+					sawRateLimit = true;
+					const retryAfter = Number(readHeader(headers, 'retry-after') ?? 0);
+					if (retryAfter > maxRetryAfterSec) maxRetryAfterSec = retryAfter;
+				}
+
+				if (attempt < MAX_RETRIES && isRetryableResponse(status, text)) {
+					nextPending.push(idx);
+					continue;
+				}
+
+				const endpoint = req.path.split('?')[0] ?? 'Drive';
+				results[idx] = {
+					ok: false,
+					status,
+					json: part?.json,
+					text,
+					headers,
+					error: new DriveApiError(
+						`Google Drive API ${req.method} ${endpoint} failed (${status}): ${text}`,
+						status,
+						text,
+					),
+				};
+			}
+
+			if (sawRateLimit) {
+				this.onRateLimit?.();
+			}
+
+			if (!nextPending.length) break;
+
+			if (needsAuthRefresh) {
+				didForceRefresh = true;
+				await this.auth.getAccessToken(true);
+			} else {
+				const backoffMs =
+					maxRetryAfterSec > 0
+						? maxRetryAfterSec * 1000
+						: 500 * Math.pow(2, attempt) + Math.random() * 300;
+				await sleep(backoffMs);
+			}
+			pending = nextPending;
+		}
+
+		return results;
+	}
+
+	async batchGetNodes(fileIds: readonly string[]): Promise<BatchNodeResult[]> {
+		if (fileIds.length === 0) return [];
+		const responses = await this.batch(
+			fileIds.map((fileId) => ({
+				method: 'GET' as const,
+				path: `/drive/v3/files/${fileId}?fields=${FILE_FIELDS}`,
+			})),
+		);
+		return responses.map((res) =>
+			res.ok && res.json
+				? { ok: true, status: res.status, node: toRemoteNode(res.json as DriveApiFile) }
+				: { ok: false, status: res.status, error: res.error ?? new Error('Drive node fetch failed.') },
+		);
+	}
+
+	async batchCreateFolders(
+		items: readonly { name: string; parentId: string }[],
+	): Promise<BatchNodeResult[]> {
+		if (items.length === 0) return [];
+		const requests: BatchSubRequest[] = [];
+		for (const item of items) {
+			const id = await this.nextId();
+			requests.push({
+				method: 'POST',
+				path: `/drive/v3/files?fields=${encodeURIComponent(FILE_FIELDS)}`,
+				createId: id,
+				body: {
+					id,
+					name: item.name,
+					mimeType: DRIVE_FOLDER_MIME,
+					parents: [item.parentId],
+				},
+			});
+		}
+		const responses = await this.batch(requests);
+		return responses.map((res) =>
+			res.ok && res.json
+				? { ok: true, status: res.status, node: toRemoteNode(res.json as DriveApiFile) }
+				: { ok: false, status: res.status, error: res.error ?? new Error('Drive folder creation failed.') },
+		);
+	}
+
+	async batchMoveOrRename(
+		items: readonly {
+			fileId: string;
+			name?: string;
+			addParentId?: string;
+			removeParentId?: string;
+		}[],
+	): Promise<BatchNodeResult[]> {
+		if (items.length === 0) return [];
+		const requests: BatchSubRequest[] = items.map((item) => {
+			const params = new URLSearchParams({ fields: FILE_FIELDS });
+			if (item.addParentId && item.addParentId !== item.removeParentId) {
+				params.set('addParents', item.addParentId);
+				if (item.removeParentId) {
+					params.set('removeParents', item.removeParentId);
+				}
+			}
+			const bodyObj: Record<string, unknown> = {};
+			if (item.name !== undefined) bodyObj.name = item.name;
+			return {
+				method: 'PATCH',
+				path: `/drive/v3/files/${item.fileId}?${params.toString()}`,
+				body: bodyObj,
+			};
+		});
+		const responses = await this.batch(requests);
+		return responses.map((res) =>
+			res.ok && res.json
+				? { ok: true, status: res.status, node: toRemoteNode(res.json as DriveApiFile) }
+				: { ok: false, status: res.status, error: res.error ?? new Error('Drive move failed.') },
+		);
+	}
+
+	async batchTrashFiles(fileIds: readonly string[]): Promise<BatchTrashResult[]> {
+		if (fileIds.length === 0) return [];
+		const responses = await this.batch(
+			fileIds.map((fileId) => ({
+				method: 'PATCH' as const,
+				path: `/drive/v3/files/${fileId}?fields=id,trashed`,
+				body: { trashed: true },
+			})),
+		);
+		return responses.map((res, idx) => {
+			const fileId = fileIds[idx];
+			if (!res.ok) {
+				return { ok: false, status: res.status, error: res.error ?? new Error('Drive trash failed.') };
+			}
+			const result = res.json as DriveApiFile | undefined;
+			if (!result || result.id !== fileId || !result.trashed) {
+				return {
+					ok: false,
+					status: res.status,
+					error: new Error('Drive did not confirm moving the item to trash.'),
+				};
+			}
+			return { ok: true, status: res.status };
+		});
 	}
 }

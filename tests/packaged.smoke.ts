@@ -1009,14 +1009,14 @@ it('keeps the automatic pause when expiry meets receive-only mode, without reque
 });
 
 it('finishes only in-flight operations on automatic pause, saving progress for a reviewed resume', async () => {
-	const { select, stop, listeners, messages, tree, load, cursors } = await removedFiles(7);
+	const { select, stop, listeners, messages, tree, load, cursors } = await removedFiles(55, false, 0);
 	let finish!: () => void;
 	tree.wait = new Promise<void>(resolve => { finish = resolve; });
 	listeners.get('focus')!();
 	await vi.advanceTimersByTimeAsync(0);
 	const started = tree.trash.slice();
 	expect(started.length).toBeGreaterThan(0);
-	expect(started.length).toBeLessThan(7);
+	expect(started.length).toBeLessThan(55);
 	listeners.get('click')!();
 	await select('Pause until resumed manually');
 	finish();
@@ -1028,9 +1028,9 @@ it('finishes only in-flight operations on automatic pause, saving progress for a
 	listeners.get('click')!();
 	await select('Review and resume');
 	expect(cursors).toEqual(['initial', 'initial']);
-	expect(messages.join(' ')).toContain((7 - started.length) + ' deletions');
+	expect(messages.join(' ')).toContain((55 - started.length) + ' deletions');
 	await select('Sync and resume');
-	expect(tree.trash).toEqual(['id0', 'id1', 'id2', 'id3', 'id4', 'id5', 'id6']);
+	expect(tree.trash).toEqual(Array.from({ length: 55 }, (_, i) => 'id' + i));
 	unload();
 });
 
@@ -2496,4 +2496,272 @@ it('reuses cached accountId and plugin-scoped count=1000 ID pool across syncs, a
 	expect(requests.filter(p => p === '/drive/v3/about')).toEqual(['/drive/v3/about']);
 	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual([]);
 	stop();
+});
+
+it('lists a 337-item depth-3 vault in 1 files.list call under drive.file and falls back to BFS when >50% is outside root (#43)', async () => {
+	// 1. Single-page drive.file cold list: 30 folders across depth 1..3 + 307 notes = 337 items + 20 foreign items
+	const fx = host();
+	fx.settings.syncOnStartup = false;
+	fx.settings.oauthScope = 'drive.file';
+	const listingQueries: string[] = [];
+	fx.drive.onRequest = async ({ method, pathname, searchParams }) => {
+		if (method === 'GET' && pathname === '/drive/v3/files') {
+			listingQueries.push(searchParams.get('q') ?? '');
+		}
+		return undefined;
+	};
+	for (let i = 0; i < 10; i++) {
+		fx.tree.items.push(
+			{ id: `d1-${i}`, name: `d1-${i}`, parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+			{ id: `d2-${i}`, name: `d2-${i}`, parents: [`d1-${i}`], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+			{ id: `d3-${i}`, name: `d3-${i}`, parents: [`d2-${i}`], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+		);
+	}
+	for (let i = 0; i < 307; i++) {
+		const bucket = i % 10;
+		const parent = i % 3 === 0 ? `d3-${bucket}` : i % 3 === 1 ? `d2-${bucket}` : `d1-${bucket}`;
+		fx.tree.items.push({ ...note, id: `f-${i}`, name: `n-${i}.md`, parents: [parent] });
+	}
+	fx.tree.items.push({ id: 'other-root', name: 'OtherVault', parents: ['my-drive'], mimeType: 'application/vnd.google-apps.folder' });
+	for (let i = 0; i < 19; i++) {
+		fx.tree.items.push({ ...note, id: `other-${i}`, name: `foreign-${i}.md`, parents: ['other-root'] });
+	}
+
+	const stop = await fx.load();
+	await fx.select('preview-sync');
+	const subtreeQueries = listingQueries.filter(q => !q.includes('appProperties') && !q.includes("'root' in parents"));
+	expect(subtreeQueries).toEqual(['trashed=false']);
+	expect(fx.messages.join(' ')).toContain('337');
+	await fx.select('Cancel');
+	stop();
+
+	// 2. Multi-page multi-vault: >50% of page 1 lies outside root -> aborts flat pagination and falls back to BFS
+	const multi = host();
+	multi.settings.syncOnStartup = false;
+	multi.settings.oauthScope = 'drive.file';
+	multi.drive.flatPageSize = 20;
+	const multiQueries: string[] = [];
+	multi.drive.onRequest = async ({ method, pathname, searchParams }) => {
+		if (method === 'GET' && pathname === '/drive/v3/files') {
+			multiQueries.push(searchParams.get('q') ?? '');
+		}
+		return undefined;
+	};
+	// First 16 items on page 1 belong to other-root (80% outside > 50%), followed by 4 vault items + 5 more on page 2
+	multi.tree.items.push({ id: 'other-root', name: 'OtherVault', parents: ['my-drive'], mimeType: 'application/vnd.google-apps.folder' });
+	for (let i = 0; i < 15; i++) {
+		multi.tree.items.push({ ...note, id: `x-${i}`, name: `x-${i}.md`, parents: ['other-root'] });
+	}
+	multi.tree.items.push(
+		{ id: 'v-dir1', name: 'Dir1', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+		{ id: 'v-dir2', name: 'Dir2', parents: ['v-dir1'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+		{ ...note, id: 'v-1', name: 'v1.md', parents: ['folder'] },
+		{ ...note, id: 'v-2', name: 'v2.md', parents: ['v-dir1'] },
+		{ ...note, id: 'v-3', name: 'v3.md', parents: ['v-dir2'] },
+	);
+
+	const stopMulti = await multi.load();
+	await multi.select('preview-sync');
+	const multiSubtree = multiQueries.filter(q => !q.includes('appProperties') && !q.includes("'root' in parents"));
+	// Page 1 was trashed=false (aborted before page 2), followed by BFS rounds for folder -> v-dir1 -> v-dir2
+	expect(multiSubtree[0]).toBe('trashed=false');
+	expect(multiSubtree.filter(q => q === 'trashed=false')).toHaveLength(1);
+	expect(multiSubtree.some(q => q.includes("'folder' in parents"))).toBe(true);
+	expect(multiSubtree.some(q => q.includes("'v-dir1' in parents"))).toBe(true);
+	expect(multi.messages.join(' ')).toContain('5');
+	await multi.select('Cancel');
+	stopMulti();
+});
+
+it('scales AIMD concurrency >4 for 319 small files, halves on 429 burst, bounds mobile, and keeps >=5 MB serial (#43)', async () => {
+	// 1. Desktop: 319 small files + 1 large 5.5 MB file
+	const files: Record<string, string> = {};
+	for (let i = 0; i < 319; i++) files[`s-${i}.md`] = `small-note-${i}`;
+	const fx = host(files);
+	fx.settings.syncOnStartup = false;
+	fx.drive.allowUpload = true;
+	fx.drive.empty = true;
+	const bigPayload = new Uint8Array(5.5 * 1024 * 1024).fill(65).buffer;
+	await fx.adapter.writeBinary('big.bin', bigPayload);
+
+	let activeUploads = 0;
+	let peakDesktop = 0;
+	let peakBeforeBurst = 0;
+	let postBurstMinActive = Infinity;
+	let postBurstObserved = false;
+	let peakDuringLarge = 0;
+	let burstRemaining = 1;
+	let burstFired = false;
+	let burstDoneCount = 0;
+	let activeSmallAtLarge = 0;
+
+	fx.drive.onRequest = async ({ method, pathname }) => {
+		if (method === 'POST' && pathname === '/upload/drive/v3/files') {
+			activeUploads++;
+			peakDesktop = Math.max(peakDesktop, activeUploads);
+			if (!burstFired) peakBeforeBurst = Math.max(peakBeforeBurst, activeUploads);
+			// Simulate async network latency so concurrent slots overlap
+			await Promise.resolve();
+			if (!burstFired && activeUploads >= 9) {
+				burstFired = true;
+			}
+			if (burstFired && burstRemaining > 0) {
+				burstRemaining--;
+				activeUploads--;
+				return { status: 429, headers: { 'Retry-After': '1' }, text: 'Too Many Requests' };
+			}
+			if (burstFired && burstRemaining === 0) {
+				burstDoneCount++;
+				if (burstDoneCount >= 5 && burstDoneCount <= 10) {
+					postBurstMinActive = Math.min(postBurstMinActive, activeUploads);
+					postBurstObserved = true;
+				}
+			}
+			queueMicrotask(() => { activeUploads--; });
+		}
+		if (method === 'PUT' && pathname.startsWith('/upload/session/')) {
+			activeSmallAtLarge += activeUploads;
+			peakDuringLarge = Math.max(peakDuringLarge, activeUploads + 1);
+		}
+		return undefined;
+	};
+
+	const stop = await fx.load();
+	await fx.select('sync-now');
+	await fx.select('Merge both sides');
+	const confirm = fx.select('Confirm merge');
+	await vi.advanceTimersByTimeAsync(2000);
+	await confirm;
+
+	expect(peakDesktop).toBeGreaterThan(4);
+	expect(peakDesktop).toBeLessThanOrEqual(16);
+	expect(burstFired).toBe(true);
+	expect(postBurstObserved).toBe(true);
+	expect(postBurstMinActive).toBeLessThanOrEqual(Math.max(2, Math.floor(peakBeforeBurst / 2)));
+	expect(activeSmallAtLarge).toBe(0);
+	expect(peakDuringLarge).toBe(1);
+	// All 319 small files + 1 big.bin uploaded with zero lost items and never via batch
+	expect(fx.writes.size).toBe(320);
+	expect(fx.writes.get('big.bin')).toBe(`<binary:${bigPayload.byteLength}>`);
+	expect(fx.requests.filter(r => r === '/batch/drive/v3')).toEqual([]);
+	stop();
+
+	// 2. Mobile: bounded to <= 8
+	const mobFiles: Record<string, string> = {};
+	for (let i = 0; i < 40; i++) mobFiles[`m-${i}.md`] = `mobile-note-${i}`;
+	const mob = host(mobFiles);
+	mob.platform.isDesktopApp = false;
+	mob.settings.syncOnStartup = false;
+	mob.drive.allowUpload = true;
+	mob.drive.empty = true;
+	let mobActive = 0;
+	let mobPeak = 0;
+	mob.drive.onRequest = async ({ method, pathname }) => {
+		if (method === 'POST' && pathname === '/upload/drive/v3/files') {
+			mobActive++;
+			mobPeak = Math.max(mobPeak, mobActive);
+			await Promise.resolve();
+			queueMicrotask(() => { mobActive--; });
+		}
+		return undefined;
+	};
+	const stopMob = await mob.load();
+	await mob.select('sync-now');
+	await mob.select('Merge both sides');
+	await mob.select('Confirm merge');
+	expect(mobPeak).toBeGreaterThanOrEqual(4);
+	expect(mobPeak).toBeLessThanOrEqual(8);
+	expect(mob.writes.size).toBe(40);
+	stopMob();
+});
+
+it('batches 30 folder creates and 20 moves into single /batch/drive/v3 calls and retries only 429 in mixed partial batches (#43)', async () => {
+	// 1. Create 30 top-level folders in 1 POST /batch/drive/v3 request
+	const folderFx = host();
+	folderFx.settings.syncOnStartup = false;
+	folderFx.drive.empty = true;
+	for (let i = 0; i < 30; i++) {
+		folderFx.folders.add(`dir-${String(i).padStart(2, '0')}`);
+	}
+	const stopFolder = await folderFx.load();
+	await folderFx.select('sync-now');
+	await folderFx.select('Merge both sides');
+	folderFx.requests.length = 0;
+	folderFx.drive.batchRequests.length = 0;
+	await folderFx.select('Confirm merge');
+
+	expect(folderFx.requests.filter(r => r === '/batch/drive/v3')).toHaveLength(1);
+	expect(folderFx.drive.batchRequests).toHaveLength(1);
+	expect(folderFx.drive.batchRequests[0]?.count).toBe(30);
+	expect(folderFx.drive.created).toHaveLength(30);
+	stopFolder();
+
+	// 2. Move 20 files in 1 PATCH batch request (and 1 GET unchanged batch)
+	const moveFx = host();
+	moveFx.settings.syncOnStartup = false;
+	for (let i = 0; i < 20; i++) {
+		const content = `move-unique-${i}`;
+		const name = `old-${i}.md`;
+		await moveFx.adapter.write(name, content);
+		moveFx.tree.items.push({
+			...note,
+			id: `mv-${i}`,
+			name,
+			parents: ['folder'],
+			size: String(content.length),
+			md5Checksum: createHash('md5').update(content).digest('hex'),
+		});
+	}
+	const stopMove = await moveFx.load();
+	await moveFx.select('sync-now');
+	await moveFx.select('Merge both sides');
+	await moveFx.select('Confirm merge');
+	for (let i = 0; i < 20; i++) {
+		await moveFx.adapter.rename(`old-${i}.md`, `new-${i}.md`);
+	}
+	moveFx.requests.length = 0;
+	moveFx.drive.batchRequests.length = 0;
+	await moveFx.select('sync-now');
+
+	const patchBatches = moveFx.drive.batchRequests.filter(b => b.methods.every(m => m === 'PATCH'));
+	expect(patchBatches).toHaveLength(1);
+	expect(patchBatches[0]?.count).toBe(20);
+	expect(moveFx.tree.items.filter(item => item.name.startsWith('new-'))).toHaveLength(20);
+	stopMove();
+
+	// 3. Partial batch failure (200 + 429 + 404): retries ONLY 429 without duplicating 200 and reports 404
+	const partialFx = await removedFiles(3, false, 0);
+	let sawTrashBatch = false;
+	partialFx.drive.onBatchPart = ({ method, contentId }) => {
+		if (method !== 'PATCH') return undefined;
+		if (!sawTrashBatch) {
+			if (contentId === 'item-1') {
+				return { status: 429, headers: { 'Retry-After': '1' }, body: { error: { code: 429, message: 'Rate limit' } } };
+			}
+			if (contentId === 'item-2') {
+				return { status: 404, body: { error: { code: 404, message: 'Not found' } } };
+			}
+		}
+		return undefined;
+	};
+	const origOnBatch = partialFx.drive.onBatchPart;
+	partialFx.drive.onBatchPart = (part) => {
+		const res = origOnBatch(part);
+		if (part.method === 'PATCH' && part.contentId === 'item-2') sawTrashBatch = true;
+		return res;
+	};
+
+	partialFx.drive.batchRequests.length = 0;
+	const syncPromise = partialFx.select('sync-now');
+	await vi.advanceTimersByTimeAsync(2000);
+	await syncPromise;
+
+	const trashBatches = partialFx.drive.batchRequests.filter(b => b.methods.every(m => m === 'PATCH'));
+	expect(trashBatches).toHaveLength(2);
+	expect(trashBatches[0]?.contentIds).toEqual(['item-0', 'item-1', 'item-2']);
+	expect(trashBatches[1]?.contentIds).toEqual(['item-1']);
+	// item-0 trashed once, item-1 trashed on retry, item-2 permanently failed (404)
+	expect(partialFx.tree.trash).toEqual(['id0', 'id1']);
+	expect(partialFx.messages.at(-1)).toMatch(/1 failed/);
+	partialFx.stop();
 });
