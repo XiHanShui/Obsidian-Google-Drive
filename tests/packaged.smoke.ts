@@ -2193,8 +2193,12 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 		fx.vault.getAllLoadedFiles.mockClear();
 	};
 
-	// 1. Idle poll on 337-note vault
+	// 1. Idle poll on 337-note vault (first poll advances cursor initial->next; second steady-state poll is unchanged)
 	const idleFx = await trackedNotes(337);
+	const v3SnapshotBytes = new TextEncoder().encode(await idleFx.adapter.read(statePath)).byteLength;
+	reset(idleFx);
+	await vi.advanceTimersByTimeAsync(180000);
+	const idleCursorAdvance = sample(idleFx);
 	reset(idleFx);
 	await vi.advanceTimersByTimeAsync(180000);
 	const idle = sample(idleFx);
@@ -2279,26 +2283,41 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	expect(conflictFx.writes.get('note.md')).toBe('mine');
 	conflictStop();
 
-	// Baseline observations locked before #36-#46 optimizations:
-	// 1. Idle poll (337 notes): re-reads ~70 KB full state, rewrites cursor, scans vault
-	expect(idle).toMatchObject({
+	// Compacted v3 snapshot on 337-note fixture is < 50% of legacy v2 (~70,696 B)
+	expect(v3SnapshotBytes).toBeLessThan(35000);
+
+	// 1. Idle poll (337 notes): 0 state reads from memory cache; 0 state writes when cursor is unchanged
+	expect(idleCursorAdvance).toMatchObject({
 		driveRequests: 1,
 		driveSent: 0,
 		driveReceived: 41,
-		stateReads: 1,
+		stateReads: 0,
+		stateReadBytes: 0,
 		stateWrites: 1,
 		bodyReads: 0,
 		vaultScans: 1,
 		requests: ['/drive/v3/changes'],
 	});
-	expect(idle.stateReadBytes).toBeGreaterThan(70000);
-	expect(idle.stateWriteBytes).toBeGreaterThan(280);
+	expect(idleCursorAdvance.stateWriteBytes).toBeLessThan(320);
+	expect(idle).toMatchObject({
+		driveRequests: 1,
+		driveSent: 0,
+		driveReceived: 41,
+		stateReads: 0,
+		stateReadBytes: 0,
+		stateWrites: 0,
+		stateWriteBytes: 0,
+		bodyReads: 0,
+		vaultScans: 1,
+		requests: ['/drive/v3/changes'],
+	});
 
-	// 2. Single edited note (337 notes): 4 Drive calls (0 /about after #36) + full ~70 KB state rewrite + 2 body reads
+	// 2. Single edited note (337 notes): 4 Drive calls (0 /about after #36) + 0 state reads + tiny WAL append (< 300 B)
 	expect(singleEdit).toMatchObject({
 		driveRequests: 4,
 		driveReceived: 473,
-		stateReads: 1,
+		stateReads: 0,
+		stateReadBytes: 0,
 		stateWrites: 1,
 		bodyReads: 2,
 		vaultScans: 1,
@@ -2310,15 +2329,15 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 		],
 	});
 	expect(singleEdit.driveSent).toBeGreaterThan(240);
-	expect(singleEdit.stateReadBytes).toBeGreaterThan(70000);
-	expect(singleEdit.stateWriteBytes).toBeGreaterThan(70000);
+	expect(singleEdit.stateWriteBytes).toBeLessThan(300);
 
-	// 3. Folder rename (183 notes): 7 Drive calls (0 /about after #36, 2x subtree list = 63 KB) + 183 body reads
+	// 3. Folder rename (183 notes): 7 Drive calls (0 /about after #36) + 0 state reads + compact v3 snapshot (< 20 KB)
 	expect(folderRename).toMatchObject({
 		driveRequests: 7,
 		driveSent: 21,
 		driveReceived: 63432,
-		stateReads: 1,
+		stateReads: 0,
+		stateReadBytes: 0,
 		stateWrites: 1,
 		bodyReads: 183,
 		vaultScans: 1,
@@ -2332,23 +2351,22 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 			'/drive/v3/files/box',
 		],
 	});
-	expect(folderRename.stateReadBytes).toBeGreaterThan(38000);
-	expect(folderRename.stateWriteBytes).toBeGreaterThan(39000);
+	expect(folderRename.stateWriteBytes).toBeLessThan(20000);
 
-	// 4. Single-file sync at depth 3: 19 Drive calls (0 /about after #36; 2x ancestor walk + per-node GETs)
+	// 4. Single-file sync at depth 3: 19 Drive calls (0 /about after #36) + 0 state reads + tiny WAL append (< 300 B)
 	expect(singleFile).toMatchObject({
 		driveRequests: 19,
 		driveReceived: 2312,
-		stateReads: 2,
+		stateReads: 0,
+		stateReadBytes: 0,
 		stateWrites: 1,
 		bodyReads: 2,
 		vaultScans: 0,
 	});
 	expect(singleFile.driveSent).toBeGreaterThan(240);
-	expect(singleFile.stateReadBytes).toBeGreaterThan(2100);
-	expect(singleFile.stateWriteBytes).toBeGreaterThan(1050);
+	expect(singleFile.stateWriteBytes).toBeLessThan(300);
 
-	// 5. Two-way conflict on 1 synced file: 11 Drive calls (1x initial /about, 0 per-write /about after #36)
+	// 5. Two-way conflict on 1 synced file (cold start from legacy v2 fixture): 11 Drive calls (0 per-write /about after #36), reads v2 + cursor, writes v3 + WAL
 	expect(twoWayConflict).toMatchObject({
 		driveRequests: 11,
 		stateReads: 2,
@@ -2373,7 +2391,41 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	expect(twoWayConflict.driveSent).toBeGreaterThan(580);
 	expect(twoWayConflict.driveReceived).toBeGreaterThan(1800);
 	expect(twoWayConflict.stateReadBytes).toBeGreaterThan(490);
-	expect(twoWayConflict.stateWriteBytes).toBeGreaterThan(1950);
+	expect(twoWayConflict.stateWriteBytes).toBeLessThan(1300);
+});
+
+it('recovers from a truncated WAL tail and interrupted compaction on restart in the packaged plugin', async () => {
+	const walPath = statePath.replace('local-state.json', 'local-state.wal');
+	const fx = await trackedNotes(5);
+	fx.drive.allowUpload = true;
+
+	// Commit 1 -> creates WAL record 1
+	await fx.adapter.write('0.md', 'edit-1');
+	fx.listeners.get('modify')!({ path: '0.md' });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fx.writes.get('0.md')).toBe('edit-1');
+	expect(await fx.adapter.exists(walPath)).toBe(true);
+	const walAfterFirst = await fx.adapter.read(walPath);
+
+	// Append a truncated trailing line simulating crash mid-write AND simulate interrupted rename (.previous only)
+	await fx.adapter.write(walPath, walAfterFirst + 'deadbeef\t{"r":"broken","q":2');
+	await fx.adapter.rename(statePath, statePath + '.previous');
+	fx.stop();
+
+	// Reload packaged plugin: must recover commit 1 cleanly without re-uploading 0.md
+	fx.uploads.length = 0;
+	const stop2 = await fx.load();
+	await fx.select('sync-now');
+	expect(fx.uploads).toEqual([]);
+
+	// Next edit compacts cleanly, restoring local-state.json and removing torn WAL
+	await fx.adapter.write('1.md', 'edit-2');
+	await fx.select('sync-now');
+	expect(fx.writes.get('1.md')).toBe('edit-2');
+	expect(await fx.adapter.exists(statePath)).toBe(true);
+	expect(await fx.adapter.exists(walPath)).toBe(false);
+	expect((JSON.parse(await fx.adapter.read(statePath)) as { version: number }).version).toBe(3);
+	stop2();
 });
 
 it('reuses cached accountId and plugin-scoped count=1000 ID pool across syncs, and clears both on credential change', async () => {

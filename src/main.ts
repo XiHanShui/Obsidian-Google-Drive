@@ -127,6 +127,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.setup?.close();
 		this.lifetime.abort();
 		this.scheduler?.stop();
+		this.store?.clearCache();
 		this.store?.markdown.clear();
 	}
 
