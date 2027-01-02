@@ -59,8 +59,11 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		state.lastSyncAt = Date.now();
 		state.changesPageToken = checkpoint.token;
 		check();
-		if (checkpoint.dirty || !state.revision) await store.save(state, check);
-		else await store.saveCursor(state);
+		if (checkpoint.dirty || !state.revision) {
+			await store.commit(state, check, { compact: Boolean(options.forceFullScan || prepared.initial || state.pendingMerge) });
+		} else {
+			await store.saveCursor(state, check);
+		}
 		if (!signal?.aborted) await options.onCommitted?.(state.base);
 		return finish('ok');
 	}
@@ -265,8 +268,9 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		state.changesPageToken = checkpoint.token;
 		state.lastSyncAt = Date.now();
 	}
+	const compact = Boolean(options.forceFullScan || prepared.initial || state.pendingMerge);
 	try {
-		await store.save(state, check);
+		await store.commit(state, check, { compact });
 	} catch {
 		check();
 		// 索引替换未完成。只补存已完成的动作，保留旧游标供下次重放。
