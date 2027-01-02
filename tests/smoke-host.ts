@@ -22,7 +22,7 @@ function host(files: Record<string, string> = {}) {
 	vi.useFakeTimers();
 	const { app, adapter, folders } = createInMemoryEnv(files, []);
 	const commands = new Map<string, () => void>();
-	const listeners = new Map<string, (event?: { path: string }) => void>();
+	const listeners = new Map<string, (event?: { path: string; children?: unknown[] }, old?: string) => void>();
 	const buttons = new Map<string, () => void>();
 	let settingsTab: import('../src/ui/settings-tab').GDriveSettingTab;
 	const commandNames = new Map<string, string>();
@@ -34,6 +34,79 @@ function host(files: Record<string, string> = {}) {
 	const unexpected: string[] = [];
 	const requests: string[] = [];
 	const driveIO: { method: string; sent: number; received: number }[] = [];
+	const bodyReads: { path: string; bytes: number }[] = [];
+	const stateIO = {
+		reads: 0,
+		readBytes: 0,
+		writes: 0,
+		writeBytes: 0,
+		entries: [] as { op: 'read' | 'write' | 'append'; path: string; bytes: number }[],
+		reset() {
+			this.reads = 0;
+			this.readBytes = 0;
+			this.writes = 0;
+			this.writeBytes = 0;
+			this.entries.length = 0;
+		},
+	};
+	const readImpl = adapter.read.getMockImplementation()!;
+	adapter.read.mockImplementation(async (p: string) => {
+		const data = await readImpl(p);
+		if (p.startsWith(dir)) {
+			const bytes = Buffer.byteLength(data);
+			stateIO.reads++;
+			stateIO.readBytes += bytes;
+			stateIO.entries.push({ op: 'read', path: p, bytes });
+		}
+		return data;
+	});
+	const readBinaryImpl = adapter.readBinary.getMockImplementation()!;
+	adapter.readBinary.mockImplementation(async (p: string) => {
+		const data = await readBinaryImpl(p);
+		if (p.startsWith(dir)) {
+			stateIO.reads++;
+			stateIO.readBytes += data.byteLength;
+			stateIO.entries.push({ op: 'read', path: p, bytes: data.byteLength });
+		} else {
+			bodyReads.push({ path: p, bytes: data.byteLength });
+		}
+		return data;
+	});
+	const writeImpl = adapter.write.getMockImplementation()!;
+	adapter.write.mockImplementation(async (p: string, data: string) => {
+		await writeImpl(p, data);
+		if (p.startsWith(dir)) {
+			const bytes = Buffer.byteLength(data);
+			stateIO.writes++;
+			stateIO.writeBytes += bytes;
+			stateIO.entries.push({ op: 'write', path: p, bytes });
+		}
+	});
+	const appendImpl = adapter.append.getMockImplementation()!;
+	adapter.append.mockImplementation(async (p: string, data: string) => {
+		await appendImpl(p, data);
+		if (p.startsWith(dir)) {
+			const bytes = Buffer.byteLength(data);
+			stateIO.writes++;
+			stateIO.writeBytes += bytes;
+			stateIO.entries.push({ op: 'append', path: p, bytes });
+		}
+	});
+	const writeBinaryImpl = adapter.writeBinary.getMockImplementation()!;
+	adapter.writeBinary.mockImplementation(async (p: string, data: ArrayBuffer, opts?: { mtime?: number }) => {
+		await writeBinaryImpl(p, data, opts);
+		if (p.startsWith(dir)) {
+			stateIO.writes++;
+			stateIO.writeBytes += data.byteLength;
+			stateIO.entries.push({ op: 'write', path: p, bytes: data.byteLength });
+		}
+	});
+	const vaultReadBinaryImpl = app.vault.readBinary.getMockImplementation()!;
+	app.vault.readBinary.mockImplementation(async (file: TFile) => {
+		const data = await vaultReadBinaryImpl(file);
+		bodyReads.push({ path: file.path, bytes: data.byteLength });
+		return data;
+	});
 	const details: Element[] = [];
 	const writes = new Map<string, string>();
 	let uploadedCopy: DriveApiFile | undefined;
@@ -177,7 +250,7 @@ function host(files: Record<string, string> = {}) {
 			const { pathname, searchParams } = new URL(url);
 			requests.push(searchParams.get('alt') === 'media' ? pathname + '?alt=media' : pathname);
 			const io = { method, sent: typeof body === 'string' ? Buffer.byteLength(body) : body?.byteLength ?? 0, received: 0 };
-			if (pathname.includes('/drive/v3/')) driveIO.push(io);
+			if (pathname.includes('/drive/v3')) driveIO.push(io);
 			const ok = (json: object) => {
 				io.received = Buffer.byteLength(JSON.stringify(json));
 				return { status: 200, json };
@@ -209,12 +282,21 @@ function host(files: Record<string, string> = {}) {
 					return media(tree.media.get(item.name) ?? (item.id === 'second' ? 'def' : 'abc'));
 				}
 				if (item && method === 'GET') return ok(item);
-				if (item && method === 'PATCH' && body === '{"trashed":true}') {
-					if (item.id === tree.deny) return { status: 404, text: 'File not found' };
-					tree.trash.push(item.id);
-					if (tree.wait) await tree.wait;
-					item.trashed = true;
-					return ok(item);
+				if (item && method === 'PATCH' && typeof body === 'string') {
+					const patch = JSON.parse(body) as { trashed?: boolean; name?: string };
+					if (patch.trashed) {
+						if (item.id === tree.deny) return { status: 404, text: 'File not found' };
+						tree.trash.push(item.id);
+						if (tree.wait) await tree.wait;
+						item.trashed = true;
+						return ok(item);
+					}
+					if (patch.name !== undefined || searchParams.has('addParents')) {
+						if (patch.name !== undefined) item.name = patch.name;
+						const addParent = searchParams.get('addParents');
+						if (addParent) item.parents = [addParent];
+						return ok(item);
+					}
 				}
 			}
 			if (method === 'GET') {
@@ -257,8 +339,10 @@ function host(files: Record<string, string> = {}) {
 						return ok({ changes: tree.changes, newStartPageToken: 'next' });
 				}
 			}
-			if (drive.allowUpload && ((method === 'POST' && pathname === '/upload/drive/v3/files') ||
-				(method === 'PATCH' && pathname === '/upload/drive/v3/files/note'))) {
+			const uploadTarget = method === 'PATCH' && pathname.startsWith('/upload/drive/v3/files/')
+				? (pathname === '/upload/drive/v3/files/note' ? remote : tree.items.find(f => pathname === '/upload/drive/v3/files/' + f.id))
+				: undefined;
+			if (drive.allowUpload && ((method === 'POST' && pathname === '/upload/drive/v3/files') || uploadTarget)) {
 				const parts = new TextDecoder().decode(body as ArrayBuffer).split('\r\n\r\n');
 				const metadata = JSON.parse(parts[1]!.split('\r\n')[0]!) as { name?: string; id?: string };
 				const content = parts[2]!.split('\r\n--')[0]!;
@@ -266,10 +350,12 @@ function host(files: Record<string, string> = {}) {
 				if (tree.wait) await tree.wait;
 				if (drive.failUpdate && method === 'PATCH') return { status: 403, text: 'Bearer fixture raw response' };
 				if (drive.failUpload) return { status: 403, text: 'Insufficient permissions' };
-				const name = metadata.name ?? remote.name;
+				const base = uploadTarget ?? remote;
+				const name = metadata.name ?? base.name;
 				writes.set(name, content);
-				const uploaded = { ...remote, id: metadata.id ?? remote.id, name, size: String(content.length),
+				const uploaded = { ...base, id: metadata.id ?? base.id, name, size: String(content.length),
 					md5Checksum: createHash('md5').update(content).digest('hex') };
+				if (uploadTarget && uploadTarget !== remote) Object.assign(uploadTarget, uploaded);
 				if (metadata.id === 'copy') {
 					uploadedCopy = uploaded;
 					if (tree.items.length) tree.items.push(uploaded);
@@ -354,7 +440,7 @@ function host(files: Record<string, string> = {}) {
 		await flush();
 		return [...buttons.keys()];
 	}
-	return { requireApiVersion: obsidian.requireApiVersion, getLanguage, saveData, buttons, platform: obsidian.Platform, overview, progress, active, driveIO, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	return { requireApiVersion: obsidian.requireApiVersion, getLanguage, saveData, buttons, platform: obsidian.Platform, overview, progress, active, driveIO, stateIO, bodyReads, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 export { host, statePath, cursorPath, note };

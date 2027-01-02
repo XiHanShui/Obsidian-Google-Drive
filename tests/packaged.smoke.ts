@@ -2111,3 +2111,255 @@ it('shows a Chinese conflict preview with safe cancellation and a localized heal
 	expect(writes.size).toBe(0);
 	stop();
 });
+
+it('tracks observable state-adapter I/O and local body reads without altering sync behavior', async () => {
+	const { load, select, adapter, drive, stateIO, bodyReads } = upgrade(true);
+	drive.allowUpload = true;
+	const stop = await load();
+	expect(stateIO.reads).toBeGreaterThan(0);
+	expect(stateIO.readBytes).toBeGreaterThan(0);
+	expect(stateIO.writes).toBeGreaterThan(0);
+	expect(stateIO.writeBytes).toBeGreaterThan(0);
+	stateIO.reset();
+	bodyReads.length = 0;
+	// Non-plugin vault writes must not be counted in stateIO
+	await adapter.write('note.md', 'edited');
+	expect(stateIO.writes).toBe(0);
+	expect(stateIO.writeBytes).toBe(0);
+	await select('sync-now');
+	expect(stateIO.writes).toBeGreaterThan(0);
+	expect(stateIO.writeBytes).toBeGreaterThan(0);
+	expect(bodyReads.length).toBeGreaterThan(0);
+	expect(bodyReads.every(r => r.path === 'note.md')).toBe(true);
+	stop();
+
+	// Also verify append tracking via receive-only receipt log
+	const receive = host();
+	const unload = await receive.load();
+	receive.stateIO.reset();
+	await receive.select('sync-now');
+	await receive.select('Receive only');
+	await receive.select('Confirm downloads');
+	expect(receive.stateIO.entries.some(e => e.op === 'append')).toBe(true);
+	expect(receive.stateIO.writeBytes).toBeGreaterThan(0);
+	unload();
+});
+
+it('records baseline performance budgets for idle poll, 1-file edit, folder rename, single-file sync and two-way conflict', async () => {
+	type BudgetSample = {
+		driveRequests: number;
+		driveSent: number;
+		driveReceived: number;
+		stateReads: number;
+		stateReadBytes: number;
+		stateWrites: number;
+		stateWriteBytes: number;
+		bodyReads: number;
+		vaultScans: number;
+		requests: string[];
+	};
+	const sample = (fx: ReturnType<typeof host>): BudgetSample => ({
+		driveRequests: fx.driveIO.length,
+		driveSent: fx.driveIO.reduce((s, io) => s + io.sent, 0),
+		driveReceived: fx.driveIO.reduce((s, io) => s + io.received, 0),
+		stateReads: fx.stateIO.reads,
+		stateReadBytes: fx.stateIO.readBytes,
+		stateWrites: fx.stateIO.writes,
+		stateWriteBytes: fx.stateIO.writeBytes,
+		bodyReads: fx.bodyReads.length,
+		vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+		requests: [...fx.requests],
+	});
+	const reset = (fx: ReturnType<typeof host>) => {
+		fx.driveIO.length = 0;
+		fx.requests.length = 0;
+		fx.stateIO.reset();
+		fx.bodyReads.length = 0;
+		fx.vault.getAllLoadedFiles.mockClear();
+	};
+
+	// 1. Idle poll on 337-note vault
+	const idleFx = await trackedNotes(337);
+	reset(idleFx);
+	await vi.advanceTimersByTimeAsync(180000);
+	const idle = sample(idleFx);
+	idleFx.stop();
+
+	// 2. Single edited note sync on 337-note vault
+	const editFx = await trackedNotes(337);
+	editFx.drive.allowUpload = true;
+	await editFx.adapter.write('0.md', 'edited');
+	editFx.listeners.get('modify')!({ path: '0.md' });
+	reset(editFx);
+	await vi.advanceTimersByTimeAsync(12000);
+	const singleEdit = sample(editFx);
+	expect(editFx.writes.get('0.md')).toBe('edited');
+	editFx.stop();
+
+	// 3. Folder rename (183 distinct notes in Box/ -> RenamedBox/)
+	const renameFx = host();
+	renameFx.settings.syncOnStartup = false;
+	renameFx.folders.add('Box');
+	renameFx.tree.items.push({ id: 'box', name: 'Box', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime });
+	for (let i = 0; i < 183; i++) {
+		const name = i + '.md';
+		const content = 'note-' + i;
+		await renameFx.adapter.write('Box/' + name, content);
+		renameFx.tree.items.push({
+			...note, name, id: 'r' + i, parents: ['box'], size: String(content.length),
+			md5Checksum: createHash('md5').update(content).digest('hex'),
+		});
+	}
+	const renameStop = await renameFx.load();
+	await renameFx.select('sync-now');
+	await renameFx.select('Merge both sides');
+	await renameFx.select('Confirm merge');
+	await renameFx.fileManager.renameFile(renameFx.vault.getFolderByPath('Box')!, 'RenamedBox');
+	renameFx.listeners.get('rename')!({ path: 'RenamedBox', children: [] }, 'Box');
+	reset(renameFx);
+	await vi.advanceTimersByTimeAsync(12000);
+	const folderRename = sample(renameFx);
+	expect(renameFx.tree.items.find(i => i.id === 'box')?.name).toBe('RenamedBox');
+	renameStop();
+
+	// 4. Single-file sync at depth 3 (a/b/c/note.md)
+	const deepFx = host();
+	deepFx.settings.syncOnStartup = false;
+	deepFx.drive.allowUpload = true;
+	deepFx.folders.add('a');
+	deepFx.folders.add('a/b');
+	deepFx.folders.add('a/b/c');
+	await deepFx.adapter.write('a/b/c/note.md', 'abc');
+	deepFx.tree.items.push(
+		{ id: 'dirA', name: 'a', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' },
+		{ id: 'dirB', name: 'b', parents: ['dirA'], mimeType: 'application/vnd.google-apps.folder' },
+		{ id: 'dirC', name: 'c', parents: ['dirB'], mimeType: 'application/vnd.google-apps.folder' },
+		{ ...note, id: 'deep', name: 'note.md', parents: ['dirC'], version: '1' },
+	);
+	const deepStop = await deepFx.load();
+	await deepFx.select('sync-now');
+	await deepFx.select('Merge both sides');
+	await deepFx.select('Confirm merge');
+	await deepFx.adapter.write('a/b/c/note.md', 'edited');
+	reset(deepFx);
+	await deepFx.panel('a/b/c/note.md');
+	await deepFx.select('Sync this file with Drive');
+	const singleFile = sample(deepFx);
+	expect(deepFx.writes.get('note.md')).toBe('edited');
+	deepStop();
+
+	// 5. Two-way conflict on 1 synced file
+	const conflictFx = upgrade(true);
+	conflictFx.settings.syncOnStartup = false;
+	conflictFx.drive.allowUpload = true;
+	await conflictFx.adapter.write('note.md', 'mine');
+	conflictFx.remote.md5Checksum = createHash('md5').update('def').digest('hex');
+	conflictFx.tree.items.push(conflictFx.remote);
+	conflictFx.tree.media.set('note.md', 'def');
+	conflictFx.tree.changes.push({ fileId: conflictFx.remote.id, file: conflictFx.remote });
+	const conflictStop = await conflictFx.load();
+	reset(conflictFx);
+	await conflictFx.select('sync-now');
+	const twoWayConflict = sample(conflictFx);
+	expect(conflictFx.writes.get('note.md')).toBe('mine');
+	conflictStop();
+
+	// Baseline observations locked before #36-#46 optimizations:
+	// 1. Idle poll (337 notes): re-reads ~70 KB full state, rewrites cursor, scans vault
+	expect(idle).toMatchObject({
+		driveRequests: 1,
+		driveSent: 0,
+		driveReceived: 41,
+		stateReads: 1,
+		stateWrites: 1,
+		bodyReads: 0,
+		vaultScans: 1,
+		requests: ['/drive/v3/changes'],
+	});
+	expect(idle.stateReadBytes).toBeGreaterThan(70000);
+	expect(idle.stateWriteBytes).toBeGreaterThan(280);
+
+	// 2. Single edited note (337 notes): 5 Drive calls + full ~70 KB state rewrite + 2 body reads
+	expect(singleEdit).toMatchObject({
+		driveRequests: 5,
+		driveReceived: 508,
+		stateReads: 1,
+		stateWrites: 1,
+		bodyReads: 2,
+		vaultScans: 1,
+		requests: [
+			'/drive/v3/changes',
+			'/drive/v3/about',
+			'/drive/v3/files/folder',
+			'/drive/v3/files/id0',
+			'/upload/drive/v3/files/id0',
+		],
+	});
+	expect(singleEdit.driveSent).toBeGreaterThan(240);
+	expect(singleEdit.stateReadBytes).toBeGreaterThan(70000);
+	expect(singleEdit.stateWriteBytes).toBeGreaterThan(70000);
+
+	// 3. Folder rename (183 notes): 8 Drive calls (2x subtree list = 63 KB) + 183 body reads
+	expect(folderRename).toMatchObject({
+		driveRequests: 8,
+		driveSent: 21,
+		driveReceived: 63467,
+		stateReads: 1,
+		stateWrites: 1,
+		bodyReads: 183,
+		vaultScans: 1,
+		requests: [
+			'/drive/v3/changes',
+			'/drive/v3/about',
+			'/drive/v3/files/folder',
+			'/drive/v3/files',
+			'/drive/v3/files/box',
+			'/drive/v3/files',
+			'/drive/v3/files/box',
+			'/drive/v3/files/box',
+		],
+	});
+	expect(folderRename.stateReadBytes).toBeGreaterThan(38000);
+	expect(folderRename.stateWriteBytes).toBeGreaterThan(39000);
+
+	// 4. Single-file sync at depth 3: 20 Drive calls (2x ancestor walk + per-node GETs)
+	expect(singleFile).toMatchObject({
+		driveRequests: 20,
+		driveReceived: 2347,
+		stateReads: 2,
+		stateWrites: 1,
+		bodyReads: 2,
+		vaultScans: 0,
+	});
+	expect(singleFile.driveSent).toBeGreaterThan(240);
+	expect(singleFile.stateReadBytes).toBeGreaterThan(2100);
+	expect(singleFile.stateWriteBytes).toBeGreaterThan(1050);
+
+	// 5. Two-way conflict on 1 synced file: 12 Drive calls (2x /about, 3x listChildren, download + re-upload)
+	expect(twoWayConflict).toMatchObject({
+		driveRequests: 12,
+		stateReads: 2,
+		stateWrites: 2,
+		bodyReads: 4,
+		vaultScans: 1,
+		requests: [
+			'/token',
+			'/drive/v3/about',
+			'/drive/v3/changes',
+			'/drive/v3/about',
+			'/drive/v3/files/folder',
+			'/drive/v3/files/note?alt=media',
+			'/drive/v3/files',
+			'/drive/v3/files',
+			'/drive/v3/files/generateIds',
+			'/upload/drive/v3/files',
+			'/drive/v3/files/note',
+			'/drive/v3/files',
+			'/upload/drive/v3/files/note',
+		],
+	});
+	expect(twoWayConflict.driveSent).toBeGreaterThan(580);
+	expect(twoWayConflict.driveReceived).toBeGreaterThan(1800);
+	expect(twoWayConflict.stateReadBytes).toBeGreaterThan(490);
+	expect(twoWayConflict.stateWriteBytes).toBeGreaterThan(1950);
+});
