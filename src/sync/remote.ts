@@ -195,7 +195,7 @@ export async function fetchRemote(
 		folderName = await requireRoot(drive, root);
 		verified = true;
 		token = await drive.getStartPageToken();
-		const current = await drive.listSubtree(root);
+		const current = await drive.listSubtree(root, { flatScope: target.scope === 'drive.file' });
 		trashed = await verifyMissing(drive, state, current);
 		state.remoteNodes = current;
 	} else {
