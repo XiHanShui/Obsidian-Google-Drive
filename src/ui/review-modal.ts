@@ -109,7 +109,11 @@ export function triggerLabels(settings: PluginSettings, zh: boolean) {
 	if (settings.syncOnFocus) triggers.push(zh ? '切回窗口' : 'on window focus');
 	if (settings.pollIntervalMin > 0) {
 		const minutes = Math.max(1, settings.pollIntervalMin);
-		triggers.push(zh ? `每 ${minutes} 分钟` : 'every ' + minutes + (minutes === 1 ? ' minute' : ' minutes'));
+		if (settings.adaptivePolling) {
+			triggers.push(zh ? `自适应轮询（25 秒–${minutes} 分钟）` : `adaptively every 25s–${minutes} min`);
+		} else {
+			triggers.push(zh ? `每 ${minutes} 分钟` : 'every ' + minutes + (minutes === 1 ? ' minute' : ' minutes'));
+		}
 	}
 	if (settings.syncOnStartup) triggers.push(zh ? '启动时' : 'on startup');
 	return triggers;
