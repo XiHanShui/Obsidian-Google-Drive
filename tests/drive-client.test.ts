@@ -468,3 +468,118 @@ describe('headRevisionId & listRevisions pagination (#42)', () => {
 		expect(revPage.nextPageToken).toBe('p2');
 	});
 });
+
+describe('GoogleDriveClient.copyFile (#41)', () => {
+	beforeEach(() => {
+		mocks.requestUrl.mockReset();
+	});
+
+	it('copies a file server-side via POST /drive/v3/files/{id}/copy with FILE_FIELDS and 0 generateIds calls', async () => {
+		const client = new GoogleDriveClient({
+			getAccessToken: async () => 'token',
+		} as unknown as GoogleAuthManager);
+
+		mocks.requestUrl.mockResolvedValueOnce(
+			makeResponse(200, {
+				id: 'copy-id',
+				name: 'note (conflict Mac 2026).md',
+				parents: ['parent-1'],
+				mimeType: 'text/markdown',
+				md5Checksum: '76e28362a05f4ea3a3f158f3c8c4eaa9',
+				modifiedTime: '2027-01-02T04:18:52.858Z',
+				size: '9',
+				trashed: false,
+				version: '1',
+				headRevisionId: 'rev-copy-1',
+			}),
+		);
+
+		const copied = await client.copyFile('orig-id', 'note (conflict Mac 2026).md', 'parent-1');
+
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(1);
+		const req = mocks.requestUrl.mock.calls[0]?.[0] as {
+			url: string;
+			method: string;
+			contentType: string;
+			body: string;
+		};
+		expect(req.method).toBe('POST');
+		expect(req.url).toContain('/drive/v3/files/orig-id/copy?fields=');
+		expect(req.url).toContain('md5Checksum');
+		expect(req.url).toContain('version');
+		expect(req.url).toContain('headRevisionId');
+		expect(req.contentType).toBe('application/json');
+		expect(JSON.parse(req.body)).toEqual({
+			name: 'note (conflict Mac 2026).md',
+			parents: ['parent-1'],
+		});
+		expect(copied).toEqual({
+			id: 'copy-id',
+			name: 'note (conflict Mac 2026).md',
+			parentId: 'parent-1',
+			type: 'file',
+			md5: '76e28362a05f4ea3a3f158f3c8c4eaa9',
+			modifiedTime: '2027-01-02T04:18:52.858Z',
+			size: 9,
+			trashed: false,
+			version: '1',
+			headRevisionId: 'rev-copy-1',
+		});
+	});
+
+	it.each([
+		['missing id', { id: '', name: 'copy.md', parents: ['p1'], mimeType: 'text/markdown', md5Checksum: 'aaa' }],
+		['same id as source', { id: 'orig-id', name: 'copy.md', parents: ['p1'], mimeType: 'text/markdown', md5Checksum: 'aaa' }],
+		['trashed copy', { id: 'copy-id', name: 'copy.md', parents: ['p1'], mimeType: 'text/markdown', md5Checksum: 'aaa', trashed: true }],
+	])('rejects invalid copyFile response (%s)', async (_label, payload) => {
+		const client = new GoogleDriveClient({
+			getAccessToken: async () => 'token',
+		} as unknown as GoogleAuthManager);
+		mocks.requestUrl.mockResolvedValueOnce(makeResponse(200, payload));
+		await expect(client.copyFile('orig-id', 'copy.md', 'p1')).rejects.toThrow(/copy/i);
+	});
+
+	it('does not blindly retry copyFile on uncertain network errors or 500 to avoid duplicate copies, while still retrying 429', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('window', globalThis);
+		try {
+			const client = new GoogleDriveClient({
+				getAccessToken: async () => 'token',
+			} as unknown as GoogleAuthManager);
+
+			// Uncertain network drop: must NOT retry
+			mocks.requestUrl.mockRejectedValueOnce(new Error('socket hang up'));
+			await expect(client.copyFile('orig-id', 'copy.md', 'p1')).rejects.toThrow('socket hang up');
+			expect(mocks.requestUrl).toHaveBeenCalledTimes(1);
+
+			// 500 server error: must NOT retry
+			mocks.requestUrl.mockReset();
+			mocks.requestUrl.mockResolvedValueOnce(makeResponse(500, {}, 'Internal error'));
+			await expect(client.copyFile('orig-id', 'copy.md', 'p1')).rejects.toThrow(/500/);
+			expect(mocks.requestUrl).toHaveBeenCalledTimes(1);
+
+			// 429 rate limit: safe to retry
+			mocks.requestUrl.mockReset();
+			mocks.requestUrl
+				.mockResolvedValueOnce(makeResponse(429, {}, 'Rate limit', { 'retry-after': '1' }))
+				.mockResolvedValueOnce(
+					makeResponse(200, {
+						id: 'copy-id',
+						name: 'copy.md',
+						parents: ['p1'],
+						mimeType: 'text/markdown',
+						md5Checksum: 'aaa',
+						size: '3',
+						trashed: false,
+					}),
+				);
+			const pending = client.copyFile('orig-id', 'copy.md', 'p1');
+			await vi.runAllTimersAsync();
+			expect((await pending).id).toBe('copy-id');
+			expect(mocks.requestUrl).toHaveBeenCalledTimes(2);
+		} finally {
+			vi.unstubAllGlobals();
+			vi.useRealTimers();
+		}
+	});
+});

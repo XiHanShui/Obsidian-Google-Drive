@@ -439,7 +439,11 @@ describe('runSync executor', () => {
 		});
 
 		const remoteBuf = new TextEncoder().encode('remote-edit').buffer;
-		let copy: RemoteNode | undefined;
+		const order: string[] = [];
+		let releaseDownload!: () => void;
+		const downloadGate = new Promise<void>((resolve) => {
+			releaseDownload = resolve;
+		});
 		const drive = {
 			requireUnchanged: vi.fn(async () => undefined),
 			verifyFolderExists: vi.fn(async () => true),
@@ -457,22 +461,35 @@ describe('runSync executor', () => {
 							size: '11',
 							modifiedTime: '2026-01-02T00:00:00Z',
 							trashed: false,
+							version: '2',
 						},
 					},
 				],
 			})),
-			downloadFile: vi.fn(async () => remoteBuf),
-			listChildren: vi.fn(async () => copy ? [copy] : []),
-			uploadFile: vi.fn(async (name: string) => (copy = {
-				id: 'conflict-id',
-				name,
-				parentId: 'root-id',
-				type: 'file' as const,
-				md5: md5String('remote-edit'),
-				modifiedTime: '2026-01-02T00:00:01Z',
-				size: 11,
-				trashed: false,
-			})),
+			downloadFile: vi.fn(async () => {
+				order.push('download-start');
+				await downloadGate;
+				return remoteBuf;
+			}),
+			listChildren: vi.fn(async () => []),
+			copyFile: vi.fn(async (_id: string, name: string, parentId: string) => {
+				order.push('copy-start');
+				releaseDownload();
+				return {
+					id: 'conflict-id',
+					name,
+					parentId,
+					type: 'file' as const,
+					md5: md5String('remote-edit'),
+					modifiedTime: '2026-01-02T00:00:01Z',
+					size: 11,
+					trashed: false,
+					version: '1',
+				};
+			}),
+			uploadFile: vi.fn(async () => {
+				throw new Error('uploadFile should not be called for conflict copy');
+			}),
 			updateFile: vi.fn(async () => ({
 				id: 'file-1',
 				name: 'note.md',
@@ -482,6 +499,7 @@ describe('runSync executor', () => {
 				modifiedTime: '2026-01-02T00:00:02Z',
 				size: 10,
 				trashed: false,
+				version: '3',
 			})),
 		} as unknown as GoogleDriveClient;
 
@@ -498,6 +516,12 @@ describe('runSync executor', () => {
 		expect(result.conflicts).toHaveLength(1);
 		const conflictPath = result.conflicts[0] as string;
 		expect(conflictPath).toContain('note (conflict mac ');
+		expect(order).toEqual(['download-start', 'copy-start']);
+		expect(drive.copyFile).toHaveBeenCalledExactlyOnceWith('file-1', conflictPath, 'root-id');
+		expect(drive.uploadFile).not.toHaveBeenCalled();
+		expect(drive.listChildren).not.toHaveBeenCalled();
+		expect(drive.requireUnchanged).not.toHaveBeenCalled();
+		expect(drive.verifyFolderExists).not.toHaveBeenCalled();
 		expect(
 			new TextDecoder().decode(env.files.get('note.md')?.content),
 		).toBe('local-edit');
@@ -1014,5 +1038,236 @@ describe('runSync executor', () => {
 		const summary = failureSummary(result, DEFAULT_SETTINGS);
 		expect(summary).toContain('note.md');
 		expect(summary).toMatch(/version history|concurrent/i);
+	});
+
+	it.each(['copy-error', 'missing-md5', 'mismatched-md5', 'wrong-parent', 'same-id'] as const)(
+		'aborts conflict safely without updating original Drive file when server-side copy fails (%s)',
+		async (mode) => {
+			const env = createInMemoryEnv({ 'note.md': 'local-edit' }, []);
+			const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+			await store.save({
+				version: 1,
+				target: { accountId: 'account', clientId: '', scope: 'drive.file', vaultName: 'TestVault', folderName: 'TestVault' },
+				rootFolderId: 'root-id',
+				changesPageToken: 'tok-1',
+				lastSyncAt: 1000,
+				base: {
+					'note.md': {
+						id: 'file-1',
+						parentId: 'root-id',
+						type: 'file',
+						path: 'note.md',
+						localMtime: 900,
+						localSize: 4,
+						md5: md5String('base'),
+						remoteModifiedTime: '2026-01-01T00:00:00Z',
+					},
+				},
+				remoteNodes: {
+					'file-1': {
+						id: 'file-1',
+						name: 'note.md',
+						parentId: 'root-id',
+						type: 'file',
+						md5: md5String('base'),
+						modifiedTime: '2026-01-01T00:00:00Z',
+						size: 4,
+						trashed: false,
+						version: '1',
+					},
+				},
+			});
+
+			const remoteBuf = new TextEncoder().encode('remote-edit').buffer;
+			const updateFile = vi.fn();
+			const drive = {
+				requireUnchanged: vi.fn(async () => undefined),
+				verifyFolderExists: vi.fn(async () => true),
+				listChanges: vi.fn(async () => ({
+					newStartPageToken: 'tok-2',
+					changes: [
+						{
+							fileId: 'file-1',
+							file: {
+								id: 'file-1',
+								name: 'note.md',
+								parents: ['root-id'],
+								mimeType: 'text/markdown',
+								md5Checksum: md5String('remote-edit'),
+								size: '11',
+								modifiedTime: '2026-01-02T00:00:00Z',
+								trashed: false,
+								version: '2',
+							},
+						},
+					],
+				})),
+				downloadFile: vi.fn(async () => remoteBuf),
+				copyFile: vi.fn(async (_id: string, name: string, parentId: string): Promise<RemoteNode> => {
+					if (mode === 'copy-error') throw new Error('403 forbidden');
+					return {
+						id: mode === 'same-id' ? 'file-1' : 'conflict-id',
+						name,
+						parentId: mode === 'wrong-parent' ? 'other-folder' : parentId,
+						type: 'file',
+						md5: mode === 'missing-md5' ? '' : mode === 'mismatched-md5' ? md5String('other') : md5String('remote-edit'),
+						modifiedTime: '2026-01-02T00:00:01Z',
+						size: 11,
+						trashed: false,
+						version: '1',
+					};
+				}),
+				updateFile,
+			} as unknown as GoogleDriveClient;
+
+			const result = await runSync({
+				app: env.app as never,
+				auth: { getAccountId: async () => 'account' },
+				pluginId: 'gdrive-vault-sync-xhs',
+				drive,
+				store,
+				settings: { ...DEFAULT_SETTINGS, deviceName: 'mac' },
+			});
+
+			expect(result.status).toBe('partial');
+			expect(result.errors).toEqual(['note.md']);
+			expect(drive.copyFile).toHaveBeenCalledTimes(1);
+			expect(updateFile).not.toHaveBeenCalled();
+			expect((await store.load()).changesPageToken).toBe('tok-1');
+			expect(new TextDecoder().decode(env.files.get('note.md')?.content)).toBe('local-edit');
+		},
+	);
+
+	it('recovers without duplicating when server-side copy succeeds but concurrent download fails', async () => {
+		const env = createInMemoryEnv({ 'note.md': 'local-edit' }, []);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		await store.save({
+			version: 1,
+			target: { accountId: 'account', clientId: '', scope: 'drive.file', vaultName: 'TestVault', folderName: 'TestVault' },
+			rootFolderId: 'root-id',
+			changesPageToken: 'tok-1',
+			lastSyncAt: 1000,
+			base: {
+				'note.md': {
+					id: 'file-1',
+					parentId: 'root-id',
+					type: 'file',
+					path: 'note.md',
+					localMtime: 900,
+					localSize: 4,
+					md5: md5String('base'),
+					remoteModifiedTime: '2026-01-01T00:00:00Z',
+				},
+			},
+			remoteNodes: {
+				'file-1': {
+					id: 'file-1',
+					name: 'note.md',
+					parentId: 'root-id',
+					type: 'file',
+					md5: md5String('base'),
+					modifiedTime: '2026-01-01T00:00:00Z',
+					size: 4,
+					trashed: false,
+					version: '1',
+				},
+			},
+		});
+
+		const remoteBuf = new TextEncoder().encode('remote-edit').buffer;
+		let createdCopy: RemoteNode | undefined;
+		const drive = {
+			requireUnchanged: vi.fn(async () => undefined),
+			verifyFolderExists: vi.fn(async () => true),
+			listChanges: vi.fn(async () => ({
+				newStartPageToken: 'tok-2',
+				changes: [
+					{
+						fileId: 'file-1',
+						file: {
+							id: 'file-1',
+							name: 'note.md',
+							parents: ['root-id'],
+							mimeType: 'text/markdown',
+							md5Checksum: md5String('remote-edit'),
+							size: '11',
+							modifiedTime: '2026-01-02T00:00:00Z',
+							trashed: false,
+							version: '2',
+						},
+					},
+					...(createdCopy
+						? [{
+							fileId: createdCopy.id,
+							file: {
+								id: createdCopy.id,
+								name: createdCopy.name,
+								parents: [createdCopy.parentId],
+								mimeType: 'text/markdown',
+								md5Checksum: createdCopy.md5,
+								size: String(createdCopy.size),
+								modifiedTime: createdCopy.modifiedTime,
+								trashed: false,
+								version: '1',
+							},
+						}]
+						: []),
+				],
+			})),
+			downloadFile: vi.fn()
+				.mockRejectedValueOnce(new Error('network drop'))
+				.mockResolvedValueOnce(remoteBuf),
+			copyFile: vi.fn(async (_id: string, name: string, parentId: string) => {
+				createdCopy = {
+					id: 'conflict-id',
+					name,
+					parentId,
+					type: 'file',
+					md5: md5String('remote-edit'),
+					modifiedTime: '2026-01-02T00:00:01Z',
+					size: 11,
+					trashed: false,
+					version: '1',
+				};
+				return createdCopy;
+			}),
+			updateFile: vi.fn(async () => ({
+				id: 'file-1',
+				name: 'note.md',
+				parentId: 'root-id',
+				type: 'file',
+				md5: md5String('local-edit'),
+				modifiedTime: '2026-01-02T00:00:02Z',
+				size: 10,
+				trashed: false,
+				version: '3',
+			})),
+		} as unknown as GoogleDriveClient;
+
+		const first = await runSync({
+			app: env.app as never,
+			auth: { getAccountId: async () => 'account' },
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS, deviceName: 'mac' },
+		});
+		expect(first.status).toBe('partial');
+		expect(drive.updateFile).not.toHaveBeenCalled();
+		expect(createdCopy).toBeDefined();
+
+		const retry = await runSync({
+			app: env.app as never,
+			auth: { getAccountId: async () => 'account' },
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS, deviceName: 'mac' },
+		});
+		expect(retry.status).toBe('ok');
+		expect(drive.copyFile).toHaveBeenCalledTimes(1);
+		expect(drive.updateFile).toHaveBeenCalledTimes(1);
+		expect(new TextDecoder().decode(env.files.get(createdCopy!.name)?.content)).toBe('remote-edit');
+		expect(new TextDecoder().decode(env.files.get('note.md')?.content)).toBe('local-edit');
 	});
 });

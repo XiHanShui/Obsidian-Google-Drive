@@ -2,7 +2,6 @@ import type { GoogleDriveClient } from '../drive/client';
 import type { LocalFileEntry, RemoteFileEntry, RemoteNode, SyncAction, SyncState } from '../types';
 import { md5 } from '../utils/md5';
 import { baseNameOf, inferMimeType, parentPathOf } from '../utils/path';
-import { verifyCopyDestination } from './conflict-copies';
 import type { localFiles } from './local';
 import { needsRevisionCheck, rescueConcurrentRevision } from './revisions-rescue';
 
@@ -63,7 +62,7 @@ export function transfers(
 		const expected = id ? state.remoteNodes[id] : undefined;
 		if (id) {
 			if (!expected) throw new Error('Missing Drive metadata.');
-			if (!optimistic || isConfig || verifyCopy) {
+			if (!optimistic || isConfig) {
 				await drive.requireUnchanged(expected);
 				if (isConfig) await local.verify(path);
 			}
@@ -77,7 +76,7 @@ export function transfers(
 			? await drive.updateFile(id, content, mime, mtime)
 			: await drive.uploadFile(baseNameOf(path), parent, content, mime, mtime);
 		if (id && node.trashed) throw new Error('Drive item trashed during sync: ' + path);
-		if (id && optimistic && expected && !isConfig && !verifyCopy && needsRevisionCheck(expected.version, node.version)) {
+		if (id && optimistic && expected && !isConfig && needsRevisionCheck(expected.version, node.version)) {
 			const rescuedPath = await rescueConcurrentRevision({
 				drive,
 				state,
@@ -97,19 +96,11 @@ export function transfers(
 		state.remoteNodes[node.id] = node;
 	}
 
-	async function verifyDestination(parent: string, path: string) {
-		verifyCopyDestination(await drive.listChildren(parent), path);
-	}
-
-	async function create(path: string, content: ArrayBuffer, stat: { mtime: number; size: number }, hash: string) {
-		const parent = await ensureFolder(parentPathOf(path));
-		await verifyDestination(parent, path);
+	async function copyRemote(sourceId: string, path: string, parentId?: string) {
+		const parent = parentId || await ensureFolder(parentPathOf(path));
 		check();
-		const node = await drive.uploadFile(baseNameOf(path), parent, content, inferMimeType(path), stat.mtime);
-		rememberFile(state, path, node, { ...stat, md5: hash });
-		state.remoteNodes[node.id] = node;
-		return node;
+		return drive.copyFile(sourceId, baseNameOf(path), parent);
 	}
 
-	return { download, upload, fetchFile, create, verifyDestination };
+	return { download, upload, fetchFile, copyRemote };
 }

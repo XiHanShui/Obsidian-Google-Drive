@@ -1,21 +1,19 @@
 import { mergeNote, type MarkdownBases } from './markdown';
 import type { App, Vault } from 'obsidian';
 import type { SyncStore } from '../state/sync-store';
-import type { GoogleDriveClient } from '../drive/client';
-import { sameRemote } from '../drive/tree';
 import type { RemoteNode, RemoteSnapshot, SyncAction, SyncPlan, SyncResult, SyncState } from '../types';
 import { md5 } from '../utils/md5';
 import { baseNameOf, numberedRecoveryPath, parentPathOf, recoveryPath, RECOVERY_DIR } from '../utils/path';
 import type { localFiles } from './local';
 import type { SelfWriteLedger } from './self-writes';
-import type { transfers } from './transfers';
+import { rememberFile, type transfers } from './transfers';
 
 type Conflict = Extract<SyncAction, { kind: 'conflict' }>;
 
 export function conflictEffect({ copyPath: path, copyId, reuse, receive }: Conflict) {
 	if (!path) return { mode: 'config', items: 0, uploads: 0, downloads: 0, moves: 0 } as const;
 	if (receive) return { mode: 'receive', path, items: 1, uploads: 0, downloads: 1, moves: 0 } as const;
-	if (copyId) return { mode: 'saved', path, copyId, items: 1, uploads: 1, downloads: 0, moves: 0 } as const;
+	if (copyId) return { mode: 'saved', path, copyId, reuse, items: reuse ? 1 : 2, uploads: 1, downloads: reuse ? 0 : 1, moves: 0 } as const;
 	if (reuse && reuse !== path)
 		return { mode: 'move', path, reuse, items: 2, uploads: 2, downloads: 0, moves: 1 } as const;
 	return { mode: 'copy', path, reuse, items: 2, uploads: 2, downloads: reuse ? 0 : 1, moves: 0 } as const;
@@ -76,15 +74,23 @@ async function reusableCopy(
 	if (parentPathOf(path) !== parentPathOf(action.path)) return;
 	const copy = remote.files[path];
 	const base = state.base[path];
+	const validCopy = copy && copy.id !== version.id && copy.parentId === version.parentId && copy.md5 === version.md5;
+	const localExists = await vault.adapter.exists(path);
+	if (!localExists) {
+		// 并发服务端复制已成功但本地下载中断时，认领已有云端副本，重试仅补齐本地下载。
+		if (!validCopy || base || (copyId && copy.id !== copyId)) return;
+		const pending = plan.actions.find(a => a.kind === 'download' && a.path === path && a.remote.id === copy.id);
+		return { path, recovery: false as const, copyId: copy.id, local: false as const, pending };
+	}
 	const pending = plan.actions.find(a => a.kind === 'uploadCreate' && a.path === path && a.local.md5 === version.md5);
 	const localOnly = !copyId && !base && !copy && !remote.folders[path] && !!pending;
-	// 上传响应丢失时，只认领两端内容一致、尚未建立共同基线的副本。
-	const onBoth = copy && copy.id !== version.id && copy.parentId === version.parentId && copy.md5 === version.md5 && (copyId
-		? copy.id === copyId && base?.id === copyId
+	// 响应丢失时，只认领两端内容一致、尚未建立共同基线的副本。
+	const onBoth = validCopy && (copyId
+		? copy.id === copyId && (base ? base.id === copyId : plan.actions.some(a => a.kind === 'converge' && a.path === path))
 		: !base && plan.actions.some(a => a.kind === 'converge' && a.path === path));
 	if (!onBoth && !localOnly) return;
-	if (!await vault.adapter.exists(path) || md5(await vault.adapter.readBinary(path)) !== version.md5) return;
-	return { path, recovery: false as const, copyId: onBoth ? copy.id : undefined, pending };
+	if (md5(await vault.adapter.readBinary(path)) !== version.md5) return;
+	return { path, recovery: false as const, copyId: onBoth ? copy.id : undefined, local: true as const, pending };
 }
 
 export async function planConflictCopies(
@@ -95,7 +101,7 @@ export async function planConflictCopies(
 	for (const action of sortedConflicts(plan)) {
 		const saved = await reusableCopy(action, plan, vault, state, remote);
 		if (saved) {
-			action.reuse = saved.path;
+			if (saved.recovery || saved.local) action.reuse = saved.path;
 			if (action.copyPath && !saved.recovery) {
 				if (saved.pending) reused.add(saved.pending);
 				action.copyPath = saved.path;
@@ -161,8 +167,8 @@ interface CopyContext {
 	app: App;
 	markdown?: MarkdownBases;
 	selfWrites?: SelfWriteLedger;
+	optimistic?: { deviceName: string; onRescued: (copyPath: string) => void };
 	check: () => void;
-	drive: GoogleDriveClient;
 	state: SyncState;
 	local: ReturnType<typeof localFiles>;
 	transfer: ReturnType<typeof transfers>;
@@ -170,15 +176,29 @@ interface CopyContext {
 	result: SyncResult;
 }
 
-export function verifyCopyDestination(siblings: RemoteNode[], path: string, expected?: RemoteNode) {
-	const name = baseNameOf(path);
-	const copies = siblings.filter(n => n.name.normalize('NFC') === name);
-	if (expected ? copies.length !== 1 || !sameRemote(expected, copies[0]!) || expected.size !== copies[0]!.size : copies.length > 0)
-		throw new Error('Conflict copy destination changed. Preview again.');
+function verifyServerCopy(
+	copy: RemoteNode,
+	remote: Conflict['remote'],
+	parentId: string,
+	path: string,
+	expectedHash: string,
+) {
+	if (
+		!expectedHash ||
+		!copy.id ||
+		copy.id === remote.id ||
+		copy.trashed ||
+		copy.parentId !== parentId ||
+		copy.name.normalize('NFC') !== baseNameOf(path) ||
+		!copy.md5 ||
+		copy.md5 !== expectedHash
+	) {
+		throw new Error('Cannot verify conflict copy.');
+	}
 }
 
 export async function syncConflict(action: Conflict, context: CopyContext) {
-	const { drive, state, local, transfer, saveRecovery, result } = context;
+	const { state, local, transfer, saveRecovery, result } = context;
 	const { local: file, remote } = action;
 	const effect = conflictEffect(action);
 	if (effect.mode === 'receive') {
@@ -196,15 +216,25 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 	if (!reservations || !reservation || reservation.path !== expected) throw new Error('Conflict copy destination changed.');
 	if (effect.mode === 'saved') {
 		await local.verify(file.path);
+		if (!effect.reuse) {
+			const savedCopy = state.remoteNodes[effect.copyId];
+			if (!savedCopy) throw new Error('Cannot verify conflict copy.');
+			const download = await transfer.fetchFile(remote);
+			result.downloads += effect.downloads;
+			verifyServerCopy(savedCopy, remote, remote.parentId, path, download.hash);
+			const stat = await local.writeLocalBinary(path, download.content, download.mtime, false, true);
+			result.conflicts.push(path);
+			rememberFile(state, path, savedCopy, { ...stat, md5: download.hash });
+			reservation.md5 = download.hash;
+		}
 	} else {
 		if (state.base[path]) throw new Error('Conflict copy exists: ' + path);
-		const download = effect.reuse ? undefined : await transfer.fetchFile(remote);
-		result.downloads += effect.downloads;
-		await transfer.verifyDestination(remote.parentId, path);
 		await local.verify(file.path);
 		let content: ArrayBuffer;
 		let stat: { mtime: number; size: number };
-		const hash = download?.hash ?? remote.md5;
+		let hash = remote.md5;
+		let copy: RemoteNode;
+		let downloaded = false;
 		if (effect.mode === 'move') {
 			try {
 				({ stat, content } = await local.moveRecovery(effect.reuse, path, hash));
@@ -214,26 +244,63 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 				if (!await local.exists(effect.reuse)) reservation.path = path;
 				throw error;
 			}
-		} else if (download) {
-			content = download.content;
-			stat = await local.writeLocalBinary(path, content, download.mtime, false, true);
+			result.moves += effect.moves;
+			result.movedItems += effect.moves;
+			result.conflicts.push(path);
+			copy = await transfer.copyRemote(remote.id, path, remote.parentId);
+			verifyServerCopy(copy, remote, remote.parentId, path, hash);
+			rememberFile(state, path, copy, { ...stat, md5: hash });
+			state.remoteNodes[copy.id] = copy;
+		} else if (!effect.reuse) {
+			// 并发执行云端服务端复制（零上传字节）与本地副本下载，缩短冲突解决延迟。
+			const downloadTask = (async () => {
+				const fetched = await transfer.fetchFile(remote);
+				result.downloads += effect.downloads;
+				const written = await local.writeLocalBinary(path, fetched.content, fetched.mtime, false, true);
+				result.conflicts.push(path);
+				return { ...fetched, stat: written };
+			})();
+			const copyTask = transfer.copyRemote(remote.id, path, remote.parentId);
+			const [downloadOutcome, copyOutcome] = await Promise.allSettled([downloadTask, copyTask]);
+			if (copyOutcome.status === 'fulfilled' && downloadOutcome.status === 'rejected') {
+				const remoteCopy = copyOutcome.value;
+				if (remote.md5 && remoteCopy.id !== remote.id && !remoteCopy.trashed &&
+					remoteCopy.parentId === remote.parentId && remoteCopy.name.normalize('NFC') === baseNameOf(path) &&
+					remoteCopy.md5 === remote.md5) {
+					state.remoteNodes[remoteCopy.id] = remoteCopy;
+					reservation.md5 = remote.md5;
+					reservation.copyId = remoteCopy.id;
+					result.uploads++;
+				}
+				throw downloadOutcome.reason;
+			}
+			if (downloadOutcome.status === 'rejected') throw downloadOutcome.reason;
+			if (copyOutcome.status === 'rejected') throw copyOutcome.reason;
+			context.check();
+			content = downloadOutcome.value.content;
+			stat = downloadOutcome.value.stat;
+			hash = downloadOutcome.value.hash;
+			downloaded = true;
+			copy = copyOutcome.value;
+			verifyServerCopy(copy, remote, remote.parentId, path, hash);
+			rememberFile(state, path, copy, { ...stat, md5: hash });
+			state.remoteNodes[copy.id] = copy;
 		} else {
 			content = await local.readLocalBinary(path, false);
 			if (md5(content) !== hash) throw new Error('Recovery copy changed. Preview again.');
 			stat = { mtime: Date.parse(remote.modifiedTime) || Date.now(), size: content.byteLength };
+			copy = await transfer.copyRemote(remote.id, path, remote.parentId);
+			verifyServerCopy(copy, remote, remote.parentId, path, hash);
+			rememberFile(state, path, copy, { ...stat, md5: hash });
+			state.remoteNodes[copy.id] = copy;
 		}
-		result.moves += effect.moves;
-		result.movedItems += effect.moves;
-		if (effect.reuse !== path) result.conflicts.push(path);
-		const copy = await transfer.create(path, content, stat, hash);
 		reservation.md5 = hash;
 		reservation.copyId = copy.id;
 		result.uploads++;
 		const base = state.base[file.path];
 		const ancestor = base && context.markdown?.get(base.md5);
-		if (ancestor && base && base.id === remote.id && download && remote.md5 && copy.id !== remote.id &&
-			copy.md5 === download.hash && /\.md$/i.test(file.path)) {
-			await drive.requireUnchanged(state.remoteNodes[remote.id]!);
+		if (ancestor && base && base.id === remote.id && downloaded && remote.md5 && copy.id !== remote.id &&
+			copy.md5 === hash && /\.md$/i.test(file.path)) {
 			const merged = await mergeNote(context.app, file, base, ancestor, content, context.check, context.selfWrites);
 			if (merged) {
 				original = merged;
@@ -241,13 +308,15 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 			}
 		}
 	}
-	// 副本上传期间两端都可能被编辑。确认副本后才允许更新原件。
+	// 确认两端副本校验和一致后，才允许更新原件。
 	const copy = reservation.copyId && state.remoteNodes[reservation.copyId];
-	if (!copy || copy.id === remote.id || copy.md5 !== reservation.md5) throw new Error('Cannot verify conflict copy.');
-	// 最终目录列表同时核对副本的唯一性、版本、大小和校验和。
+	if (!copy || !reservation.md5 || copy.id === remote.id || copy.trashed || copy.parentId !== remote.parentId ||
+		copy.name.normalize('NFC') !== baseNameOf(path) || copy.md5 !== reservation.md5) {
+		throw new Error('Cannot verify conflict copy.');
+	}
 	await transfer.upload(original, remote.id, {
+		optimistic: context.optimistic,
 		async verifyCopy() {
-			verifyCopyDestination(await drive.listChildren(remote.parentId), path, copy);
 			if (md5(await local.readLocalBinary(path, false)) !== reservation.md5)
 				throw new Error('Conflict copy changed. Preview again.');
 		},

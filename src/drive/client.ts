@@ -178,6 +178,7 @@ export class GoogleDriveClient {
 			contentType?: string;
 			acceptStatuses?: number[];
 			createId?: string;
+			nonIdempotent?: boolean;
 		} = {},
 	): Promise<RequestUrlResponse> {
 		const url = urlOrPath.startsWith('https://')
@@ -209,7 +210,7 @@ export class GoogleDriveClient {
 				});
 			} catch (err) {
 				this.signal?.throwIfAborted();
-				if (method === 'PUT' || method === 'PATCH') throw err;
+				if (method === 'PUT' || method === 'PATCH' || options.nonIdempotent) throw err;
 				if (attempt < MAX_RETRIES) {
 					const delay = 500 * Math.pow(2, attempt) + Math.random() * 250;
 					await sleep(delay);
@@ -239,7 +240,7 @@ export class GoogleDriveClient {
 
 			if (
 				attempt < MAX_RETRIES &&
-				((method !== 'PUT' && method !== 'PATCH') ||
+				((method !== 'PUT' && method !== 'PATCH' && !options.nonIdempotent) ||
 					response.status === 429 ||
 					response.status === 403) &&
 				isRetryableResponse(response.status, response.text)
@@ -447,6 +448,26 @@ export class GoogleDriveClient {
 			}),
 		});
 		return toRemoteNode(resp.json as DriveApiFile);
+	}
+
+	async copyFile(fileId: string, name: string, parentId: string): Promise<RemoteNode> {
+		const resp = await this.request(
+			'POST',
+			`drive/v3/files/${encodeURIComponent(fileId)}/copy?fields=${encodeURIComponent(FILE_FIELDS)}`,
+			{
+				contentType: 'application/json',
+				body: JSON.stringify({
+					name,
+					parents: [parentId],
+				}),
+				nonIdempotent: true,
+			},
+		);
+		const node = toRemoteNode(resp.json as DriveApiFile);
+		if (!node.id || node.id === fileId || node.trashed) {
+			throw new Error('Drive did not confirm copying the file.');
+		}
+		return node;
 	}
 
 	async uploadFile(

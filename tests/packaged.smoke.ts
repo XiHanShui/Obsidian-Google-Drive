@@ -139,7 +139,7 @@ it('keeps a paused path on dismissal and reviews a missing shared version before
 });
 
 it('shows the two-way conflict transfers and uses the exact copy name approved in preview', async () => {
-	const { load, select, adapter, messages, expand, requests, writes, drive, driveIO } = host({ 'note.md': 'mine' });
+	const { load, select, adapter, messages, expand, requests, writes, uploads, drive, driveIO } = host({ 'note.md': 'mine' });
 	drive.allowUpload = true;
 	const stop = await load();
 	await select('preview-sync');
@@ -152,8 +152,11 @@ it('shows the two-way conflict transfers and uses the exact copy name approved i
 	await vi.advanceTimersByTimeAsync(3000);
 	const before = driveIO.length;
 	await select('Confirm merge');
-	expect(driveIO.length - before).toBe(13);
+	expect(driveIO.length - before).toBe(8);
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
+	expect(requests).toContain('/drive/v3/files/note/copy');
+	expect(requests).not.toContain('/drive/v3/files/generateIds');
+	expect(uploads).toEqual(['mine']);
 	expect([...writes]).toEqual([[copy, 'abc'], ['note.md', 'mine']]);
 	expect(await adapter.read('note.md')).toBe('mine');
 	expect(await adapter.read(copy!)).toBe('abc');
@@ -1455,11 +1458,11 @@ it.each(['file', 'vault'])('keeps one copy across reloads and repeated original 
 	drive.failUpdate = false;
 	await sync(start);
 	expect([...writes]).toEqual([[copy, 'def'], ['note.md', 'mine']]);
-	expect(uploads).toEqual(['def', 'mine', 'mine', 'mine']);
+	expect(uploads).toEqual(['mine', 'mine', 'mine']);
 	remote.md5Checksum = createHash('md5').update('mine').digest('hex');
 	remote.size = '4';
 	await sync('vault');
-	expect(uploads).toHaveLength(4);
+	expect(uploads).toHaveLength(3);
 	expect(requests.filter(path => path.endsWith('?alt=media'))).toHaveLength(1);
 });
 
@@ -1998,28 +2001,36 @@ it.each(['before', 'after'])('recovers a failure %s moving a received copy witho
 	expect(await adapter.exists(copies[0]!)).toBe(false);
 	expect(writes.get('note.md')).toBe('mine');
 	await select('sync-now');
-	expect(uploads).toEqual(['def', 'mine']);
+	expect(uploads).toEqual(['mine']);
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
 	expect(await a.adapter.read('note.md')).toBe('def');
 	stop();
 });
 
-it('blocks a late Drive collision at the reviewed conflict destination before writing either version', async () => {
-	const { load, select, adapter, messages, expand, writes, drive, tree, remote } = host({ 'note.md': 'mine' });
-	drive.allowUpload = true;
-	const stop = await load();
-	await select('preview-sync');
-	await select('Merge both sides');
-	expand();
-	const copy = messages.find(text => text.startsWith('note.md · Keep local and update Drive'))!.split(' → ')[1]!;
-	drive.onDownload = () => {
-		tree.items.push(remote, { ...remote, id: 'occupied', name: copy });
-	};
-	await select('Confirm merge');
-	expect(writes.size).toBe(0);
-	expect(await adapter.exists(copy)).toBe(false);
-	expect(await adapter.read('note.md')).toBe('mine');
-	stop();
+it('stops safely without overwriting the original Drive file if server-side conflict copy fails or returns an unverified checksum', async () => {
+	for (const mode of ['copy-error', 'missing-md5', 'mismatched-md5'] as const) {
+		const { load, select, adapter, messages, expand, writes, uploads, drive } = host({ 'note.md': 'mine' });
+		drive.allowUpload = true;
+		if (mode === 'copy-error') drive.failCopy = true;
+		else {
+			drive.onCopy = (_id, _req, copied) => ({
+				...copied,
+				md5Checksum: mode === 'missing-md5' ? undefined : createHash('md5').update('wrong').digest('hex'),
+			});
+		}
+		const stop = await load();
+		await select('preview-sync');
+		await select('Merge both sides');
+		expand();
+		const copy = messages.find(text => text.startsWith('note.md · Keep local and update Drive'))!.split(' → ')[1]!;
+		await select('Confirm merge');
+		expect(uploads).toEqual([]);
+		expect(writes.has('note.md')).toBe(false);
+		expect(await adapter.read('note.md')).toBe('mine');
+		expect(await adapter.read(copy)).toBe('abc');
+		expect(messages.at(-1)).toMatch(/1 failed|partial/i);
+		stop();
+	}
 });
 
 it('shows the local sync summary in Chinese and keeps sensitive or destructive actions in subpages', async () => {
@@ -2289,20 +2300,20 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	expect(deepFx.writes.get('note.md')).toBe('edited');
 	deepStop();
 
-	// 5. Two-way conflict on 1 synced file
+	// 5. Two-way conflict on 1 synced file (warm steady-state session)
 	const conflictFx = upgrade(true);
-	conflictFx.settings.syncOnStartup = false;
 	conflictFx.drive.allowUpload = true;
+	const conflictStop = await conflictFx.load();
 	await conflictFx.adapter.write('note.md', 'mine');
 	conflictFx.remote.md5Checksum = createHash('md5').update('def').digest('hex');
 	conflictFx.tree.items.push(conflictFx.remote);
 	conflictFx.tree.media.set('note.md', 'def');
 	conflictFx.tree.changes.push({ fileId: conflictFx.remote.id, file: conflictFx.remote });
-	const conflictStop = await conflictFx.load();
 	reset(conflictFx);
 	await conflictFx.select('sync-now');
 	const twoWayConflict = sample(conflictFx);
 	expect(conflictFx.writes.get('note.md')).toBe('mine');
+	expect(conflictFx.uploads).toEqual(['mine']);
 	conflictStop();
 
 	// Compacted v3 snapshot on 337-note fixture is < 50% of legacy v2 (~70,696 B)
@@ -2385,31 +2396,23 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	expect(singleFile.driveSent).toBeGreaterThan(240);
 	expect(singleFile.stateWriteBytes).toBeLessThan(300);
 
-	// 5. Two-way conflict on 1 synced file (cold start from legacy v2 fixture): 11 Drive calls (0 per-write /about after #36), reads v2 + cursor, writes v3 + WAL
+	// 5. Two-way conflict on 1 synced file: 4 Drive calls (down from 15 originally / 11 after #36), 0 upload bytes for server-side copy, 0 state reads, checkpoint + WAL write
 	expect(twoWayConflict).toMatchObject({
-		driveRequests: 11,
-		stateReads: 2,
+		driveRequests: 4,
+		stateReads: 0,
 		stateWrites: 2,
 		bodyReads: 4,
 		vaultScans: 1,
 		requests: [
-			'/token',
-			'/drive/v3/about',
 			'/drive/v3/changes',
-			'/drive/v3/files/folder',
 			'/drive/v3/files/note?alt=media',
-			'/drive/v3/files',
-			'/drive/v3/files',
-			'/drive/v3/files/generateIds',
-			'/upload/drive/v3/files',
-			'/drive/v3/files/note',
-			'/drive/v3/files',
+			'/drive/v3/files/note/copy',
 			'/upload/drive/v3/files/note',
 		],
 	});
-	expect(twoWayConflict.driveSent).toBeGreaterThan(580);
-	expect(twoWayConflict.driveReceived).toBeGreaterThan(1800);
-	expect(twoWayConflict.stateReadBytes).toBeGreaterThan(490);
+	expect(twoWayConflict.driveSent).toBeLessThan(350);
+	expect(twoWayConflict.driveReceived).toBeLessThan(900);
+	expect(twoWayConflict.stateReadBytes).toBe(0);
 	expect(twoWayConflict.stateWriteBytes).toBeLessThan(1300);
 });
 
@@ -3081,4 +3084,114 @@ it('syncs a depth-3 note via incremental changes in 2 requests, isolated from un
 	expect(fx.cursors).toEqual(['initial']);
 	expect(await fx.adapter.read('other.md')).toBe('remote-other');
 	stop();
+});
+
+it('resolves two-way conflicts via server-side files.copy in <= 4 Drive requests with 0 copy upload bytes across vault, single-file, and Markdown auto-merge (#41)', async () => {
+	// 1. Large 32 KiB remote file conflict via vault sync: 4 Drive requests, 0 file bytes uploaded for copy
+	const bigRemote = 'R'.repeat(32 * 1024);
+	const bigFx = upgrade(true);
+	bigFx.drive.allowUpload = true;
+	const stopBig = await bigFx.load();
+	await bigFx.adapter.write('note.md', 'local-small');
+	bigFx.remote.md5Checksum = createHash('md5').update(bigRemote).digest('hex');
+	bigFx.remote.size = String(bigRemote.length);
+	bigFx.tree.items.push(bigFx.remote);
+	bigFx.tree.media.set('note.md', bigRemote);
+	bigFx.tree.changes.push({ fileId: bigFx.remote.id, file: bigFx.remote });
+	bigFx.requests.length = 0;
+	bigFx.driveIO.length = 0;
+	await bigFx.select('sync-now');
+
+	expect(bigFx.driveIO.length).toBe(4);
+	expect(bigFx.requests).toEqual([
+		'/drive/v3/changes',
+		'/drive/v3/files/note?alt=media',
+		'/drive/v3/files/note/copy',
+		'/upload/drive/v3/files/note',
+	]);
+	// Copy request sends only JSON metadata (< 200 B), never the 32 KiB body
+	const copyIdx = bigFx.requests.indexOf('/drive/v3/files/note/copy');
+	expect(bigFx.driveIO[copyIdx]!.sent).toBeLessThan(200);
+	expect(bigFx.uploads).toEqual(['local-small']);
+	const [bigCopyPath] = [...bigFx.writes.keys()].filter(k => k !== 'note.md');
+	expect(bigCopyPath).toMatch(/^note \(conflict .+\)\.md$/);
+	expect(await bigFx.adapter.read(bigCopyPath!)).toBe(bigRemote);
+	expect(bigFx.writes.get(bigCopyPath!)).toBe(bigRemote);
+	expect(await bigFx.adapter.read('note.md')).toBe('local-small');
+	expect(bigFx.writes.get('note.md')).toBe('local-small');
+	stopBig();
+
+	// 2. Single-file conflict sync also resolves in 4 Drive requests with 0 copy upload bytes
+	const fileFx = upgrade(true);
+	fileFx.drive.allowUpload = true;
+	const stopFile = await fileFx.load();
+	await fileFx.adapter.write('note.md', 'local-file');
+	fileFx.remote.md5Checksum = createHash('md5').update('remote-file').digest('hex');
+	fileFx.remote.size = '11';
+	fileFx.tree.items.push(fileFx.remote);
+	fileFx.tree.media.set('note.md', 'remote-file');
+	fileFx.tree.changes.push({ fileId: fileFx.remote.id, file: fileFx.remote });
+	fileFx.requests.length = 0;
+	fileFx.driveIO.length = 0;
+	await fileFx.panel('note.md');
+	await fileFx.select('Sync this file with Drive');
+
+	expect(fileFx.driveIO.length).toBe(4);
+	expect(fileFx.requests).toEqual([
+		'/drive/v3/changes',
+		'/drive/v3/files/note?alt=media',
+		'/drive/v3/files/note/copy',
+		'/upload/drive/v3/files/note',
+	]);
+	expect(fileFx.uploads).toEqual(['local-file']);
+	const [fileCopyPath] = [...fileFx.writes.keys()].filter(k => k !== 'note.md');
+	expect(await fileFx.adapter.read(fileCopyPath!)).toBe('remote-file');
+	expect(fileFx.writes.get(fileCopyPath!)).toBe('remote-file');
+	expect(fileFx.writes.get('note.md')).toBe('local-file');
+	stopFile();
+
+	// 3. Opt-in Markdown auto-merge uses server-side files.copy in 4 Drive requests and writes merged Markdown to original
+	const baseText = 'top\nunchanged\nbottom';
+	const localText = 'local\nunchanged\nbottom';
+	const remoteText = 'top\nunchanged\nremote';
+	const mergedText = 'local\nunchanged\nremote';
+	const mdFx = host();
+	Object.assign(mdFx.settings, { syncOnStartup: false, autoMergeMarkdown: true });
+	mdFx.drive.allowUpload = true;
+	mdFx.remote.md5Checksum = createHash('md5').update(baseText).digest('hex');
+	mdFx.remote.size = String(baseText.length);
+	mdFx.tree.items.push(mdFx.remote);
+	mdFx.tree.media.set('note.md', baseText);
+	const stopMd = await mdFx.load();
+	// Initial download populates the in-memory Markdown base cache with baseText
+	await mdFx.select('sync-now');
+	await mdFx.select('Merge both sides');
+	await mdFx.select('Confirm merge');
+	expect(await mdFx.adapter.read('note.md')).toBe(baseText);
+
+	await mdFx.adapter.write('note.md', localText);
+	mdFx.remote.md5Checksum = createHash('md5').update(remoteText).digest('hex');
+	mdFx.remote.size = String(remoteText.length);
+	mdFx.tree.media.set('note.md', remoteText);
+	mdFx.tree.changes.push({ fileId: mdFx.remote.id, file: mdFx.remote });
+	mdFx.requests.length = 0;
+	mdFx.driveIO.length = 0;
+	mdFx.uploads.length = 0;
+	mdFx.writes.clear();
+	await mdFx.select('sync-now');
+
+	expect(mdFx.driveIO.length).toBe(4);
+	expect(mdFx.requests).toEqual([
+		'/drive/v3/changes',
+		'/drive/v3/files/note?alt=media',
+		'/drive/v3/files/note/copy',
+		'/upload/drive/v3/files/note',
+	]);
+	const [mdCopyPath] = [...mdFx.writes.keys()].filter(k => k !== 'note.md');
+	expect(await mdFx.adapter.read(mdCopyPath!)).toBe(remoteText);
+	expect(mdFx.writes.get(mdCopyPath!)).toBe(remoteText);
+	expect(await mdFx.adapter.read('note.md')).toBe(mergedText);
+	expect(mdFx.writes.get('note.md')).toBe(mergedText);
+	expect(mdFx.uploads).toEqual([mergedText]);
+	stopMd();
 });

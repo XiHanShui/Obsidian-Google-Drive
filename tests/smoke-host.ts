@@ -113,14 +113,17 @@ function host(files: Record<string, string> = {}) {
 	const writes = new Map<string, string>();
 	let uploadedCopy: DriveApiFile | undefined;
 	const createdFolders = new Map<string, DriveApiFile>();
+	const copiedFiles = new Map<string, DriveApiFile>();
+	let copySeq = 0;
 	const remote = { ...note, version: '1' };
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
 	const drive = {
-		revisionData: 'old', badListing: false, failedPath: '', moreChanges: false, failUpdate: false, allowUpload: false, failUpload: false, tagged: true, byName: [] as string[], empty: false,
+		revisionData: 'old', badListing: false, failedPath: '', moreChanges: false, failUpdate: false, allowUpload: false, failUpload: false, failCopy: false, tagged: true, byName: [] as string[], empty: false,
 		folderName: 'Renamed library', created: [] as string[], generateIdsCounts: [] as number[],
 		extraTokens: new Set<string>(), rotateRefreshToken: '',
 		emptyFolder: false, onDownload: () => {}, inaccessible: false,
+		onCopy: undefined as ((sourceId: string, req: { name: string; parents?: string[] }, copied: DriveApiFile) => DriveApiFile | { status: number; text: string } | void) | undefined,
 		onPatch: undefined as ((id: string, base: DriveApiFile, content: string, uploaded: DriveApiFile) => DriveApiFile | void) | undefined,
 		revisions: new Map<string, {
 			pages: { revisions: { id: string; modifiedTime: string; md5Checksum?: string; size?: string; keepForever?: boolean }[]; nextPageToken?: string }[];
@@ -330,6 +333,42 @@ function host(files: Record<string, string> = {}) {
 				createdFolders.set(id, { id, name, mimeType: 'application/vnd.google-apps.folder' });
 				return ok({ id });
 			}
+			const copyMatch = method === 'POST' ? /^\/drive\/v3\/files\/([^/]+)\/copy$/.exec(pathname) : null;
+			if (drive.allowUpload && copyMatch && typeof body === 'string') {
+				const sourceId = decodeURIComponent(copyMatch[1]!);
+				const source = tree.items.find(f => f.id === sourceId) ?? (sourceId === remote.id ? remote : undefined);
+				if (!source) return { status: 404, text: 'File not found' };
+				const req = JSON.parse(body) as { name: string; parents?: string[] };
+				if (tree.wait) await tree.wait;
+				if (drive.failCopy || drive.failUpload) return { status: 403, text: 'Insufficient permissions' };
+				const content = tree.media.get(source.name) ?? (source.id === 'second' ? 'def' : 'abc');
+				const copyId = ++copySeq === 1 ? 'copy' : `copy-${copySeq}`;
+				let copied: DriveApiFile = {
+					...source,
+					id: copyId,
+					name: req.name,
+					parents: req.parents?.length ? req.parents : source.parents,
+					modifiedTime: new Date().toISOString(),
+					md5Checksum: source.md5Checksum ?? createHash('md5').update(content).digest('hex'),
+					size: source.size ?? String(Buffer.byteLength(content)),
+					trashed: false,
+					version: '1',
+					headRevisionId: `rev-${copyId}-1`,
+				};
+				if (drive.onCopy) {
+					const override = drive.onCopy(sourceId, req, copied);
+					if (override && 'status' in override) return override;
+					if (override) copied = override;
+				}
+				writes.set(req.name, content);
+				uploadedCopy = copied;
+				copiedFiles.set(copied.id, copied);
+				if (tree.items.length) {
+					tree.items.push(copied);
+					tree.media.set(req.name, content);
+				}
+				return ok(copied);
+			}
 			if (pathname === drive.failedPath)
 				return { status: pathname.endsWith('/changes') ? 410 : 403, text: 'token=fixture' };
 			if (tree.items.length && pathname.startsWith('/drive/v3/files')) {
@@ -425,7 +464,7 @@ function host(files: Record<string, string> = {}) {
 						return ok({ changes: tree.changes, newStartPageToken: 'next' });
 					default: {
 						const folderId = pathname.startsWith('/drive/v3/files/') ? pathname.slice('/drive/v3/files/'.length) : '';
-						const created = createdFolders.get(folderId);
+						const created = createdFolders.get(folderId) ?? copiedFiles.get(folderId);
 						if (created) return ok(created);
 					}
 				}

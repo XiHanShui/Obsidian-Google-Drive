@@ -66,7 +66,8 @@ export async function prepareFile(options: SyncContext, state: SyncState, path: 
 			else files[p] ??= remoteFileAt(n, p);
 		}
 		await reserveCopies(plan, vault, state, { files, folders });
-		if (copyPath && conflict.reuse !== copyPath && (saved!.copyId || copyMatches.length))
+		const matchedSaved = copyPath && (conflict.reuse === copyPath || (conflict.copyPath === copyPath && !!conflict.copyId));
+		if (copyPath && !matchedSaved && (saved!.copyId || copyMatches.length))
 			throw new Error('Conflict copy changed. Preview vault sync to review it.');
 	}
 	if (copyPath) {

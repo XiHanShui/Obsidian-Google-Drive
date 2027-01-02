@@ -71,12 +71,16 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 
 	const deletes = deletionApproval(prepared, drive);
 	check();
-	// 刚通过 listChanges 核实云端无变更的常规文件更新可直接走乐观 PATCH，无需重复校验根目录。
-	const optimisticUpdatesOnly =
+	// 刚通过 listChanges 核实云端无变更的常规文件更新与冲突解决无需重复校验根目录。
+	const skipRootCheck =
 		!checkpoint.verified &&
 		!deletes &&
-		actions.every((a) => a.kind === 'uploadUpdate' && !a.local.isConfig && !a.configResolution);
-	if ((!checkpoint.verified && !optimisticUpdatesOnly) || deletes) await requireRoot(drive, state.rootFolderId);
+		actions.every(
+			(a) =>
+				(a.kind === 'uploadUpdate' && !a.local.isConfig && !a.configResolution) ||
+				(a.kind === 'conflict' && !a.receive && !a.local.isConfig),
+		);
+	if ((!checkpoint.verified && !skipRootCheck) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
 	const commit = await prepareLocalWrites(state, actions, store, check, result.errors);
 	const folderCreated = () => { result.folderCreates++; };
@@ -214,14 +218,24 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				result.downloads++;
 			}),
 	);
+	const optimisticRescue = {
+		deviceName: options.settings.deviceName,
+		onRescued: (copyPath: string) => {
+			result.conflicts.push(copyPath);
+			result.downloads++;
+			result.uploads++;
+			store.log('info', '', { path: copyPath, action: 'conflict' });
+		},
+	};
 	await mapBySize(
 		byKind('conflict').filter(a => a.receive || !a.local.isConfig),
 		(a) => Math.max(a.local.size, a.remote.size),
 		// 不同目录的同名文件可能同时恢复到同一个本地目录。
 		state.pendingMerge ? 1 : 2,
 		(act) => attempt(act, () => syncConflict(act, {
-			drive, state, local, transfer, result, app, check,
+			state, local, transfer, result, app, check,
 			selfWrites: options.selfWrites,
+			optimistic: !act.receive && !act.local.isConfig ? optimisticRescue : undefined,
 			markdown: 'direct' in prepared ? markdown : undefined,
 			saveRecovery: (file, path) => saveRecoveryCopy(app, drive, file, check, path),
 		})),
@@ -236,15 +250,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 					act.kind === 'uploadUpdate' &&
 					!act.local.isConfig &&
 					!act.configResolution
-						? {
-							deviceName: options.settings.deviceName,
-							onRescued: (copyPath: string) => {
-								result.conflicts.push(copyPath);
-								result.downloads++;
-								result.uploads++;
-								store.log('info', '', { path: copyPath, action: 'conflict' });
-							},
-						}
+						? optimisticRescue
 						: undefined;
 				await transfer.upload(
 					act.local,
