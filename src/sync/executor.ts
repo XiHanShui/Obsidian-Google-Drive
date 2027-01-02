@@ -49,6 +49,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const { actions } = plan;
 	const unresolved = actions.flatMap(a => a.kind === 'conflict' && !a.receive && a.local.isConfig ? [a.path] : []);
 	const pending = new Set(unresolved);
+	for (const path of unresolved) store.log('warn', '', { path, action: 'conflict' });
 	for (const a of actions) if ('configResolution' in a && a.configResolution) pending.add(a.path);
 	// 未纳入本次比较的配置仍须保留上次的选择提示。
 	const deferred = state.configConflicts?.filter(path => !snapshot.files[path] || !remote.snapshot.files[path]) ?? [];
@@ -74,23 +75,29 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const folderCreated = () => { result.folderCreates++; };
 	const local = localFiles(app, snapshot, check, folderCreated, commit);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
-	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget);
+	const markdown = options.settings.autoMergeMarkdown ? store.markdown : undefined;
+	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget, markdown);
 	const byKind = <K extends SyncAction['kind']>(kind: K) =>
 		actions.filter((a): a is Extract<SyncAction, { kind: K }> => a.kind === kind);
 	let completed = unresolved.length;
 	const total = actions.length;
 	onProgress?.({ phase: 'executing', completed, total });
-	const attempt = async (act: SyncAction, work: () => Promise<void>) => {
+	const attempt = async (act: SyncAction, work: () => Promise<void | false>) => {
 		// 只在动作之间暂停，让已发出的写入和冲突副本完整落盘。
 		if (options.pauseRequested?.()) return;
 		const path = 'path' in act ? act.path : act.toPath;
 		try {
 			check();
-			await work();
+			const applied = await work();
+			if (applied !== false && act.kind !== 'convergeFolder') store.log('info', '', {
+				path, from: 'fromPath' in act ? act.fromPath : undefined,
+				action: act.kind === 'conflict' && result.merged?.includes(path) ? 'merged' : act.kind,
+			});
 			pending.delete(path);
 		} catch {
 			// Drive 和磁盘异常可能包含响应正文或凭据。只传递计划中的相对路径。
 			result.errors.push(path);
+			store.log('error', '', { path, action: act.kind });
 		}
 		if (!signal?.aborted)
 			onProgress?.({ phase: 'executing', completed: ++completed, total, detail: path });
@@ -187,7 +194,8 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		// 不同目录的同名文件可能同时恢复到同一个本地目录。
 		state.pendingMerge ? 1 : 2,
 		(act) => attempt(act, () => syncConflict(act, {
-			drive, state, local, transfer, result,
+			drive, state, local, transfer, result, app, check,
+			markdown: 'direct' in prepared ? markdown : undefined,
 			saveRecovery: (file, path) => saveRecoveryCopy(app, drive, file, check, path),
 		})),
 	);
@@ -236,10 +244,10 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		for (const act of [...byKind('localTrash'), ...byKind('localRemoveEmptyDir')]) {
 			if (result.errors.length) break;
 			await attempt(act, async () => {
-				if (await deletes.removeLocal(act, local)) {
-					if (act.kind === 'localRemoveEmptyDir') result.folderRemovals++;
-					result.deletes++;
-				}
+				if (!await deletes.removeLocal(act, local)) return false;
+				if (act.kind === 'localRemoveEmptyDir') result.folderRemovals++;
+				result.deletes++;
+				return;
 			});
 		}
 	}

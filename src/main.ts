@@ -1,3 +1,4 @@
+import { tr } from './ui/language';
 import { readSettings } from './state/settings';
 import { runWorkflow, type SyncRequest } from './ui/sync-workflow';
 import { Notice, Platform, Plugin } from 'obsidian';
@@ -5,7 +6,8 @@ import { GoogleAuthManager } from './drive/auth';
 import { SyncStore } from './state/sync-store';
 import { DEFAULT_SETTINGS, type PluginSettings, type SyncResult } from './types';
 import type { ExportedCredentials } from './drive/credentials';
-import { SyncLogModal, confirmReset } from './ui/modals';
+import { SyncLogModal } from './ui/sync-log';
+import { confirmReset } from './ui/modals';
 import { DriveSetupModal } from './ui/setup-modal';
 import { GDriveSettingTab } from './ui/settings-tab';
 import { registerTools } from './ui/file-tools';
@@ -36,7 +38,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 	async resetIndex() {
 		if (this.disposed) return;
 		if (this.isBusy) {
-			new Notice('Wait for sync to finish.');
+			new Notice(tr('Wait for sync to finish.', '请等待当前同步完成。'));
 			return;
 		}
 		try {
@@ -44,12 +46,12 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 				if (!await confirmReset(this.app, signal) || signal.aborted) return;
 				await this.store.reset();
 				if (this.disposed) return;
-				this.setStatus('Drive: Setup required', 'idle');
+				this.setStatus(tr('Drive: Setup required', '云端硬盘 · 待设置'), 'idle');
 				this.settingsTab.redrawIfOpen();
-				new Notice('Index reset. Start a manual sync to review the target and set up this vault.');
+				new Notice(tr('Index reset. Start a manual sync to review the target and set up this vault.', '索引已重置。请手动同步，核对目标并完成设置。'));
 			});
 		} catch {
-			if (!this.disposed) new Notice('Could not reset the index. Check local storage and try again.');
+			if (!this.disposed) new Notice(tr('Could not reset the index. Check local storage and try again.', '无法重置索引。请检查本地存储后重试。'));
 		}
 	}
 
@@ -74,7 +76,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.addSettingTab(this.settingsTab);
 		registerTools(this);
 
-		this.ribbonEl = this.addRibbonIcon('refresh-cw', 'Sync vault with Google Drive', () => {
+		this.ribbonEl = this.addRibbonIcon('refresh-cw', tr('Sync vault with Google Drive', '将本库与 Google Drive 同步'), () => {
 			void this.triggerSync({ manual: true });
 		});
 
@@ -90,7 +92,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 		this.addCommand({
 			id: 'sync-now',
-			name: 'Sync now',
+			name: tr('Sync now', '立即同步'),
 			callback: () => {
 				void this.triggerSync({ manual: true });
 			},
@@ -98,7 +100,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 		this.addCommand({
 			id: 'full-rescan-sync',
-			name: 'Full rescan and sync',
+			name: tr('Full rescan and sync', '完整扫描并同步'),
 			callback: () => {
 				void this.triggerSync({ manual: true, forceFullScan: true });
 			},
@@ -106,7 +108,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 		this.addCommand({
 			id: 'open-sync-log',
-			name: 'View sync log',
+			name: tr('View sync log', '查看同步日志'),
 			callback: () => this.openLog(),
 		});
 
@@ -121,12 +123,13 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.setup?.close();
 		this.lifetime.abort();
 		this.scheduler?.stop();
+		this.store?.markdown.clear();
 	}
 
 	async loadSettings(): Promise<void> {
 		const { settings, needsReview } = readSettings(await this.loadData());
 		this.settings = settings;
-		if (needsReview) new Notice('Automatic sync paused. Some settings were invalid. Check sync content and paused paths before resuming.', 10000);
+		if (needsReview) new Notice(tr('Automatic sync paused. Some settings were invalid. Check sync content and paused paths before resuming.', '已暂停自动同步。部分设置无效，请核对同步内容和暂停路径后再恢复。'), 10000);
 	}
 
 	openSetup(importJson = false) {
@@ -160,20 +163,28 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		new AutomaticSyncModal(this).openUntil(this.unloadSignal);
 	}
 
-	openLog() {
-		new SyncLogModal(this.app, () => this.store.getLogs(), () => this.store.clearLogs()).openUntil(this.unloadSignal);
+	openLog(path?: string) {
+		const mask = (value?: string) => {
+			if (!value) return value;
+			for (const secret of [this.settings.clientSecret, this.settings.refreshToken])
+				if (secret) value = value.replaceAll(secret, '•••');
+			return value.replace(/[\r\n\t]/g, ' ');
+		};
+		const entries = () => this.store.getLogs().filter(entry => !path || entry.path === path || entry.from === path)
+			.map(entry => ({ ...entry, path: mask(entry.path), from: mask(entry.from) }));
+		new SyncLogModal(this.app, entries, () => this.store.clearLogs(), mask(path)).openUntil(this.unloadSignal);
 	}
 
 	async pauseAutomatic(minutes?: number, reviewing = false) {
 		if (this.disposed) return;
-		if (this.isBusy && !reviewing) new Notice('Finishing active operations and saving progress before stopping.');
+		if (this.isBusy && !reviewing) new Notice(tr('Finishing active operations and saving progress before stopping.', '正在完成当前操作并保存进度，随后将暂停。'));
 		try {
 			await this.scheduler.pause(minutes);
 			if (this.disposed) return;
 			this.settingsTab.redrawIfOpen();
 			new Notice(pauseLabel(this.settings.automaticPause));
 		} catch {
-			if (!this.disposed) new Notice('Paused for this session. Could not save the pause. Check local storage.');
+			if (!this.disposed) new Notice(tr('Paused for this session. Could not save the pause. Check local storage.', '仅本次会话已暂停。无法保存暂停状态，请检查本地存储。'));
 		}
 	}
 
@@ -181,10 +192,10 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		if (this.settings.automaticPause) {
 			const label = pauseLabel(this.settings.automaticPause);
 			this.settingsTab.updatePauseLabel(label);
-			this.statusBarEl?.setText('Drive: ' + label);
+			this.statusBarEl?.setText(tr('Drive: ', '云端硬盘 · ') + label);
 			return;
 		}
-		this.statusBarEl?.setText(this.auth.hasCredentials() ? 'Drive: Idle' : 'Connect Google Drive');
+		this.statusBarEl?.setText(this.auth.hasCredentials() ? tr('Drive: Idle', '云端硬盘 · 空闲') : tr('Connect Google Drive', '连接 Google Drive'));
 	}
 
 	// 输入框可能连续提交。串行合并已保存的设置，失败时保持原调度与筛选规则。
@@ -195,6 +206,8 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			const patch = change();
 			await this.saveData({ ...this.settings, ...patch, settingsVersion: 2 });
 			signal.throwIfAborted();
+			if (patch.autoMergeMarkdown === false || 'clientId' in patch || 'refreshToken' in patch ||
+				'remoteFolderName' in patch || 'oauthScope' in patch) this.store.markdown.clear();
 			Object.assign(this.settings, patch);
 		});
 		this.settingsWrite = write.catch(() => {});
@@ -209,7 +222,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		} catch {
 			if (!this.disposed) {
 				this.settingsTab.redrawIfOpen();
-				new Notice('Could not save settings. Check local storage and try again.');
+				new Notice(tr('Could not save settings. Check local storage and try again.', '无法保存设置。请检查本地存储后重试。'));
 			}
 			return false;
 		}
@@ -229,7 +242,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 
 	async togglePaused(path: string) {
 		if (this.isBusy || this.disposed) {
-			new Notice('Wait for sync to finish.');
+			new Notice(tr('Wait for sync to finish.', '请等待当前同步完成。'));
 			return;
 		}
 		path = normalizeVaultPath(path);
@@ -242,7 +255,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		const pausedPaths = resume ? previous.filter(p => p !== path) : [...previous, path];
 		if (!await this.saveSettings(() => ({ pausedPaths }))) return;
 		this.settingsTab.redrawIfOpen();
-		new Notice(resume ? 'Sync resumed for ' + path : 'Paused on this device · ' + path + '. Renaming creates a new path that can sync.');
+		new Notice(resume ? tr('Sync resumed for ', '已恢复同步 · ') + path : tr('Paused on this device · ', '本设备已暂停 · ') + path + tr('. Renaming creates a new path that can sync.', '。改名后的新路径可参与同步。'));
 	}
 
 	async triggerSync(request: SyncRequest): Promise<SyncResult | null> {
@@ -254,7 +267,7 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		}
 
 		if (this.isBusy) {
-			if (request.manual) new Notice('Google Drive sync is already running.');
+			if (request.manual) new Notice(tr('Google Drive sync is already running.', '正在同步，请稍候。'));
 			return null;
 		}
 		return this.scheduler.withOperation(signal => runWorkflow(request, {

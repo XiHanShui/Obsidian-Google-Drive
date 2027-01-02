@@ -5,7 +5,7 @@ import type { SyncExecutorOptions } from './executor';
 import { md5 } from '../utils/md5';
 import { normalizeVaultPath, syncFilter } from '../utils/path';
 
-export type EditTracking = Pick<SyncExecutorOptions, 'dirtyPaths' | 'reviewChanges' | 'onCommitted' | 'pauseRequested'>;
+export type EditTracking = Pick<SyncExecutorOptions, 'folderRename' | 'dirtyPaths' | 'reviewChanges' | 'onCommitted' | 'pauseRequested'>;
 
 type ExecuteSync = (tracking: EditTracking) => Promise<SyncResult | null>;
 
@@ -17,6 +17,7 @@ export class SyncScheduler {
 	private pollTimer?: number;
 	private pollMinutes = 0;
 	private pauseTimer?: number;
+	private folderRename?: { from: string; to: string };
 	private pending = new Set<string>();
 	private overflow = false;
 	private verified = false;
@@ -87,6 +88,7 @@ export class SyncScheduler {
 		plugin.registerEvent(
 			vault.on('rename', (f, old) => {
 				const kind = 'children' in f ? 'folder' : 'file';
+				if (kind === 'folder') this.folderRename = { from: normalizeVaultPath(old), to: normalizeVaultPath(f.path) };
 				edited(old, kind);
 				edited(f.path, kind);
 			}),
@@ -158,7 +160,9 @@ export class SyncScheduler {
 			await this.pause();
 			signal.throwIfAborted();
 		}
-		const result = this.started ? await this.syncVault(signal, run) : await run({});
+		const rename = this.folderRename;
+		this.folderRename = undefined;
+		const result = this.started ? await this.syncVault(signal, tracking => run({ ...tracking, folderRename: rename })) : await run({});
 		if (resume && result?.status === 'ok' && !result.pendingMerge) {
 			signal.throwIfAborted();
 			await this.persistPause(null);

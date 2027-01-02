@@ -6,7 +6,9 @@ import type { localFiles } from './local';
 import { applyReceiptChoice } from './receive-only';
 import { requireRoot, ROOT_ERROR, SyncCheckError } from './remote';
 
-export type Tool = { kind: 'health'; mode: 'quick' | 'deep' } | { kind: 'view' | 'recover' | 'open'; path: string };
+export type Tool = { kind: 'history'; path: string; id?: string; token?: string } |
+	{ kind: 'restore'; path: string; id: string; revision: import('../drive/client').DriveRevision } |
+	{ kind: 'health'; mode: 'quick' | 'deep' } | { kind: 'view' | 'recover' | 'open'; path: string };
 export type Decision = { config: ConfigChoices } | 'receive' | 'sync' | 'create' | false;
 export interface ReviewData {
 	compareConfig: (path: string) => ReturnType<typeof compareConfig>;
@@ -117,7 +119,7 @@ export async function approvedTool(
 ) {
 	const accountId = await auth.getAccountId(true);
 	context.signal?.throwIfAborted();
-	if (context.settings.automaticPause && tool.kind === 'recover') {
+	if (context.settings.automaticPause && (tool.kind === 'recover' || tool.kind === 'restore')) {
 		if (!await confirmRecovery(tool.path)) return;
 		context.signal?.throwIfAborted();
 		await recheckAccount(auth, accountId);
@@ -190,7 +192,10 @@ export async function approvedSync(request: SyncExecutorOptions) {
 	const fresh = !!request.onlyFile || !!request.resumeAutomatic;
 	const accountId = await auth.getAccountId(fresh);
 	signal?.throwIfAborted();
-	const options = { ...request, accountId };
+	const options = {
+		...request, accountId,
+		folderRename: request.preview || request.resumeAutomatic || request.settings.automaticPause ? undefined : request.folderRename,
+	};
 	const copyDate = new Date();
 	let current = await prepareSync(options, saved, copyDate);
 	if (options.pauseRequested?.()) return;
@@ -199,7 +204,7 @@ export async function approvedSync(request: SyncExecutorOptions) {
 		// 空闲增量只查游标。直接执行的写入也要验证当前账号。
 		if (!fresh && hasChanges(current.plan)) await recheckAccount(auth, accountId);
 		if (options.pauseRequested?.()) return;
-		return current;
+		return { ...current, direct: true };
 	}
 	if (!review) return;
 	await verifyReviewRoot(drive, current);

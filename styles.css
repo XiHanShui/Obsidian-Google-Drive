@@ -173,3 +173,26 @@
 	margin-top: var(--size-4-1);
 	font-size: var(--font-ui-smaller);
 }
+
+.gdrive-log-summary {
+	display: flex;
+	flex-wrap: wrap;
+	gap: var(--size-4-3);
+	margin-bottom: var(--size-4-2);
+	font-weight: var(--font-semibold);
+}
+
+.gdrive-log-row {
+	display: grid;
+	grid-template-columns: max-content 1fr;
+	gap: var(--size-4-3);
+	padding: var(--size-4-2) 0;
+	border-bottom: 1px solid var(--background-modifier-border);
+	overflow-wrap: anywhere;
+	font-size: var(--font-ui-small);
+}
+
+.gdrive-log-row > :first-child { color: var(--text-muted); }
+.gdrive-log-error { color: var(--text-error); }
+.gdrive-log-warn { color: var(--color-orange); }
+.gdrive-log-summary .gdrive-log-info { color: var(--color-green); }

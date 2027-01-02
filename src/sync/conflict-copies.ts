@@ -1,4 +1,5 @@
-import type { Vault } from 'obsidian';
+import { mergeNote, type MarkdownBases } from './markdown';
+import type { App, Vault } from 'obsidian';
 import type { SyncStore } from '../state/sync-store';
 import type { GoogleDriveClient } from '../drive/client';
 import { sameRemote } from '../drive/tree';
@@ -175,6 +176,9 @@ export async function restoreInterruptedMoves(state: SyncState, actions: SyncAct
 }
 
 interface CopyContext {
+	app: App;
+	markdown?: MarkdownBases;
+	check: () => void;
 	drive: GoogleDriveClient;
 	state: SyncState;
 	local: ReturnType<typeof localFiles>;
@@ -186,7 +190,7 @@ interface CopyContext {
 export function verifyCopyDestination(siblings: RemoteNode[], path: string, expected?: RemoteNode) {
 	const name = baseNameOf(path);
 	const copies = siblings.filter(n => n.name.normalize('NFC') === name);
-	if (expected ? copies.length !== 1 || !sameRemote(expected, copies[0]!) : copies.length > 0)
+	if (expected ? copies.length !== 1 || !sameRemote(expected, copies[0]!) || expected.size !== copies[0]!.size : copies.length > 0)
 		throw new Error('Conflict copy destination changed. Preview again.');
 }
 
@@ -202,6 +206,7 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 	}
 	if (effect.mode === 'config' || file.isConfig) throw new Error('Configuration conflict. Review both copies before syncing.');
 	const { path } = effect;
+	let original = file;
 	const reservations = state.recoveryCopies;
 	const reservation = reservations?.[remote.id];
 	const expected = effect.mode === 'move' ? effect.reuse : path;
@@ -241,12 +246,23 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 		reservation.md5 = hash;
 		reservation.copyId = copy.id;
 		result.uploads++;
+		const base = state.base[file.path];
+		const ancestor = base && context.markdown?.get(base.md5);
+		if (ancestor && base && base.id === remote.id && download && remote.md5 && copy.id !== remote.id &&
+			copy.md5 === download.hash && /\.md$/i.test(file.path)) {
+			await drive.requireUnchanged(state.remoteNodes[remote.id]!);
+			const merged = await mergeNote(context.app, file, base, ancestor, content, context.check);
+			if (merged) {
+				original = merged;
+				(result.merged ??= []).push(file.path);
+			}
+		}
 	}
 	// 副本上传期间两端都可能被编辑。确认副本后才允许更新原件。
 	const copy = reservation.copyId && state.remoteNodes[reservation.copyId];
 	if (!copy || copy.id === remote.id || copy.md5 !== reservation.md5) throw new Error('Cannot verify conflict copy.');
-	await drive.requireUnchanged(copy);
-	await transfer.upload(file, remote.id, {
+	// 最终目录列表同时核对副本的唯一性、版本、大小和校验和。
+	await transfer.upload(original, remote.id, {
 		async verifyCopy(siblings) {
 			verifyCopyDestination(siblings ?? await drive.listChildren(remote.parentId), path, copy);
 			if (md5(await local.readLocalBinary(path, false)) !== reservation.md5)

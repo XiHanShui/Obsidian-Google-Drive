@@ -3,6 +3,8 @@ import { createEmptySyncState, type BaseEntry, type SyncLogEntry, type SyncState
 import { replayReceipt, type ReceiptRecord } from '../sync/receive-only';
 import { normalizeVaultPath } from '../utils/path';
 
+import { MarkdownBases } from '../sync/markdown';
+
 const MAX_LOGS = 200;
 
 type DiskState = Omit<SyncState, 'version' | 'base'> & {
@@ -93,6 +95,7 @@ function decode(state: DiskState, receipt?: string): SyncState {
 export class SyncStore {
 	private statePath: string;
 	private adapter: DataAdapter;
+	readonly markdown = new MarkdownBases();
 	private logs: SyncLogEntry[] = [];
 	private hasReceipt = false;
 	private failure?: SyncLogEntry;
@@ -115,7 +118,7 @@ export class SyncStore {
 			if (!await this.adapter.exists(this.failurePath)) return;
 			const entry = JSON.parse(await this.adapter.read(this.failurePath)) as SyncLogEntry;
 			if (entry.level === 'error' && Number.isFinite(entry.timestamp) &&
-				typeof entry.message === 'string' && entry.message.length <= 1200) this.failure = entry;
+				typeof entry.message === 'string' && entry.message.length <= 1200) this.failure = { level: 'error', timestamp: entry.timestamp, message: entry.message };
 		} catch {
 			this.log('warn', 'Could not read the last failure summary.');
 		}
@@ -235,6 +238,7 @@ export class SyncStore {
 	async reset(): Promise<SyncState> {
 		const empty = createEmptySyncState();
 		await this.save(empty);
+		this.markdown.clear();
 		// 新快照已经使旧游标失效，清理失败也不能把重置报告为未执行。
 		try {
 			if (await this.adapter.exists(this.cursorPath)) await this.adapter.remove(this.cursorPath);
@@ -245,8 +249,9 @@ export class SyncStore {
 		return empty;
 	}
 
-	log(level: SyncLogEntry['level'], message: string): void {
+	log(level: SyncLogEntry['level'], message: string, file?: Pick<SyncLogEntry, 'action' | 'path' | 'from'>): void {
 		this.logs.push({
+			...file,
 			timestamp: Date.now(),
 			level,
 			message,

@@ -32,6 +32,7 @@ export function transfers(
 	ensureFolder: (path: string) => Promise<string>,
 	check: () => void,
 	verifyTarget?: () => Promise<RemoteNode[]>,
+	markdown?: import('./markdown').MarkdownBases,
 ) {
 	async function fetchFile(remote: RemoteFileEntry) {
 		check();
@@ -49,6 +50,7 @@ export function transfers(
 		if (configResolution) await drive.requireUnchanged(state.remoteNodes[remote.id]!);
 		const stat = await local.writeLocalBinary(remote.path, content, mtime, isConfig);
 		rememberFile(state, remote.path, remote, { ...stat, md5: hash });
+		if (!isConfig) markdown?.remember(remote.path, hash, content);
 	}
 
 	async function upload(
@@ -75,6 +77,7 @@ export function transfers(
 			? await drive.updateFile(id, content, mime, mtime)
 			: await drive.uploadFile(baseNameOf(path), parent, content, mime, mtime);
 		rememberFile(state, path, node, file);
+		if (!isConfig) markdown?.remember(path, file.md5, content);
 		state.remoteNodes[node.id] = node;
 	}
 

@@ -24,6 +24,7 @@ export interface SyncContext {
 	onlyFile?: string;
 	signal?: AbortSignal;
 	forceFullScan?: boolean;
+	folderRename?: { from: string; to: string };
 	dirtyPaths?: ReadonlySet<string> | null;
 	reviewChanges?: () => ReadonlySet<string> | null;
 	onProgress?: (progress: SyncProgress) => void;
@@ -93,17 +94,18 @@ export async function prepareSync(options: SyncContext, state: SyncState, copyDa
 		}
 	}
 	if (resumePath) delete cached[resumePath];
-	const { snapshot, hashedCount, reusedCount } = await scanLocalVault(
-		vault,
-		cached,
-		filter,
-		settings.syncConfigDir,
-		dirtyPaths ?? undefined,
+	// 改名事件只用于推测路径。仅整棵子树折叠为一次改名时才采纳，执行前仍逐文件校验。
+	const hint = cached === state.base && !initial && !state.pendingMerge && !reviewed && !previous && !resumePath
+		? options.folderRename : undefined;
+	const scan = await scanLocalVault(
+		vault, cached, filter, settings.syncConfigDir, dirtyPaths ?? undefined,
+		hint?.from && hint.to && cached[hint.from]?.type === 'folder' && !cached[hint.to] ? hint : undefined,
 	);
-	store.log('info', 'Local scan: ' + reusedCount + ' cached, ' + hashedCount + ' hashed.');
+	const { snapshot, provisional } = scan;
+	let { hashedCount, reusedCount } = scan;
 	check();
 	const subset =
-		!resumePath && !checkpoint.dirty && !settings.syncConfigDir ? changedFiles(state, snapshot) : undefined;
+		!provisional && !resumePath && !checkpoint.dirty && !settings.syncConfigDir ? changedFiles(state, snapshot) : undefined;
 	const remote = subset
 		? { snapshot: subset.remote, protectedFolders: new Set<string>() }
 		: remoteTree(state, filter);
@@ -134,11 +136,25 @@ export async function prepareSync(options: SyncContext, state: SyncState, copyDa
 		if (localView.files[path]?.isConfig && remote.snapshot.files[path]) delete base[path];
 	}
 	for (const dir of protectedFolders) remote.protectedFolders.add(dir);
-	const plan = buildSyncPlan(localView, base, remote.snapshot, {
-		configDir, deviceName: settings.deviceName, copyDate,
-		protectedFolders: remote.protectedFolders,
-	});
-	if (!subset) foldDirectoryMove(plan, state, snapshot, remote.snapshot, remote.protectedFolders);
+	const makePlan = (view: typeof snapshot) => {
+		const next = buildSyncPlan(view, base, remote.snapshot, {
+			configDir, deviceName: settings.deviceName, copyDate,
+			protectedFolders: remote.protectedFolders,
+		});
+		if (!subset) foldDirectoryMove(next, state, view, remote.snapshot, remote.protectedFolders);
+		return next;
+	};
+	let plan = makePlan(localView);
+	const first = plan.actions[0];
+	if (provisional && (plan.actions.length !== 1 || first?.kind !== 'renameFolder' || !first.onDrive ||
+		first.fromPath !== hint?.from || first.toPath !== hint.to || returning.size)) {
+		await scan.verifyProvisional();
+		hashedCount += provisional;
+		reusedCount -= provisional;
+		check();
+		plan = makePlan(snapshot);
+	}
+	store.log('info', 'Local scan: ' + reusedCount + ' cached, ' + hashedCount + ' hashed.');
 	await reserveCopies(plan, vault, state, remote.snapshot);
 	const receivePlan = (initial || state.pendingMerge) && state.rootFolderId
 		? await receiveOnly(plan, vault, copyDate, state, snapshot) : undefined;

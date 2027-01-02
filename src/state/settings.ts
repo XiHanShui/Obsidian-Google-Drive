@@ -19,7 +19,7 @@ export function readSettings(raw: unknown) {
 	settings.pausedPaths = [...new Set(settings.pausedPaths)];
 	settings.configGroups = [...new Set(settings.configGroups)];
 
-	for (const key of ['syncNotes', 'syncAttachments', 'syncConfigDir'] as const) {
+	for (const key of ['autoMergeMarkdown', 'syncNotes', 'syncAttachments', 'syncConfigDir'] as const) {
 		if (typeof settings[key] !== 'boolean') {
 			settings[key] = false;
 			needsReview = true;

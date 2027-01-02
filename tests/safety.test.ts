@@ -774,11 +774,12 @@ it('reduces a 183-file, ten-folder rename to one write with no delete or upload'
 		files['new/' + parent + '/' + name] = 'note' + i;
 		descendants[child.id] = child;
 	}
-	const { drive, run, store } = fixture(files, folders, entries);
+	const { drive, run, store, env } = fixture(files, folders, entries);
 	drive.listSubtree = async () => descendants;
 	const move = vi.fn(async () => ({ ...folder, name: 'new' }));
 	drive.moveOrRename = move;
-	const result = await run({ massDeleteThreshold: 1 });
+	const result = await run({ massDeleteThreshold: 1 }, { folderRename: { from: 'box', to: 'new' } });
+	expect(env.app.vault.readBinary).toHaveBeenCalledTimes(183);
 	expect(result).toMatchObject({ status: 'ok', moves: 1, movedItems: 193, uploads: 0, downloads: 0, deletes: 0 });
 	expect(move).toHaveBeenCalledExactlyOnceWith('dir', { name: 'new' });
 	expect(drive.trashFile).not.toHaveBeenCalled();
@@ -896,4 +897,26 @@ it.each(['moved', 'inaccessible'])('protects the %s child of a trashed Drive fol
 	await expect(run({}, { forceFullScan: true, review })).rejects.toThrow(/403|unavailable/);
 	expect(review).not.toHaveBeenCalled();
 	expect(await env.adapter.read('box/x.md')).toBe('old');
+});
+
+it('rejects a same-size same-time edit before applying an event-hinted directory rename', async () => {
+	const { env, run, move } = renameFixture(true);
+	env.files.get('new/a.md')!.content = bytes('other');
+	const result = await run({}, { folderRename: { from: 'box', to: 'new' } });
+	expect(result.status).toBe('partial');
+	expect(move).not.toHaveBeenCalled();
+	expect(await env.adapter.read('new/a.md')).toBe('other');
+});
+
+it('discards a stale folder rename hint before showing any deletion or upload', async () => {
+	const { run, env, move } = renameFixture(true);
+	env.files.get('new/a.md')!.content = bytes('other');
+	await env.adapter.write('extra.md', 'new');
+	const result = await run({}, { folderRename: { from: 'box', to: 'new' }, review: async ({ plan }) => {
+		expect(plan.actions.some(a => a.kind === 'renameFolder')).toBe(false);
+		expect(plan.actions.some(a => a.kind === 'uploadCreate' && a.path === 'new/a.md')).toBe(true);
+		return false;
+	} });
+	expect(result.status).toBe('cancelled');
+	expect(move).not.toHaveBeenCalled();
 });

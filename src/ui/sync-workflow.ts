@@ -1,3 +1,4 @@
+import { tr } from './language';
 import { Notice } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
 import { AuthError } from '../drive/auth';
@@ -37,9 +38,9 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 	const preview = request.kind === undefined && request.manual && request.preview;
 	const inspecting = tool || paused || resumePath || preview;
 	const fileTool = !!onlyFile || (tool && tool.kind !== 'health');
-	plugin.setStatus(inspecting ? 'GDrive: Checking…' : 'GDrive: Syncing...', 'syncing');
+	plugin.setStatus(inspecting ? tr('GDrive: Checking…', '云端硬盘 · 正在检查…') : tr('GDrive: Syncing...', '云端硬盘 · 正在同步…'), 'syncing');
 
-	let progressNotice = manual ? new Notice(inspecting ? 'Checking Google Drive…' : 'Syncing with Google Drive...', 0) : null;
+	let progressNotice = manual ? new Notice(inspecting ? tr('Checking Google Drive…', '正在检查 Google Drive…') : tr('Syncing with Google Drive...', '正在与 Google Drive 同步…'), 0) : null;
 
 	const hideProgress = () => {
 		progressNotice?.hide();
@@ -49,9 +50,10 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 	const handleProgress = (p: SyncProgress) => {
 		if (signal.aborted) return;
 		const label = p.phase === 'executing'
-			? `Transferring changes (${p.completed}/${p.total})` : p.detail;
+			? tr(`Transferring changes (${p.completed}/${p.total})`, `正在传输（${p.completed}/${p.total}）`)
+			: tr(p.detail ?? '', { fetching: '正在获取云端更改', scanning: '正在扫描本地库', planning: '正在规划同步', saving: '正在保存进度' }[p.phase]);
 		if (!label) return;
-		plugin.setStatus('Drive: ' + label, 'syncing');
+		plugin.setStatus(tr('Drive: ', '云端硬盘 · ') + label, 'syncing');
 		progressNotice?.setMessage(label);
 	};
 
@@ -59,13 +61,13 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 		const loaded = manual && !resumeAutomatic ? undefined : await plugin.store.load();
 		signal.throwIfAborted();
 		if (loaded?.pendingMerge && resumeAutomatic) {
-			plugin.setStatus('Drive: Review required', 'idle');
-			new Notice('Receive only is still active. Review two-way sync first.');
+			plugin.setStatus(tr('Drive: Review required', '云端硬盘 · 需要检查'), 'idle');
+			new Notice(tr('Receive only is still active. Review two-way sync first.', '目前仍为仅接收模式。请先检查双向同步。'));
 			return null;
 		}
 		if (loaded && (!loaded.rootFolderId || !loaded.target?.accountId)) {
-			if (resumeAutomatic) new Notice('Run a manual sync to finish setup before resuming.');
-			plugin.setStatus('Drive: Setup required', 'idle');
+			if (resumeAutomatic) new Notice(tr('Run a manual sync to finish setup before resuming.', '恢复前请先手动同步，完成设置。'));
+			plugin.setStatus(tr('Drive: Setup required', '云端硬盘 · 待设置'), 'idle');
 			return null;
 		}
 		const context = {
@@ -77,14 +79,16 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 			context.settings.pausedPaths = context.settings.pausedPaths.filter(path => path !== resumePath);
 		if (tool) {
 			const approved = await approvedTool(context, tool, path => {
-				plugin.setStatus('Drive: Review', 'idle');
+				plugin.setStatus(tr('Drive: Review', '云端硬盘 · 检查'), 'idle');
 				return confirmRecovery(plugin.app, path, signal);
 			});
 			if (!approved) return null;
-			const check = await showTool(approved, tool, plugin.unloadSignal);
+			const check = await showTool(approved, tool, plugin.unloadSignal, selected => {
+				void plugin.triggerSync({ manual: true, kind: 'tool', tool: selected });
+			});
 			signal.throwIfAborted();
-			if (check === 'incomplete') plugin.setStatus('Drive: Check incomplete', 'error');
-			else plugin.setStatus('Drive: Idle', 'idle');
+			if (check === 'incomplete') plugin.setStatus(tr('Drive: Check incomplete', '云端硬盘 · 检查未完成'), 'error');
+			else plugin.setStatus(tr('Drive: Idle', '云端硬盘 · 空闲'), 'idle');
 			return null;
 		}
 		return runSync({
@@ -98,11 +102,11 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 			onProgress: handleProgress,
 			review: async (data) => {
 				hideProgress();
-				plugin.setStatus('Drive: Review', 'idle');
+				plugin.setStatus(tr('Drive: Review', '云端硬盘 · 检查'), 'idle');
 				const decision = await reviewSync(plugin, data, signal, context.settings, resumeAutomatic);
 				if (!decision || signal.aborted) return false;
-				progressNotice = new Notice('Verifying approved changes…', 0);
-				plugin.setStatus('Drive: Verifying…', 'syncing');
+				progressNotice = new Notice(tr('Verifying approved changes…', '正在核实已确认的更改…'), 0);
+				plugin.setStatus(tr('Drive: Verifying…', '云端硬盘 · 正在核实…'), 'syncing');
 				return decision;
 			},
 		});
@@ -112,14 +116,14 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 		const result = await scheduler.withSync(request, signal, execute);
 		signal.throwIfAborted();
 		if (!result) return null;
-		if (resumeAutomatic && !plugin.settings.automaticPause) new Notice('Automatic sync resumed.');
+		if (resumeAutomatic && !plugin.settings.automaticPause) new Notice(tr('Automatic sync resumed.', '自动同步已恢复。'));
 		if (result.errors.length) {
 			const message = failureSummary(result, plugin.settings);
 			await plugin.store.saveFailure(message);
 			if (signal.aborted) return null;
 			redraw();
 			const review = result.configConflicts?.[0];
-			plugin.setStatus('Drive: ' + result.errors.length + ' failed' + (review ? ' · Review ' + preference(review) : ''), 'error');
+			plugin.setStatus(tr('Drive: ', '云端硬盘 · ') + result.errors.length + tr(' failed', ' 项失败') + (review ? tr(' · Review ', ' · 请检查 ') + preference(review) : ''), 'error');
 			if (manual) new Notice(message, 10000);
 			return result;
 		}
@@ -127,35 +131,35 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 		if (signal.aborted) return null;
 		if (manual) redraw();
 		if (result.pendingMerge) {
-			plugin.setStatus('Drive: Review required', 'idle');
-			if (manual) new Notice(`${receipt(result)} · ${result.skipped} skipped. ` +
+			plugin.setStatus(tr('Drive: Review required', '云端硬盘 · 需要检查'), 'idle');
+			if (manual) new Notice(tr(`${receipt(result)} · ${result.skipped} skipped. `, `${receipt(result)} · 跳过 ${result.skipped} 项。`) +
 				savedCopies(result, plugin.settings) +
-				'Automatic sync paused. Select Sync now to retry downloads, view copies or review two-way sync.', 10000);
+				tr('Automatic sync paused. Select Sync now to retry downloads, view copies or review two-way sync.', '自动同步已暂停。点击“立即同步”可重试下载、查看副本或检查双向同步。'), 10000);
 			return result;
 		}
 		if (onlyFile && result.status === 'ok') {
-			plugin.setStatus('Drive: Idle', 'idle');
+			plugin.setStatus(tr('Drive: Idle', '云端硬盘 · 空闲'), 'idle');
 			const copy = result.conflicts[0];
-			new Notice('File synced · ' + onlyFile + (copy ? ' · Drive version saved as ' + copy : ''));
+			new Notice((result.merged?.length ? tr('Note merged · ', '已合并笔记 · ') : tr('File synced · ', '文件已同步 · ')) + onlyFile + (copy ? tr(' · Drive version saved as ', ' · 云端版本已另存为 ') + copy : ''));
 		} else showSyncResult(plugin, result, manual);
 		return result;
 	} catch (err) {
 		if (signal.aborted) {
-			if (!plugin.unloadSignal.aborted) plugin.setStatus('GDrive: Cancelled', 'idle');
+			if (!plugin.unloadSignal.aborted) plugin.setStatus(tr('GDrive: Cancelled', '云端硬盘 · 已取消'), 'idle');
 			return null;
 		}
 		const expired = err instanceof AuthError && err.isFatal;
 		const message = failureAdvice(err, expired, !!fileTool);
-		const summary = (tool ? 'Drive action failed. ' : 'Sync failed. ') + message;
+		const summary = (tool ? tr('Drive action failed. ', '云端操作失败。') : tr('Sync failed. ', '同步失败。')) + message;
 		if (tool) plugin.store.log('error', summary);
 		else await plugin.store.saveFailure(summary);
 		if (signal.aborted) return null;
 		redraw();
-		plugin.setStatus(tool ? 'Drive: Check failed' : 'GDrive: Sync error', 'error');
+		plugin.setStatus(tool ? tr('Drive: Check failed', '云端硬盘 · 检查失败') : tr('GDrive: Sync error', '云端硬盘 · 同步错误'), 'error');
 
 		if (expired) {
 			if (manual) plugin.openSetup();
-			else new Notice('Google Drive sign-in expired. Select sync to reconnect.', 8000);
+			else new Notice(tr('Google Drive sign-in expired. Select sync to reconnect.', 'Google Drive 登录已过期。点击同步重新连接。'), 8000);
 		} else if (manual) {
 			new Notice(summary, 6000);
 		}

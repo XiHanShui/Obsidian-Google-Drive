@@ -862,7 +862,7 @@ it.each([
 	expect(first.status).toBe('partial');
 	const copy = first.conflicts[0]!;
 	drive.requireUnchanged.mockImplementation(async item => {
-		if (item.id !== copy) return;
+		if (item.id !== (scope === 'file' ? copy : onlyFile)) return;
 		if (change === 'edited') cloud[copy] = 'edited';
 		const siblings = change === 'edited' ? [node(copy, 'edited')]
 			: [node(copy, 'theirs'), { ...node(copy, 'other'), id: 'duplicate' }];
@@ -972,9 +972,11 @@ it.each(['vault', 'file'])('stops %s sync when a new conflict copy becomes ambig
 	await run();
 	await adapter.write(onlyFile, 'mine');
 	cloud[onlyFile] = 'theirs';
-	drive.requireUnchanged.mockImplementation(async item => {
-		if (item.id !== onlyFile)
-			drive.listChildren.mockResolvedValue([node(onlyFile, 'theirs'), item, { ...item, id: 'duplicate' }]);
+	const upload = drive.uploadFile.getMockImplementation()!;
+	drive.uploadFile.mockImplementation(async (...args) => {
+		const item = await upload(...args);
+		drive.listChildren.mockResolvedValue([node(onlyFile, 'theirs'), item, { ...item, id: 'duplicate' }]);
+		return item;
 	});
 	const result = await run(scope === 'file' ? { onlyFile } : { forceFullScan: true });
 	expect(result).toMatchObject({ status: 'partial', uploads: 1 });
@@ -1017,3 +1019,46 @@ it.each(['before', 'after'])('reuses a received conflict copy after unload %s it
 	expect(await adapter.exists(received.conflicts[0]!)).toBe(false);
 	expect(Object.values(cloud).sort()).toEqual(['mine', 'theirs']);
 });
+
+it.each(['merge', 'preview', 'disabled', 'overlap', 'edit during backup', 'cold start'])(
+	'preserves both originals on a Markdown conflict · %s', async mode => {
+		const base = 'top\nunchanged\nbottom';
+		const mine = 'local\nunchanged\nbottom';
+		const theirs = mode === 'overlap' ? 'other\nunchanged\nbottom' : 'top\nunchanged\nremote';
+		const { run, drive, adapter, cloud, files, app, store } = setup({ 'a.md': base });
+		const settings = { ...DEFAULT_SETTINGS, autoMergeMarkdown: mode !== 'disabled' };
+		await run({ settings });
+		await adapter.write('a.md', mine);
+		cloud['a.md'] = theirs;
+		drive.listChanges.mockResolvedValue({ changes: [{
+			fileId: 'a.md', file: { id: 'a.md', name: 'a.md', parents: ['root'], mimeType: 'text/markdown',
+				md5Checksum: md5String(theirs), size: String(theirs.length), modifiedTime: node('a.md', theirs).modifiedTime },
+		}] as never[], newStartPageToken: 'new' });
+		if (mode === 'edit during backup') {
+			const create = app.vault.createBinary.getMockImplementation()!;
+			app.vault.createBinary.mockImplementation(async (...args) => {
+				if (args[0].startsWith(RECOVERY_DIR + '/')) await adapter.write('a.md', 'late');
+				return create(...args);
+			});
+		}
+		if (mode === 'cold start') store.markdown.clear();
+		const result = await run({ settings, preview: mode === 'preview' });
+		const copy = result.conflicts[0]!;
+		expect(await adapter.read(copy)).toBe(theirs);
+		expect(cloud[copy]).toBe(theirs);
+		const backup = [...files.keys()].find(name => name.startsWith(RECOVERY_DIR + '/'));
+		if (mode === 'merge' || mode === 'edit during backup') expect(await adapter.read(backup!)).toBe(mine);
+		else expect(backup).toBeUndefined();
+		if (mode === 'edit during backup') {
+			expect(result.status).toBe('partial');
+			expect(await adapter.read('a.md')).toBe('late');
+			expect(cloud['a.md']).toBe(theirs);
+			return;
+		}
+		const expected = mode === 'merge' ? 'local\nunchanged\nremote' : mine;
+		expect(result.merged).toEqual(mode === 'merge' ? ['a.md'] : undefined);
+		expect(await adapter.read('a.md')).toBe(expected);
+		expect(cloud['a.md']).toBe(expected);
+		expect((await store.load()).base['a.md']?.md5).toBe(md5String(expected));
+	},
+);

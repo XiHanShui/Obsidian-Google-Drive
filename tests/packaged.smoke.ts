@@ -139,7 +139,7 @@ it('keeps a paused path on dismissal and reviews a missing shared version before
 });
 
 it('shows the two-way conflict transfers and uses the exact copy name approved in preview', async () => {
-	const { load, select, adapter, messages, expand, requests, writes, drive } = host({ 'note.md': 'mine' });
+	const { load, select, adapter, messages, expand, requests, writes, drive, driveIO } = host({ 'note.md': 'mine' });
 	drive.allowUpload = true;
 	const stop = await load();
 	await select('preview-sync');
@@ -150,7 +150,9 @@ it('shows the two-way conflict transfers and uses the exact copy name approved i
 	const copy = effect?.split(' → ')[1];
 	expect(copy).toMatch(/^note \(conflict .+\)\.md$/);
 	await vi.advanceTimersByTimeAsync(3000);
+	const before = driveIO.length;
 	await select('Confirm merge');
+	expect(driveIO.length - before).toBe(14);
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
 	expect([...writes]).toEqual([[copy, 'abc'], ['note.md', 'mine']]);
 	expect(await adapter.read('note.md')).toBe('mine');
@@ -236,7 +238,7 @@ it.each([
 	const stop = await load();
 	expect(messages).not.toContain(unchanged);
 	await adapter.write('note.md', 'private edit');
-	await select('Sync vault with Google Drive');
+	await select(language === 'zh' ? '将本库与 Google Drive 同步' : 'Sync vault with Google Drive');
 	expect(messages.at(-1)).toBe(uploaded);
 	await select('sync-now');
 	expect(messages.at(-1)).toBe(unchanged);
@@ -2039,5 +2041,73 @@ it('keeps automatic settings accessible without offering to pause an inactive sc
 	expect(home).toMatch(/Manual sync only.*Automatic triggers/);
 	expect(home).not.toContain('Pause automatic sync');
 	expect(requests).toEqual([]);
+	stop();
+});
+
+it.each(['en', 'zh'])('browses revisions, restores a verified copy and filters local activity in %s', async language => {
+	const { load, getLanguage, settings, panel, select, buttons, messages, requests, writes, adapter, dismiss } = upgrade(true);
+	settings.syncOnStartup = false;
+	getLanguage.mockReturnValue(language);
+	const text = (en: string, zh: string) => language === 'zh' ? zh : en;
+	const stop = await load();
+	await panel();
+	await select(text('Drive version history', '云端版本历史'));
+	expect(messages.join(' ')).toContain('unavailable');
+	expect(requests.some(p => p.endsWith('?alt=media'))).toBe(false);
+	await select(text('Next page', '下一页'));
+	const action = [...buttons.keys()].find(label => label.startsWith(text('Save copy · ', '保存副本 · ')))!;
+	expect(action).toContain('old');
+	await select(action);
+	const path = [...messages].reverse().find(p => p.startsWith('GDrive recovery/'))!;
+	expect(await adapter.read(path)).toBe('old');
+	expect(await adapter.read('note.md')).toBe('abc');
+	expect(writes.size).toBe(0);
+	await dismiss();
+	const count = requests.length;
+	await panel();
+	await select(text('File sync history', '文件同步记录'));
+	expect(messages.at(-1)).toContain('note.md');
+	expect(requests.length).toBe(count);
+	stop();
+});
+
+it.each(['paused', 'replaced', 'account changed', 'corrupt', 'permission denied'])(
+	'protects the original and cursor when restoring a revision · %s', async reason => {
+		const { load, settings, panel, select, buttons, requests, writes, adapter, drive, account, remote, folders } = upgrade(true);
+		settings.syncOnStartup = false;
+		if (reason === 'paused') Object.assign(settings, { automaticPause: 'manual' });
+		const stop = await load();
+		const cursor = await adapter.read(cursorPath);
+		await panel();
+		await select('Drive version history');
+		await select('Next page');
+		if (reason === 'replaced') remote.id = 'replacement';
+		if (reason === 'account changed') account.permissionId = 'another';
+		if (reason === 'corrupt') drive.revisionData = 'bad';
+		if (reason === 'permission denied') drive.failedPath = '/drive/v3/files/note/revisions/old';
+		await select([...buttons.keys()].find(label => label.startsWith('Save copy · '))!);
+		if (reason === 'paused') await select('Cancel');
+		if (reason !== 'corrupt' && reason !== 'permission denied') expect(requests.some(p => p.endsWith('?alt=media'))).toBe(false);
+		expect(await adapter.read(cursorPath)).toBe(cursor);
+		expect(await adapter.read('note.md')).toBe('abc');
+		expect(folders.has('GDrive recovery')).toBe(false);
+		expect(writes.size).toBe(0);
+		stop();
+	},
+);
+
+it('shows a Chinese conflict preview with safe cancellation and a localized health report', async () => {
+	const { settings, load, select, getLanguage, messages, writes, commandNames } = host({ 'note.md': 'draft' });
+	settings.syncOnStartup = false;
+	getLanguage.mockReturnValue('zh-CN');
+	const stop = await load();
+	expect(commandNames.get('sync-now')).toBe('立即同步');
+	await select('preview-sync');
+	await select('双向合并');
+	expect(messages.join(' ')).toMatch(/设置此笔记库.*云端文件夹.*双向同步.*1 项冲突/);
+	await select('取消');
+	await select('check-sync-health');
+	expect(messages.join(' ')).toContain('快速检查 · 只读');
+	expect(writes.size).toBe(0);
 	stop();
 });

@@ -9,6 +9,7 @@
 		"build": "tsc -noEmit -skipLibCheck && node esbuild.config.mjs production",
 		"test": "vitest run",
 		"smoke": "npm run build && vitest run --config tests/smoke.config.ts",
+		"test:buttons": "node tests/settings-dom.mjs",
 		"test:watch": "vitest",
 		"lint": "eslint .",
 		"version": "node version-bump.mjs && git add manifest.json versions.json"

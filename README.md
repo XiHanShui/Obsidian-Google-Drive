@@ -54,6 +54,8 @@ Choose **Receive only → Confirm downloads** to download missing files without 
 
 ## Everyday use
 
+On Obsidian 1.8.7 and later, the plugin follows the Simplified Chinese interface setting for commands, dialogs, sync notices and logs. Other languages and older hosts use English.
+
 On desktop or mobile, open **Settings → GDrive Vault Sync**. The overview shows the saved Drive folder, last successful sync, indexed item count, current mode, active triggers and any action needed. It reads local records without contacting Google Drive. Use **Preview sync** to verify the current destination and review changes, or **Sync now** for routine sync. Choose **Back to overview** from any group.
 
 - **Connection** manages the folder, device label and private imports or exports. Select **Reconnect Google Drive** to change accounts or permissions. Your current connection stays active until you save the replacement.
@@ -85,7 +87,9 @@ When time runs out, or you choose **Review and resume**, the plugin checks for p
 - Both checks are read-only. They leave files, the folder binding, the index and the cursor unchanged. **Maintenance → Full rescan and sync** can apply changes and deletions after you review and approve the plan, even for one deletion.
 - Open the file menu → **Drive actions**. Connect or review setup if prompted. Single-file sync skips unrelated changes and refuses moves and deletions. You can still inspect a paused file.
 - **View Drive version** previews supported text up to 1 MiB. Other files open in Drive. **Save Drive copy** retrieves the current accessible version, checks the account, folder chain, file identity and checksum, and leaves the original and sync cursor untouched. Unrelated duplicate names do not block recovery. If the target is ambiguous, moved, inaccessible or changes during download, check Drive and preview vault sync.
-- Copies get unique names under **GDrive recovery/**, excluded from sync. Choose **Open copy** or **Compare with original** to open both files side by side. Move a copy out to sync it. Recovery cannot retrieve overwritten or trashed versions.
+- Copies get unique names under **GDrive recovery/**, excluded from sync. Choose **Open copy** or **Compare with original** to open both files side by side. Move a copy out to sync it.
+- **Drive actions → Drive version history** lists available revisions in pages of 20. Choose **Save copy** for a revision up to 10 MiB with a verifiable size and checksum. [Google requires Keep forever for downloads of earlier file versions](https://developers.google.com/workspace/drive/api/guides/manage-revisions). The plugin never changes retention. Use Drive to manage versions or restore trashed files.
+- **File sync history** shows recent actions for that path. In **Maintenance → View log**, search for a path or action. The log keeps up to 200 entries in memory on this device and clears on reload. The last failure summary is stored separately.
 - **Pause Drive sync for this path** excludes one exact path on this device. Renaming the file changes its path. Resume from the file menu or **Paused paths → Resume**. Review both versions before resuming.
 
 ### Choose what to sync
@@ -95,6 +99,10 @@ When time runs out, or you choose **Review and resume**, the plugin checks for p
 **Obsidian settings** stay local by default. Enable **Sync Obsidian configuration directory** to choose bookmarks, hotkeys, appearance, themes, CSS snippets and app preferences separately. The plugin always excludes workspace files, the community plugin list, and all community plugin folders, including its own code, settings, and credentials.
 
 ## Conflicts and deletion protection
+
+**Sync content → Merge independent Markdown edits** is off by default. With this option on, direct sync can combine two edits separated by unchanged lines in a UTF-8 note. The common version must be available from an earlier transfer in this plugin session. The cache holds up to 128 notes, 128 KiB each and 1 MiB total. Reloading the plugin or disabling the option clears it.
+
+Before writing the merged note, the plugin saves your original in **GDrive recovery/** with “before merge” in its name. The Drive version remains a conflict copy on both sides. Previews, overlapping edits, ambiguous changes, front matter, fenced code and missing versions use the default behavior below. A failed verification stops the operation.
 
 **Compare versions** reads both files without changing either. Choose **Use this device** to replace the Drive original or **Use cloud version** to replace the local file. Check the updated transfer counts and confirm the sync. No backup is created by this choice. Changed versions need a new review. **Leave unresolved** lets other work proceed while both originals stay in place. Pending preferences remain visible after restart. Temporarily excluding a preference preserves the unresolved choice. Background sync skips these conflicts without downloading copies or prompting again.
 
@@ -176,7 +184,8 @@ Use `npm run dev` to rebuild as you edit. To run the tests and lint checks, use 
 
 ```bash
 npm run test
+npm run smoke
 npm run lint
 ```
 
-The tests simulate Obsidian and Drive. The [folder rename regression test](tests/safety.test.ts) checks that a rename preserves the IDs of 10 folders and 183 files. Before syncing important notes, test sign-in, two-way sync, conflict handling, and recovery in two disposable vaults.
+The tests simulate Obsidian and Drive. Run `npm run test:buttons` with Chrome to click through both settings API branches in an isolated browser profile. Set `CHROME_PATH` if needed. This uses simulated host controls. The [folder rename regression test](tests/safety.test.ts) checks that a rename preserves the IDs of 10 folders and 183 files. Before syncing important notes, test sign-in, two-way sync, conflict handling, and recovery in two disposable vaults.

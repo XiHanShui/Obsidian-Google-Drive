@@ -69,6 +69,14 @@ function isRetryableResponse(status: number, body: string): boolean {
 	return false;
 }
 
+export interface DriveRevision {
+	id: string;
+	modifiedTime: string;
+	md5Checksum?: string;
+	size?: string;
+	keepForever?: boolean;
+}
+
 export class GoogleDriveClient {
 	constructor(
 		private readonly auth: GoogleAuthManager,
@@ -530,6 +538,23 @@ export class GoogleDriveClient {
 		});
 		const result = response.json as DriveApiFile;
 		if (result.id !== fileId || !result.trashed) throw new Error('Drive did not confirm moving the item to trash.');
+	}
+
+	async listRevisions(fileId: string, pageToken?: string) {
+		const query = new URLSearchParams({
+			pageSize: '20', fields: 'nextPageToken,revisions(id,modifiedTime,md5Checksum,size,keepForever)',
+		});
+		if (pageToken) query.set('pageToken', pageToken);
+		const response = await this.request('GET', 'drive/v3/files/' + encodeURIComponent(fileId) + '/revisions?' + query.toString());
+		const page = response.json as { revisions?: DriveRevision[]; nextPageToken?: string };
+		return { revisions: page.revisions ?? [], nextPageToken: page.nextPageToken };
+	}
+
+	async downloadRevision(fileId: string, revisionId: string) {
+		if (!/^[a-zA-Z0-9_-]+$/.test(revisionId)) throw new Error('Invalid revision ID.');
+		const response = await this.request('GET', 'drive/v3/files/' + encodeURIComponent(fileId) +
+			'/revisions/' + encodeURIComponent(revisionId) + '?alt=media');
+		return response.arrayBuffer;
 	}
 
 	async downloadFile(fileId: string): Promise<ArrayBuffer> {

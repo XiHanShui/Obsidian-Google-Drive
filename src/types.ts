@@ -22,6 +22,7 @@ export interface PluginSettings {
 	/** 是否同步 .obsidian 安全白名单配置（默认关闭） */
 	syncConfigDir: boolean;
 	syncNotes: boolean;
+	autoMergeMarkdown: boolean;
 	syncAttachments: boolean;
 	configGroups: ConfigGroup[];
 	pausedPaths: string[];
@@ -47,6 +48,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	pollIntervalMin: 0,
 	syncConfigDir: false,
 	syncNotes: true,
+	autoMergeMarkdown: false,
 	syncAttachments: true,
 	configGroups: ['bookmarks', 'hotkeys', 'appearance', 'themes', 'snippets', 'preferences'],
 	pausedPaths: [],
@@ -224,11 +226,15 @@ export interface SyncResult {
 	folderRemovals: number;
 	folderCreates: number;
 	conflicts: string[];
+	merged?: string[];
 	errors: string[];
 	durationMs: number;
 }
 
 export interface SyncLogEntry {
+	action?: SyncAction['kind'] | 'merged' | 'restore';
+	path?: string;
+	from?: string;
 	timestamp: number;
 	level: 'info' | 'warn' | 'error';
 	message: string;

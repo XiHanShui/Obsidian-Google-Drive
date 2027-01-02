@@ -41,7 +41,7 @@ function host(files: Record<string, string> = {}) {
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
 	const drive = {
-		badListing: false, failedPath: '', moreChanges: false, failUpdate: false, allowUpload: false, failUpload: false, tagged: true, byName: [] as string[], empty: false,
+		revisionData: 'old', badListing: false, failedPath: '', moreChanges: false, failUpdate: false, allowUpload: false, failUpload: false, tagged: true, byName: [] as string[], empty: false,
 		folderName: 'Renamed library', created: [] as string[],
 		emptyFolder: false, onDownload: () => {}, inaccessible: false,
 	};
@@ -157,6 +157,7 @@ function host(files: Record<string, string> = {}) {
 			inputEl = {};
 			addText(render: (input: this) => void) { render(this); return this; }
 			addTextArea(render: (input: this) => void) { render(this); return this; }
+			setName(text: string) { messages.push(text); return this; }
 			setPlaceholder() { return this; }
 			descEl = new Element();
 			setDesc(text: string) { messages.push(text); return this; }
@@ -235,6 +236,14 @@ function host(files: Record<string, string> = {}) {
 						return ok({ files: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
 					case '/drive/v3/files/copy': return ok(uploadedCopy ?? { id: 'copy', name: 'Demo', mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/folder': return ok({ id: 'folder', name: drive.folderName, mimeType: 'application/vnd.google-apps.folder' });
+					case '/drive/v3/files/note/revisions':
+						return ok(searchParams.get('pageToken') === 'second' ? {
+							revisions: [{ id: 'old', modifiedTime: note.modifiedTime, keepForever: true, size: '3',
+								md5Checksum: createHash('md5').update('old').digest('hex') }],
+						} : { revisions: [{ id: 'unavailable', modifiedTime: note.modifiedTime }], nextPageToken: 'second' });
+					case '/drive/v3/files/note/revisions/old':
+						if (searchParams.get('alt') === 'media') return media(drive.revisionData);
+						break;
 					case '/drive/v3/files/note':
 						if (drive.inaccessible) return { status: 403, text: 'token=fixture' };
 						if (searchParams.get('alt') !== 'media') return ok(remote);
@@ -339,8 +348,9 @@ function host(files: Record<string, string> = {}) {
 		};
 		const open = listeners.get('file-menu') as unknown as (menu: object, file: TFile) => void;
 		open({ addItem: (render: (i: typeof item) => void) => render(item) }, Object.assign(new TFile(), { path }));
-		expect([...actions.keys()]).toEqual(['Drive actions']);
-		actions.get('Drive actions')!();
+		const label = getLanguage() === 'zh' ? '云端文件操作' : 'Drive actions';
+		expect([...actions.keys()]).toEqual([label]);
+		actions.get(label)!();
 		await flush();
 		return [...buttons.keys()];
 	}

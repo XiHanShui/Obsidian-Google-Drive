@@ -147,7 +147,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 			s.addButton(b => b.setButtonText(text('Back to overview', '返回概览')).onClick(() => this.navigate()));
 		});
 		if (this.page === 'Paused paths') {
-			if (!settings.pausedPaths.length) row(text('No paused paths', '没有暂停的路径'), text('Pause a file from its Drive actions menu.', '在文件右键菜单的 Drive actions 中暂停同步。'), () => {});
+			if (!settings.pausedPaths.length) row(text('No paused paths', '没有暂停的路径'), text('Pause a file from its Drive actions menu.', '在文件右键菜单的“云端文件操作”中暂停同步。'), () => {});
 			for (const path of settings.pausedPaths) {
 				row(text('Paused on this device', '已在本设备暂停'), path + text(' · Renaming allows the new path to sync.', ' · 重命名后，新路径会参与同步。'), s => {
 					s.addButton(b => b.setButtonText(text('Resume', '恢复同步')).onClick(() => plugin.togglePaused(path)));
@@ -209,7 +209,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 		}
 		const toggle = (
 			name: string,
-			key: 'autoSync' | 'syncOnFocus' | 'syncOnStartup' | 'syncConfigDir' | 'syncNotes' | 'syncAttachments',
+			key: 'autoSync' | 'syncOnFocus' | 'syncOnStartup' | 'syncConfigDir' | 'syncNotes' | 'syncAttachments' | 'autoMergeMarkdown',
 			desc: string,
 		) => {
 			row(
@@ -270,6 +270,9 @@ export class GDriveSettingTab extends PluginSettingTab {
 		}
 		if (this.page === 'Sync content') {
 			toggle(text('Sync Markdown notes', '同步 Markdown 笔记'), 'syncNotes', text('Include .md files on this device.', '包含本设备的 .md 文件。'));
+			toggle(text('Merge independent Markdown edits', '合并互不重叠的笔记修改'), 'autoMergeMarkdown',
+				text('During direct sync, merge separate edits when the shared version is in memory. Keep a local backup and a Drive conflict copy. Previews retain the usual conflict policy.',
+					'直接同步时，若内存中有共同版本，自动合并不同段落的改动。本地备份原稿，并保留云端冲突副本。预览时仍按原规则处理冲突。'));
 			toggle(text('Sync attachments and other files', '同步附件及其他文件'), 'syncAttachments', text('Include images, PDFs, canvases and other non-Markdown files.', '包含图片、PDF、白板等非 Markdown 文件。'));
 			toggle(
 				text('Sync Obsidian configuration directory', '同步 Obsidian 设置'),

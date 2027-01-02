@@ -265,7 +265,7 @@ export class GoogleAuthManager {
 	 * 桌面端一键浏览器 OAuth 登录：在 127.0.0.1 随机空闲端口启动一次性回调服务。
 	 * 移动端不会调用此方法，避免触碰 Node API。
 	 */
-	async authorizeDesktop(): Promise<string> {
+	async authorizeDesktop(chinese = false): Promise<string> {
 		if (!Platform.isDesktopApp) {
 			throw new AuthError(
 				'Interactive browser OAuth is only available on desktop. On mobile, paste credentials exported from desktop.',
@@ -327,7 +327,7 @@ export class GoogleAuthManager {
 				if (errorParam) {
 					res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
 					res.end(
-						'<h2>Google authorization failed</h2><p>You can close this tab and return to Obsidian.</p>',
+						chinese ? '<h2>Google 授权失败</h2><p>请关闭此标签页，返回 Obsidian 重试。</p>' : '<h2>Google authorization failed</h2><p>You can close this tab and return to Obsidian.</p>',
 					);
 					finish(new AuthError('Google sign-in was declined. Try again when ready.', 400, true));
 					return;
@@ -335,14 +335,14 @@ export class GoogleAuthManager {
 
 				if (!code || returnedState !== state) {
 					res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-					res.end('<h2>Invalid OAuth callback</h2><p>State mismatch or missing code.</p>');
+					res.end(chinese ? '<h2>授权回调无效</h2><p>请求状态不匹配或缺少授权码。</p>' : '<h2>Invalid OAuth callback</h2><p>State mismatch or missing code.</p>');
 					finish(new AuthError('Invalid OAuth callback state or missing code.', 400, true));
 					return;
 				}
 
 				exchanging = true;
 				res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-				res.end('<h2>Authorization received</h2><p>Return to Obsidian to verify sign-in.</p>');
+				res.end(chinese ? '<h2>已收到授权</h2><p>请返回 Obsidian 核实登录结果。</p>' : '<h2>Authorization received</h2><p>Return to Obsidian to verify sign-in.</p>');
 
 				void this.exchangeAuthorizationCode(code, redirectUri, verifier)
 					.then(({ refreshToken }) => finish(null, refreshToken))

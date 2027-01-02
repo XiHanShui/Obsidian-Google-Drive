@@ -182,6 +182,10 @@ export function recoveryPath(originalPath: string, date = new Date()) {
 	return RECOVERY_DIR + '/' + copyPath(baseNameOf(originalPath), 'Drive', '', date);
 }
 
+export function beforeMergePath(path: string) {
+	return RECOVERY_DIR + '/' + copyPath(baseNameOf(path), 'before merge', '', new Date());
+}
+
 export function numberedRecoveryPath(preferred: string, number: number) {
 	return RECOVERY_DIR + '/' + number + '-' + baseNameOf(preferred);
 }
