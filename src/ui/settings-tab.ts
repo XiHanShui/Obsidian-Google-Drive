@@ -147,7 +147,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 			s.addButton(b => b.setButtonText(text('Back to overview', '返回概览')).onClick(() => this.navigate()));
 		});
 		if (this.page === 'Paused paths') {
-			if (!settings.pausedPaths.length) row(text('No paused paths', '没有暂停的路径'), text('Pause a file from its Drive actions menu.', '在文件右键菜单的 Drive actions 中暂停同步。'), () => {});
+			if (!settings.pausedPaths.length) row(text('No paused paths', '没有暂停的路径'), text('Pause a file from its Drive actions menu.', '在文件右键菜单的“云端文件操作”中暂停同步。'), () => {});
 			for (const path of settings.pausedPaths) {
 				row(text('Paused on this device', '已在本设备暂停'), path + text(' · Renaming allows the new path to sync.', ' · 重命名后，新路径会参与同步。'), s => {
 					s.addButton(b => b.setButtonText(text('Resume', '恢复同步')).onClick(() => plugin.togglePaused(path)));
@@ -209,19 +209,31 @@ export class GDriveSettingTab extends PluginSettingTab {
 		}
 		const toggle = (
 			name: string,
-			key: 'autoSync' | 'syncOnFocus' | 'syncOnStartup' | 'syncConfigDir' | 'syncNotes' | 'syncAttachments',
+			key:
+				| 'autoSync'
+				| 'syncOnFocus'
+				| 'syncOnStartup'
+				| 'adaptivePolling'
+				| 'syncConfigDir'
+				| 'syncNotes'
+				| 'syncAttachments'
+				| 'autoMergeMarkdown',
 			desc: string,
+			isDisabled = false,
+			onToggle?: (t: { setDisabled: (disabled: boolean) => unknown }) => void,
 		) => {
 			row(
 				name,
 				desc,
 				(s) =>
-					void s.addToggle((t) =>
+					void s.addToggle((t) => {
+						t.setDisabled(isDisabled);
+						onToggle?.(t);
 						t.setValue(settings[key]).onChange(async (value) => {
 							await plugin.saveSettings(() => ({ [key]: value }));
 							if (key === 'syncConfigDir' || key === 'autoSync') this.redraw();
-						}),
-					),
+						});
+					}),
 			);
 		};
 		const number = (
@@ -230,6 +242,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 			key: 'pollIntervalMin' | 'autoSyncDelaySec' | 'massDeleteThreshold',
 			min: number,
 			max: number,
+			onSaved?: (value: number) => void,
 		) => {
 			row(
 				name,
@@ -243,21 +256,26 @@ export class GDriveSettingTab extends PluginSettingTab {
 						t.setValue(String(settings[key])).onChange(async (value) => {
 							const n = Number(value);
 							if (!value.trim() || !Number.isInteger(n) || n < min || n > max) return;
-							await plugin.saveSettings(() => ({ [key]: n }));
+							if (await plugin.saveSettings(() => ({ [key]: n }))) onSaved?.(n);
 						});
 					}),
 			);
 		};
 		if (this.page === 'Automatic triggers') {
+			let adaptiveToggle: { setDisabled: (disabled: boolean) => unknown } | undefined;
 			toggle(text('Sync on startup', '启动时同步'), 'syncOnStartup', text('Sync when you open this vault.', '打开此笔记库时同步。'));
 			toggle(text('Sync on window focus', '切回窗口时同步'), 'syncOnFocus', text('Sync when you return to Obsidian.', '回到 Obsidian 时检查两端的更改。'));
-			toggle(text('Auto sync after local edits', '编辑后同步'), 'autoSync', text('Wait until you stop editing before syncing.', '停止编辑一段时间后再同步。'));
+			toggle(
+				text('Auto sync after local edits', '编辑后同步'),
+				'autoSync',
+				text('Wait until you stop editing before syncing, or flush pending edits when switching notes or leaving Obsidian.', '停止编辑一段时间后同步；切换笔记或离开窗口时会尽快发出待同步的更改。'),
+			);
 			number(
 				text('Auto sync delay (seconds)', '编辑后等待时间（秒）'),
-				text('Wait 3 to 300 seconds after editing.', '可设为 3 至 300 秒。'),
+				text('Wait 3 to 600 seconds after editing.', '可设为 3 至 600 秒。'),
 				'autoSyncDelaySec',
 				3,
-				300,
+				600,
 			);
 			number(
 				text('Background poll interval (minutes)', '定时同步（分钟）'),
@@ -265,11 +283,22 @@ export class GDriveSettingTab extends PluginSettingTab {
 				'pollIntervalMin',
 				0,
 				120,
+				n => adaptiveToggle?.setDisabled(n === 0),
+			);
+			toggle(
+				text('Adaptive polling', '自适应轮询'),
+				'adaptivePolling',
+				text('Poll every 25 seconds while active, back off exponentially to the poll interval when idle, pause while hidden, and check on focus or reconnect. Turn off for a fixed interval.', '活跃时每 25 秒检查一次，空闲时指数退避至定时同步间隔，窗口隐藏时暂停，切回窗口或重新联网时立即检查。关闭则使用固定间隔。'),
+				settings.pollIntervalMin === 0,
+				t => { adaptiveToggle = t; },
 			);
 			return rows;
 		}
 		if (this.page === 'Sync content') {
 			toggle(text('Sync Markdown notes', '同步 Markdown 笔记'), 'syncNotes', text('Include .md files on this device.', '包含本设备的 .md 文件。'));
+			toggle(text('Merge independent Markdown edits', '合并互不重叠的笔记修改'), 'autoMergeMarkdown',
+				text('During direct sync, merge separate edits when the shared version is in memory. Keep a local backup and a Drive conflict copy. Previews retain the usual conflict policy.',
+					'直接同步时，若内存中有共同版本，自动合并不同段落的改动。本地备份原稿，并保留云端冲突副本。预览时仍按原规则处理冲突。'));
 			toggle(text('Sync attachments and other files', '同步附件及其他文件'), 'syncAttachments', text('Include images, PDFs, canvases and other non-Markdown files.', '包含图片、PDF、白板等非 Markdown 文件。'));
 			toggle(
 				text('Sync Obsidian configuration directory', '同步 Obsidian 设置'),
@@ -327,10 +356,32 @@ export class GDriveSettingTab extends PluginSettingTab {
 			10000,
 		);
 		row(
+			text('Bootstrap snapshot', '冷启动快照'),
+			text(
+				'Optional. After clean syncs, maintain one hidden gzipped archive (.gdrive-sync-bootstrap.v1.gz) in the Drive root to speed up new-device setup. Plain Drive files stay unchanged.',
+				'可选。干净同步后在云端根目录维护一个隐藏的压缩快照（.gdrive-sync-bootstrap.v1.gz），用于加速新设备初始化。云端普通文件保持不变。',
+			),
+			(s) => {
+				if (settings.enableBootstrapSnapshot) {
+					s.addButton((b) =>
+						b.setButtonText(text('Update bootstrap snapshot', '更新冷启动快照')).onClick(() => {
+							void plugin.triggerSync({ manual: true, kind: 'bootstrap-snapshot' });
+						}),
+					);
+				}
+				s.addToggle((t) =>
+					t.setValue(settings.enableBootstrapSnapshot).onChange(async (value) => {
+						await plugin.saveSettings(() => ({ enableBootstrapSnapshot: value }));
+						this.redraw();
+					}),
+				);
+			},
+		);
+		row(
 			text('Index and rescan', '全量扫描'),
 			text('Review all changes and deletions before syncing.', '重新扫描两端，确认变更和删除后再同步。'),
 			(s) => {
-				s.addButton(b => b.setButtonText(text('Full rescan and sync', '全量扫描并同步')).onClick(() => {
+				s.addButton(b => b.setButtonText(text('Full rescan and sync', '完整扫描并同步')).onClick(() => {
 					void plugin.triggerSync({ manual: true, forceFullScan: true });
 				}));
 			},

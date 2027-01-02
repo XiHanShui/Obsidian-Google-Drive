@@ -54,6 +54,8 @@ Choose **Receive only → Confirm downloads** to download missing files without 
 
 ## Everyday use
 
+On Obsidian 1.8.7 and later, the plugin follows the Simplified Chinese interface setting for commands, dialogs, sync notices and logs. Other languages and older hosts use English.
+
 On desktop or mobile, open **Settings → GDrive Vault Sync**. The overview shows the saved Drive folder, last successful sync, indexed item count, current mode, active triggers and any action needed. It reads local records without contacting Google Drive. Use **Preview sync** to verify the current destination and review changes, or **Sync now** for routine sync. Choose **Back to overview** from any group.
 
 - **Connection** manages the folder, device label and private imports or exports. Select **Reconnect Google Drive** to change accounts or permissions. Your current connection stays active until you save the replacement.
@@ -66,8 +68,9 @@ Automatic sync is off by default. Run the first sync manually on each device. Un
 | --- | --- |
 | **Sync on startup** | When Obsidian starts |
 | **Sync on window focus** | When you switch back to Obsidian |
-| **Auto sync after local edits** | After you stop editing for 15 seconds by default. You can set the delay to 3–300 seconds. |
-| **Background poll interval (minutes)** | Every 1–120 minutes. Set this to `0` to turn polling off. Timers may pause while the operating system suspends Obsidian. |
+| **Auto sync after local edits** | After you stop editing for 15 seconds by default (configurable from 3–600 seconds), or promptly when switching notes or leaving Obsidian |
+| **Background poll interval (minutes)** | Maximum interval between background checks (1–120 minutes). Set this to `0` to turn polling off. Timers may pause while the operating system suspends Obsidian. |
+| **Adaptive polling** | Enabled by default when polling is on. Checks every 25 seconds while active, backs off exponentially to the poll interval when idle, pauses while hidden, and checks immediately on focus or network reconnect (with cooldown). Turn off for a strict fixed interval. |
 
 ### Pause automatic sync
 
@@ -85,7 +88,9 @@ When time runs out, or you choose **Review and resume**, the plugin checks for p
 - Both checks are read-only. They leave files, the folder binding, the index and the cursor unchanged. **Maintenance → Full rescan and sync** can apply changes and deletions after you review and approve the plan, even for one deletion.
 - Open the file menu → **Drive actions**. Connect or review setup if prompted. Single-file sync skips unrelated changes and refuses moves and deletions. You can still inspect a paused file.
 - **View Drive version** previews supported text up to 1 MiB. Other files open in Drive. **Save Drive copy** retrieves the current accessible version, checks the account, folder chain, file identity and checksum, and leaves the original and sync cursor untouched. Unrelated duplicate names do not block recovery. If the target is ambiguous, moved, inaccessible or changes during download, check Drive and preview vault sync.
-- Copies get unique names under **GDrive recovery/**, excluded from sync. Choose **Open copy** or **Compare with original** to open both files side by side. Move a copy out to sync it. Recovery cannot retrieve overwritten or trashed versions.
+- Copies get unique names under **GDrive recovery/**, excluded from sync. Choose **Open copy** or **Compare with original** to open both files side by side. Move a copy out to sync it.
+- **Drive actions → Drive version history** lists available revisions in pages of 20. Choose **Save copy** for a revision up to 10 MiB with a verifiable size and checksum. [Google requires Keep forever for downloads of earlier file versions](https://developers.google.com/workspace/drive/api/guides/manage-revisions). The plugin never changes retention. Use Drive to manage versions or restore trashed files.
+- **File sync history** shows recent actions for that path. In **Maintenance → View log**, search for a path or action. The log keeps up to 200 entries in memory on this device and clears on reload. The last failure summary is stored separately.
 - **Pause Drive sync for this path** excludes one exact path on this device. Renaming the file changes its path. Resume from the file menu or **Paused paths → Resume**. Review both versions before resuming.
 
 ### Choose what to sync
@@ -95,6 +100,10 @@ When time runs out, or you choose **Review and resume**, the plugin checks for p
 **Obsidian settings** stay local by default. Enable **Sync Obsidian configuration directory** to choose bookmarks, hotkeys, appearance, themes, CSS snippets and app preferences separately. The plugin always excludes workspace files, the community plugin list, and all community plugin folders, including its own code, settings, and credentials.
 
 ## Conflicts and deletion protection
+
+**Sync content → Merge independent Markdown edits** is off by default. With this option on, direct sync can combine two edits separated by unchanged lines in a UTF-8 note. The common version must be available from an earlier transfer in this plugin session. The cache holds up to 128 notes, 128 KiB each and 1 MiB total. Reloading the plugin or disabling the option clears it.
+
+Before writing the merged note, the plugin saves your original in **GDrive recovery/** with “before merge” in its name. The Drive version remains a conflict copy on both sides. Previews, overlapping edits, ambiguous changes, front matter, fenced code and missing versions use the default behavior below. A failed verification stops the operation.
 
 **Compare versions** reads both files without changing either. Choose **Use this device** to replace the Drive original or **Use cloud version** to replace the local file. Check the updated transfer counts and confirm the sync. No backup is created by this choice. Changed versions need a new review. **Leave unresolved** lets other work proceed while both originals stay in place. Pending preferences remain visible after restart. Temporarily excluding a preference preserves the unresolved choice. Background sync skips these conflicts without downloading copies or prompting again.
 
@@ -132,7 +141,7 @@ After confirmation, **Maintenance → Reset local index** clears this device's c
 
 ### Upgrading an existing index
 
-- Back up your vault and local plugin folder before upgrading. The next full index write converts a v1 index linked to an account to the more compact v2 format. Older builds cannot read v2. Avoid restoring an outdated index after other devices have made changes.
+- Back up your vault and local plugin folder before upgrading. The next full index write converts a v1 or v2 index linked to an account to the more compact v3 format. Older builds cannot read v3. Avoid restoring an outdated index after other devices have made changes.
 - An index without a verified account blocks automatic requests and transfers. Check the account and folder, reset the local index, then run **Sync now** manually. Current trigger preferences survive the upgrade. Settings from before version 2 of the settings format require you to enable triggers again.
 
 ## Permissions and privacy
@@ -146,7 +155,8 @@ The plugin connects only to Google OAuth and Google Drive. It sends credentials 
 
 **Credentials are stored in plain text in the local plugin settings.** Protect your device and backups, and check what other tools may copy from the plugin folder. Each device can keep the following private files in that folder.
 
-- `local-state.json` stores the account identifier, sync target, paths, file metadata, last shared state, and checkpoint. While replacing the index, `local-state.json.next` and `local-state.json.previous` hold the new and previous snapshots. They may remain after an interruption.
+- `local-state.json` stores the account identifier, sync target, paths, file metadata, last shared state, and checkpoint in compact v3 format. While replacing the index, `local-state.json.next` and `local-state.json.previous` hold the new and previous snapshots. They may remain after an interruption.
+- `local-state.wal` is a checksummed append-only write-ahead log recording incremental index deltas between compact snapshots, automatically compacted at 64 entries, 16 KiB, or full rescans.
 - `local-cursor.json` records where to resume reading Drive changes for a specific index revision.
 - `local-failure.json` holds the last failure summary described in Troubleshooting.
 - During receipt, `local-receipt.log` records paths before local writes and adds the Drive ID and modification time on completion. The next saved index absorbs these records. If a write was interrupted and the file is missing, **Retry downloads** skips it to protect a possible local deletion. Check **Review two-way sync** before deciding whether to restore it.
@@ -154,11 +164,13 @@ The plugin connects only to Google OAuth and Google Drive. It sends credentials 
 ## How sync works
 
 - **Change detection.** The plugin compares local files and Drive metadata against the last shared state. When the folder structure and cached Drive metadata match, only changed files need this three-way comparison. Drive changes that match the saved metadata do not force a full index write.
-- **Idle checks.** With an existing index, valid credentials, and one page of changes, an idle check usually makes one Drive request and writes only a small cursor file. It still scans local metadata. Token refreshes, additional pages, full scans, and writes require more requests.
-- **Folder renames.** When a folder stays under the same parent and all files match unambiguously, the plugin can rename the whole folder in one operation. Before renaming it in Drive, the plugin checks the local folder and all visible Drive descendants. Empty folders, ambiguous matches, and mixed changes use individual operations. Hidden or newly discovered items can block the rename. Check the sync log before retrying.
-- **Parallel work and retries.** For a single note update, the plugin checks the root folder and target file in parallel. Folder creation and small file transfers run in separate phases, each with up to four concurrent tasks. The plugin records completed work at the end of each run and keeps the previous cursor after a partial failure.
-- **Edits during sync.** With automatic sync after edits enabled, the plugin checks file events against the completed sync. Unconfirmed edits trigger one follow-up check. The queue holds up to 512 paths. If it overflows, the plugin recalculates local file checksums.
+- **Idle checks and adaptive polling.** With an existing index, valid credentials, and one page of changes, an unchanged poll short-circuits with one lightweight Drive changes request and zero disk writes or vault scans. With adaptive polling on, checks run every 25 seconds during active editing or post-focus windows, back off exponentially to the configured poll interval when idle, suspend while hidden, and wake on focus or reconnect with cooldown. Token refreshes, additional pages, full scans, and writes require more requests.
+- **Folder renames.** When a folder stays under the same parent and all files match unambiguously, the plugin renames the whole folder in one Drive `PATCH` operation without re-reading unchanged note bodies or listing the Drive subtree. Before renaming it in Drive, the plugin verifies local folder structure and metadata (stat checks). Empty folders, ambiguous matches, and mixed changes use individual operations. Hidden or newly discovered items can block the rename. Destructive folder deletions still verify the full Drive subtree before trashing. Check the sync log before retrying.
+- **Optimistic updates and Revisions rescue.** When updating an existing tracked note with a known Drive version, the plugin issues a direct optimistic `PATCH` without pre-write `GET` checks. If the returned Drive `version` jumps by more than `1`, the plugin queries Drive Revisions (paginated and `headRevisionId`-aware) to distinguish benign async Drive version drift from real concurrent edits, rescuing any overwritten concurrent revision into a verified conflict copy. Legacy index entries without a numeric version and configuration files retain explicit pre-write checks.
+- **Parallel work, AIMD concurrency, and Drive Batch API.** Small file transfers use AIMD adaptive concurrency (starting at 8 up to 16 on desktop, 4 to 8 on mobile), halving immediately on `429`/rate-limit responses while keeping medium files (512 KiB–5 MiB) capped at 4 and large files (≥ 5 MiB) strictly serial. Bulk metadata operations (level-grouped folder creation, multi-file moves, and remote trashes) are combined via Google Drive's `/batch/drive/v3` endpoint (up to 50 sub-requests per batch) with per-part retry isolation. The plugin appends compact WAL deltas on routine commits and keeps the previous cursor after a partial failure.
+- **Edits during sync.** With automatic sync after edits enabled, the plugin suppresses its own write events via a bounded self-write ledger and checks remaining file events against the completed sync. Unconfirmed edits trigger one follow-up check. The queue holds up to 512 paths. If it overflows, the plugin recalculates local file checksums.
 - **Large attachments.** The plugin processes large files one at a time. Uploads over 5 MiB use 2 MiB chunks and can resume from the last byte Drive acknowledged in the current session. Obsidian still holds the entire file in memory. If the session ends, the next sync may restart the upload.
+- **Bootstrap snapshot (optional).** **Maintenance → Bootstrap snapshot** is off by default. When enabled, the plugin asynchronously maintains one hidden gzipped archive (`.gdrive-sync-bootstrap.v1.gz`) in the Drive root in the background after clean syncs with changes (at most once every 24 hours or 50 changed files, or on demand via **Update bootstrap snapshot**), excluding ignored, paused, configuration, and > 2 MiB files (capped at 64 MiB unpacked on desktop, 16 MiB on mobile). All real notes and attachments remain plain readable Drive files. During new-device setup, matching files are extracted and MD5-verified from that single download while protecting existing local drafts; missing or corrupted snapshots fall back automatically to normal per-file downloads.
 - **Disabling the plugin.** The plugin stops scheduling work, closes the sign-in listener, and prevents further operations. Requests and writes already in progress may finish.
 
 ## Build from source
@@ -176,7 +188,8 @@ Use `npm run dev` to rebuild as you edit. To run the tests and lint checks, use 
 
 ```bash
 npm run test
+npm run smoke
 npm run lint
 ```
 
-The tests simulate Obsidian and Drive. The [folder rename regression test](tests/safety.test.ts) checks that a rename preserves the IDs of 10 folders and 183 files. Before syncing important notes, test sign-in, two-way sync, conflict handling, and recovery in two disposable vaults.
+The tests simulate Obsidian and Drive. Run `npm run test:buttons` with Chrome to click through both settings API branches in an isolated browser profile. Set `CHROME_PATH` if needed. This uses simulated host controls. The [folder rename regression test](tests/safety.test.ts) checks that a rename preserves the IDs of 10 folders and 183 files. Before syncing important notes, test sign-in, two-way sync, conflict handling, and recovery in two disposable vaults.

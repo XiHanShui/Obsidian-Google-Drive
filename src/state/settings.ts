@@ -19,7 +19,7 @@ export function readSettings(raw: unknown) {
 	settings.pausedPaths = [...new Set(settings.pausedPaths)];
 	settings.configGroups = [...new Set(settings.configGroups)];
 
-	for (const key of ['syncNotes', 'syncAttachments', 'syncConfigDir'] as const) {
+	for (const key of ['autoMergeMarkdown', 'syncNotes', 'syncAttachments', 'syncConfigDir'] as const) {
 		if (typeof settings[key] !== 'boolean') {
 			settings[key] = false;
 			needsReview = true;
@@ -33,12 +33,15 @@ export function readSettings(raw: unknown) {
 		if (typeof settings[key] !== 'string') settings[key] = '';
 	}
 	if (settings.oauthScope !== 'drive' && settings.oauthScope !== 'drive.file') settings.oauthScope = 'drive.file';
+	settings.enableBootstrapSnapshot = settings.enableBootstrapSnapshot === true;
 	for (const key of ['syncOnStartup', 'syncOnFocus', 'autoSync'] as const)
 		settings[key] = saved?.settingsVersion === 2 && settings[key] === true;
 	const { pollIntervalMin, autoSyncDelaySec, massDeleteThreshold, automaticPause } = settings;
 	if (saved?.settingsVersion !== 2 || !Number.isInteger(pollIntervalMin) || pollIntervalMin < 0 || pollIntervalMin > 120)
 		settings.pollIntervalMin = 0;
-	if (!Number.isInteger(autoSyncDelaySec) || autoSyncDelaySec < 3 || autoSyncDelaySec > 300)
+	if (typeof settings.adaptivePolling !== 'boolean')
+		settings.adaptivePolling = DEFAULT_SETTINGS.adaptivePolling;
+	if (!Number.isInteger(autoSyncDelaySec) || autoSyncDelaySec < 3 || autoSyncDelaySec > 600)
 		settings.autoSyncDelaySec = DEFAULT_SETTINGS.autoSyncDelaySec;
 	if (!Number.isInteger(massDeleteThreshold) || massDeleteThreshold < 0)
 		settings.massDeleteThreshold = DEFAULT_SETTINGS.massDeleteThreshold;

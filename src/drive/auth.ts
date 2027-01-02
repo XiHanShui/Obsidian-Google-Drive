@@ -1,5 +1,6 @@
 import { Platform, requestUrl, type RequestUrlParam } from 'obsidian';
 import type { AccessTokenState, OAuthScopeMode, PluginSettings } from '../types';
+import { md5String } from '../utils/md5';
 
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -96,6 +97,8 @@ async function authRequest<T>(params: RequestUrlParam): Promise<T> {
 export class GoogleAuthManager {
 	private accessToken: AccessTokenState = { token: '', expiresAt: 0 };
 	private accountId = '';
+	private accountFingerprint = '';
+	private tokenFingerprint = '';
 	private cancelLogin?: () => void;
 	private generation = 0;
 	private disposed = false;
@@ -104,7 +107,35 @@ export class GoogleAuthManager {
 	constructor(
 		private readonly getSettings: () => PluginSettings,
 		private readonly onRefreshTokenUpdated: (refreshToken: string) => Promise<void>,
+		private readonly onCredentialsInvalidated?: () => void,
 	) {}
+
+	private readCredentialFingerprint(): string {
+		const s = this.getSettings();
+		// 只暴露凭据哈希摘要，避免把明文 refreshToken 拷贝进 DriveIdPool 等下游缓存。
+		return md5String(`${s.clientId.trim()}\0${s.refreshToken.trim()}`);
+	}
+
+	getCredentialFingerprint(): string {
+		return this.syncCredentials();
+	}
+
+	private syncCredentials(): string {
+		const fingerprint = this.readCredentialFingerprint();
+		const changed =
+			(this.accountFingerprint && this.accountFingerprint !== fingerprint) ||
+			(this.tokenFingerprint && this.tokenFingerprint !== fingerprint);
+		if (changed) {
+			this.generation++;
+			this.inFlightRefresh = null;
+			this.accountId = '';
+			this.accountFingerprint = '';
+			this.tokenFingerprint = '';
+			this.accessToken = { token: '', expiresAt: 0 };
+			this.onCredentialsInvalidated?.();
+		}
+		return fingerprint;
+	}
 
 	hasCredentials(): boolean {
 		const s = this.getSettings();
@@ -126,10 +157,12 @@ export class GoogleAuthManager {
 	}
 
 	async getAccountId(refresh = false): Promise<string> {
-		if (!refresh && this.accountId) return this.accountId;
+		const fingerprint = this.syncCredentials();
+		if (!refresh && this.accountId && this.accountFingerprint === fingerprint) return this.accountId;
 		const generation = this.generation;
 		const token = await this.getAccessToken();
 		this.check(generation);
+		const verifiedFingerprint = this.readCredentialFingerprint();
 		const response = await authRequest<{ user?: { permissionId?: string } }>({
 			url: 'https://www.googleapis.com/drive/v3/about?fields=user(permissionId)',
 			headers: { Authorization: 'Bearer ' + token },
@@ -137,7 +170,10 @@ export class GoogleAuthManager {
 		this.check(generation);
 		const id = response?.user?.permissionId;
 		if (!id) throw new Error('Unable to verify the Google account.');
-		this.accountId = id;
+		if (this.readCredentialFingerprint() === verifiedFingerprint) {
+			this.accountId = id;
+			this.accountFingerprint = verifiedFingerprint;
+		}
 		return id;
 	}
 
@@ -146,13 +182,18 @@ export class GoogleAuthManager {
 		this.generation++;
 		this.inFlightRefresh = null;
 		this.accountId = '';
+		this.accountFingerprint = '';
+		this.tokenFingerprint = '';
 		this.accessToken = { token: '', expiresAt: 0 };
+		this.onCredentialsInvalidated?.();
 	}
 
 	async getAccessToken(forceRefresh = false): Promise<string> {
+		const fingerprint = this.syncCredentials();
 		if (
 			!forceRefresh &&
 			this.accessToken.token &&
+			this.tokenFingerprint === fingerprint &&
 			this.accessToken.expiresAt - Date.now() > REFRESH_BUFFER_MS
 		) {
 			return this.accessToken.token;
@@ -198,14 +239,20 @@ export class GoogleAuthManager {
 			throw new AuthError('Google OAuth response missing access_token.', 500, false);
 		}
 
+		// 刷新令牌轮换后，立即清除旧账号缓存与预分配 ID 池，确保下次同步核验账号。
+		if (data.refresh_token && data.refresh_token !== refreshToken) {
+			this.accountId = '';
+			this.accountFingerprint = '';
+			await this.onRefreshTokenUpdated(data.refresh_token);
+			this.check(generation);
+			this.onCredentialsInvalidated?.();
+		}
+
 		this.accessToken = {
 			token: data.access_token,
 			expiresAt: Date.now() + (data.expires_in || 3600) * 1000,
 		};
-
-		if (data.refresh_token && data.refresh_token !== refreshToken) {
-			await this.onRefreshTokenUpdated(data.refresh_token);
-		}
+		this.tokenFingerprint = this.readCredentialFingerprint();
 
 		return this.accessToken.token;
 	}
@@ -249,11 +296,16 @@ export class GoogleAuthManager {
 			);
 		}
 
+		this.accountId = '';
+		this.accountFingerprint = '';
+		await this.onRefreshTokenUpdated(data.refresh_token);
+		this.check(generation);
 		this.accessToken = {
 			token: data.access_token,
 			expiresAt: Date.now() + (data.expires_in || 3600) * 1000,
 		};
-		await this.onRefreshTokenUpdated(data.refresh_token);
+		this.tokenFingerprint = this.readCredentialFingerprint();
+		this.onCredentialsInvalidated?.();
 
 		return {
 			refreshToken: data.refresh_token,
@@ -265,7 +317,7 @@ export class GoogleAuthManager {
 	 * 桌面端一键浏览器 OAuth 登录：在 127.0.0.1 随机空闲端口启动一次性回调服务。
 	 * 移动端不会调用此方法，避免触碰 Node API。
 	 */
-	async authorizeDesktop(): Promise<string> {
+	async authorizeDesktop(chinese = false): Promise<string> {
 		if (!Platform.isDesktopApp) {
 			throw new AuthError(
 				'Interactive browser OAuth is only available on desktop. On mobile, paste credentials exported from desktop.',
@@ -327,7 +379,7 @@ export class GoogleAuthManager {
 				if (errorParam) {
 					res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
 					res.end(
-						'<h2>Google authorization failed</h2><p>You can close this tab and return to Obsidian.</p>',
+						chinese ? '<h2>Google 授权失败</h2><p>请关闭此标签页，返回 Obsidian 重试。</p>' : '<h2>Google authorization failed</h2><p>You can close this tab and return to Obsidian.</p>',
 					);
 					finish(new AuthError('Google sign-in was declined. Try again when ready.', 400, true));
 					return;
@@ -335,14 +387,14 @@ export class GoogleAuthManager {
 
 				if (!code || returnedState !== state) {
 					res.writeHead(400, { 'Content-Type': 'text/html; charset=utf-8' });
-					res.end('<h2>Invalid OAuth callback</h2><p>State mismatch or missing code.</p>');
+					res.end(chinese ? '<h2>授权回调无效</h2><p>请求状态不匹配或缺少授权码。</p>' : '<h2>Invalid OAuth callback</h2><p>State mismatch or missing code.</p>');
 					finish(new AuthError('Invalid OAuth callback state or missing code.', 400, true));
 					return;
 				}
 
 				exchanging = true;
 				res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-				res.end('<h2>Authorization received</h2><p>Return to Obsidian to verify sign-in.</p>');
+				res.end(chinese ? '<h2>已收到授权</h2><p>请返回 Obsidian 核实登录结果。</p>' : '<h2>Authorization received</h2><p>Return to Obsidian to verify sign-in.</p>');
 
 				void this.exchangeAuthorizationCode(code, redirectUri, verifier)
 					.then(({ refreshToken }) => finish(null, refreshToken))

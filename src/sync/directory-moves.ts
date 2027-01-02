@@ -3,6 +3,7 @@ import type { GoogleDriveClient } from '../drive/client';
 import type { LocalSnapshot, RemoteSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
 import { baseNameOf, normalizeVaultPath, parentPathOf } from '../utils/path';
 import { verifyChildren } from './deletions';
+import type { SelfWriteEntry, SelfWriteLedger } from './self-writes';
 
 type Rename = Extract<SyncAction, { kind: 'renameFolder' }>;
 
@@ -132,6 +133,8 @@ export async function renameDirectory(
 	local: LocalSnapshot,
 	verify: (path: string) => Promise<void>,
 	check: () => void,
+	selfWrites?: SelfWriteLedger,
+	dirtyPaths?: ReadonlySet<string> | null,
 ) {
 	const { fromPath: src, toPath: dst, onDrive } = act;
 	const { vault } = app;
@@ -139,15 +142,30 @@ export async function renameDirectory(
 	const root = state.remoteNodes[state.base[src]!.id]!;
 	const children = new Map<string, string>();
 	for (const b of entries) if (b.path !== src) children.set(b.id, b.path);
-	await verifyChildren(drive, state, root.id, src, children);
-	await drive.requireUnchanged(root);
+	if (!onDrive) {
+		await verifyChildren(drive, state, root.id, src, children);
+		await drive.requireUnchanged(root);
+	}
 	const localRoot = onDrive ? dst : src;
 	let listed = 0;
 	for (const b of entries) {
 		check();
 		const path = localRoot + b.path.slice(src.length);
 		if (b.type === 'file') {
-			await verify(path);
+			const expected = local.files[path];
+			const stat = await vault.adapter.stat(path);
+			if (
+				!expected ||
+				!stat ||
+				stat.type !== 'file' ||
+				stat.mtime !== expected.mtime ||
+				stat.size !== expected.size
+			) {
+				throw new Error('Local file changed during sync: ' + path);
+			}
+			if (dirtyPaths === null || dirtyPaths?.has(path) || dirtyPaths?.has(b.path)) {
+				await verify(path);
+			}
 			continue;
 		}
 		const contents = await vault.adapter.list(path);
@@ -161,10 +179,7 @@ export async function renameDirectory(
 	if (listed !== children.size || (onDrive && (await vault.adapter.exists(src))))
 		throw new Error('Local folder changed during sync.');
 	if (onDrive) {
-		// 本地逐项校验可能耗时较长。改名会影响整棵子树，写入前再核对 Drive。
-		check();
-		await verifyChildren(drive, state, root.id, src, children);
-		await drive.requireUnchanged(root);
+		// 非破坏性云端改名直接更新目录名，不重复遍历远端子树；破坏性目录删除仍由 deletions.ts 严格核对。
 		check();
 		const name = baseNameOf(dst);
 		const updated = await drive.moveOrRename(root.id, { name });
@@ -181,7 +196,27 @@ export async function renameDirectory(
 		const folder = vault.getFolderByPath(src);
 		if (!folder || (await vault.adapter.exists(dst))) throw new Error('Local rename target changed.');
 		check();
-		await app.fileManager.renameFile(folder, dst);
+		const tokens: SelfWriteEntry[] = [];
+		if (selfWrites) {
+			for (const b of entries) {
+				const suffix = b.path.slice(src.length);
+				const file = local.files[src + suffix];
+				tokens.push(selfWrites.record({
+					path: dst + suffix,
+					fromPath: b.path,
+					kind: b.type,
+					op: 'rename',
+					mtime: file?.mtime,
+					size: file?.size,
+				}));
+			}
+		}
+		try {
+			await app.fileManager.renameFile(folder, dst);
+		} catch (error) {
+			for (const token of tokens) selfWrites?.cancel(token);
+			throw error;
+		}
 	}
 	for (const b of entries) {
 		const suffix = b.path.slice(src.length);

@@ -27,12 +27,14 @@ export async function scanLocalVault(
 	pathFilter: (path: string, kind: 'file' | 'folder') => boolean,
 	syncConfigDir: boolean,
 	dirtyPaths?: ReadonlySet<string>,
-): Promise<{ snapshot: LocalSnapshot; hashedCount: number; reusedCount: number }> {
+	rename?: { from: string; to: string },
+) {
 	const snapshot: LocalSnapshot = {
 		files: Object.create(null) as LocalSnapshot['files'],
 		folders: Object.create(null) as LocalSnapshot['folders'],
 	};
 	const hashTasks: PendingHashTask[] = [];
+	const provisional: PendingHashTask[] = [];
 	const seen = new Set<string>();
 	let reusedCount = 0;
 
@@ -55,8 +57,13 @@ export async function scanLocalVault(
 			const mtime = abstractFile.stat.mtime;
 			const size = abstractFile.stat.size;
 			const prev = base[normPath];
-
-			const hash = dirtyPaths?.has(normPath) ? '' : cached(prev, mtime, size);
+			const old = !prev && rename && normPath.startsWith(rename.to + '/')
+				? rename.from + normPath.slice(rename.to.length) : undefined;
+			const hash = dirtyPaths?.has(normPath) || (old && dirtyPaths?.has(old)) ? ''
+				: cached(old ? base[old] : prev, mtime, size);
+			if (old && hash) provisional.push({
+				path: normPath, rawPath: abstractFile.path, mtime, size, isConfig: false, tfile: abstractFile,
+			});
 			if (hash) {
 				snapshot.files[normPath] = {
 					path: normPath,
@@ -86,8 +93,8 @@ export async function scanLocalVault(
 		});
 	}
 
-	await mapBySize(
-		hashTasks,
+	const read = (tasks: PendingHashTask[]) => mapBySize(
+		tasks,
 		(task) => task.size,
 		4,
 		async (task) => {
@@ -105,8 +112,11 @@ export async function scanLocalVault(
 		},
 	);
 
+	await read(hashTasks);
 	return {
 		snapshot,
+		provisional: provisional.length,
+		verifyProvisional: () => read(provisional),
 		hashedCount: hashTasks.length,
 		reusedCount,
 	};

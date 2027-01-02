@@ -139,7 +139,7 @@ it('keeps a paused path on dismissal and reviews a missing shared version before
 });
 
 it('shows the two-way conflict transfers and uses the exact copy name approved in preview', async () => {
-	const { load, select, adapter, messages, expand, requests, writes, drive } = host({ 'note.md': 'mine' });
+	const { load, select, adapter, messages, expand, requests, writes, uploads, drive, driveIO } = host({ 'note.md': 'mine' });
 	drive.allowUpload = true;
 	const stop = await load();
 	await select('preview-sync');
@@ -150,8 +150,13 @@ it('shows the two-way conflict transfers and uses the exact copy name approved i
 	const copy = effect?.split(' → ')[1];
 	expect(copy).toMatch(/^note \(conflict .+\)\.md$/);
 	await vi.advanceTimersByTimeAsync(3000);
+	const before = driveIO.length;
 	await select('Confirm merge');
+	expect(driveIO.length - before).toBe(8);
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
+	expect(requests).toContain('/drive/v3/files/note/copy');
+	expect(requests).not.toContain('/drive/v3/files/generateIds');
+	expect(uploads).toEqual(['mine']);
 	expect([...writes]).toEqual([[copy, 'abc'], ['note.md', 'mine']]);
 	expect(await adapter.read('note.md')).toBe('mine');
 	expect(await adapter.read(copy!)).toBe('abc');
@@ -236,7 +241,7 @@ it.each([
 	const stop = await load();
 	expect(messages).not.toContain(unchanged);
 	await adapter.write('note.md', 'private edit');
-	await select('Sync vault with Google Drive');
+	await select(language === 'zh' ? '将本库与 Google Drive 同步' : 'Sync vault with Google Drive');
 	expect(messages.at(-1)).toBe(uploaded);
 	await select('sync-now');
 	expect(messages.at(-1)).toBe(unchanged);
@@ -254,26 +259,35 @@ it('keeps the English sync notice on older hosts without the language API', asyn
 });
 
 it('stops a one-click ribbon upload if the cached Google account changed after startup', async () => {
-	const { load, adapter, select, drive, uploads, account, messages } = upgrade(true);
+	const { load, adapter, select, drive, uploads, account, messages, importCredentials } = upgrade(true);
 	drive.allowUpload = true;
 	const stop = await load();
 	const cursor = await adapter.read(cursorPath);
 	const before = await adapter.read(statePath);
 	await adapter.write('note.md', 'private edit');
 	account.permissionId = 'another-account';
+	await importCredentials({
+		clientId: 'demo',
+		clientSecret: 'sample',
+		refreshToken: 'fixture-another',
+		remoteFolderName: 'Demo',
+	});
 	await select('Sync vault with Google Drive');
 	expect(uploads).toEqual([]);
-	expect(messages.at(-1)).toMatch(/account changed/i);
+	expect(messages.at(-1)).toMatch(/check your account and folder/i);
 	expect(await adapter.read(statePath)).toBe(before);
 	expect(await adapter.read(cursorPath)).toBe(cursor);
 	stop();
 });
 
 it('invalidates approval if the signed-in account changed during preview', async () => {
-	const { load, select, adapter, messages, requests, account } = host();
+	const { load, select, adapter, messages, requests, account, drive } = host();
 	const stop = await load();
 	await select('preview-sync');
 	await select('Merge both sides');
+	// Access token expires during review and rotates to a different account on confirmation
+	await vi.advanceTimersByTimeAsync(3_600_000);
+	drive.rotateRefreshToken = 'fixture-rotated';
 	account.permissionId = 'different';
 	await select('Confirm merge');
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
@@ -675,7 +689,7 @@ it('keeps all files after a confirmed reset and blocks background requests until
 	unload();
 });
 
-async function trackedNotes(count = 337, folder = false, threshold?: number) {
+async function trackedNotes(count = 337, folder = false, threshold?: number, version?: string) {
 	const fixture = host();
 	const { load, settings, tree, select, adapter, folders } = fixture;
 	settings.syncOnStartup = false;
@@ -690,7 +704,7 @@ async function trackedNotes(count = 337, folder = false, threshold?: number) {
 		const path = (folder ? 'Box/' : '') + name;
 		paths.push(path);
 		await adapter.write(path, 'abc');
-		tree.items.push({ ...note, name, id: 'id' + i, parents: [folder ? 'box' : 'folder'] });
+		tree.items.push({ ...note, name, id: 'id' + i, parents: [folder ? 'box' : 'folder'], ...(version ? { version } : {}) });
 	}
 	const stop = await load();
 	await select('sync-now');
@@ -998,14 +1012,14 @@ it('keeps the automatic pause when expiry meets receive-only mode, without reque
 });
 
 it('finishes only in-flight operations on automatic pause, saving progress for a reviewed resume', async () => {
-	const { select, stop, listeners, messages, tree, load, cursors } = await removedFiles(7);
+	const { select, stop, listeners, messages, tree, load, cursors } = await removedFiles(55, false, 0);
 	let finish!: () => void;
 	tree.wait = new Promise<void>(resolve => { finish = resolve; });
 	listeners.get('focus')!();
 	await vi.advanceTimersByTimeAsync(0);
 	const started = tree.trash.slice();
 	expect(started.length).toBeGreaterThan(0);
-	expect(started.length).toBeLessThan(7);
+	expect(started.length).toBeLessThan(55);
 	listeners.get('click')!();
 	await select('Pause until resumed manually');
 	finish();
@@ -1017,9 +1031,9 @@ it('finishes only in-flight operations on automatic pause, saving progress for a
 	listeners.get('click')!();
 	await select('Review and resume');
 	expect(cursors).toEqual(['initial', 'initial']);
-	expect(messages.join(' ')).toContain((7 - started.length) + ' deletions');
+	expect(messages.join(' ')).toContain((55 - started.length) + ' deletions');
 	await select('Sync and resume');
-	expect(tree.trash).toEqual(['id0', 'id1', 'id2', 'id3', 'id4', 'id5', 'id6']);
+	expect(tree.trash).toEqual(Array.from({ length: 55 }, (_, i) => 'id' + i));
 	unload();
 });
 
@@ -1255,13 +1269,24 @@ it.each(['duplicate', 'replaced', 'inaccessible', 'account changed', 'wrong chec
 			await select('View Drive version');
 			account.permissionId = 'other';
 		}
-		if (reason === 'replaced') remote.parents = ['outside'];
-		if (reason === 'duplicate' || reason === 'replaced') tree.items.push(remote, { ...note, id: 'replacement' });
+		if (reason === 'replaced') {
+			remote.parents = ['outside'];
+			tree.changes.push({ fileId: remote.id, file: remote });
+		}
+		if (reason === 'duplicate' || reason === 'replaced') {
+			const replacement = { ...note, id: 'replacement' };
+			tree.items.push(remote, replacement);
+			tree.changes.push({ fileId: replacement.id, file: replacement });
+		}
 		if (reason === 'inaccessible') drive.inaccessible = true;
 		if (reason === 'wrong checksum') remote.md5Checksum = 'd41d8cd98f00b204e9800998ecf8427e';
 		if (reason === 'version only') drive.onDownload = () => { remote.version = '2'; };
 		if (reason === 'new revision') drive.onDownload = () => { remote.modifiedTime = '2026-05-01T00:00:00Z'; };
-		if (reason === 'new duplicate') drive.onDownload = () => { tree.items.push(remote, { ...note, id: 'extra' }); };
+		if (reason === 'new duplicate') drive.onDownload = () => {
+			const extra = { ...note, id: 'extra' };
+			tree.items.push(remote, extra);
+			tree.changes.push({ fileId: extra.id, file: extra });
+		};
 		requests.length = 0;
 		await panel();
 		await select('Save Drive copy');
@@ -1282,10 +1307,14 @@ it('opens and compares distinct recovery copies for same-named notes while prese
 	settings.syncOnStartup = false;
 	for (const name of ['A', 'B']) {
 		await adapter.write(name + '/note.md', 'draft in ' + name);
-		tree.items.push({ id: name, name, parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' });
+		const dir = { id: name, name, parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' };
+		tree.items.push(dir);
+		tree.changes.push({ fileId: dir.id, file: dir });
 	}
-	tree.items.push({ ...note, id: 'first', parents: ['A'] },
-		{ ...note, id: 'second', parents: ['B'], md5Checksum: '4ed9407630eb1000c0f6b63842defa7d' });
+	const firstRemote = { ...note, id: 'first', parents: ['A'] };
+	const secondRemote = { ...note, id: 'second', parents: ['B'], md5Checksum: '4ed9407630eb1000c0f6b63842defa7d' };
+	tree.items.push(firstRemote, secondRemote);
+	tree.changes.push({ fileId: firstRemote.id, file: firstRemote }, { fileId: secondRemote.id, file: secondRemote });
 	const stop = await load();
 	await panel('A/note.md');
 	await select('Save Drive copy');
@@ -1372,12 +1401,12 @@ it.each(['completion', 'failed settings save'])('keeps an unrelated deadline thr
 	await vi.advanceTimersByTimeAsync(6000);
 	await select('check-sync-health');
 	await select('deep-verify-sync');
-	const checked = cursors.length;
 	await adapter.write('note.md', 'one');
 	let finish!: () => void;
 	tree.wait = new Promise<void>(resolve => { finish = resolve; });
 	await panel();
 	await select('Sync this file with Drive');
+	const checked = cursors.length;
 	expect(uploads).toEqual(['one']);
 	await adapter.write('note.md', 'two');
 	listeners.get('modify')!({ path: 'note.md' });
@@ -1408,10 +1437,13 @@ it.each(['file', 'vault'])('keeps one copy across reloads and repeated original 
 	async function sync(mode: string) {
 		const stop = await load();
 		if (mode === 'file') {
-			const before = cursors.length;
+			const beforeToken = await adapter.exists(cursorPath)
+				? (JSON.parse(await adapter.read(cursorPath)) as { changesPageToken: string }).changesPageToken
+				: (JSON.parse(await adapter.read(statePath)) as { changesPageToken: string }).changesPageToken;
 			await panel();
 			await select('Sync this file with Drive');
-			expect(cursors).toHaveLength(before);
+			expect(cursors.at(-1)).toBe(beforeToken);
+			expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: beforeToken });
 		} else await select('sync-now');
 		stop();
 	}
@@ -1426,19 +1458,22 @@ it.each(['file', 'vault'])('keeps one copy across reloads and repeated original 
 	drive.failUpdate = false;
 	await sync(start);
 	expect([...writes]).toEqual([[copy, 'def'], ['note.md', 'mine']]);
-	expect(uploads).toEqual(['def', 'mine', 'mine', 'mine']);
+	expect(uploads).toEqual(['mine', 'mine', 'mine']);
 	remote.md5Checksum = createHash('md5').update('mine').digest('hex');
 	remote.size = '4';
 	await sync('vault');
-	expect(uploads).toHaveLength(4);
+	expect(uploads).toHaveLength(3);
 	expect(requests.filter(path => path.endsWith('?alt=media'))).toHaveLength(1);
 });
 
 it('syncs a selected note past unrelated Drive duplicates without consuming the next edit or a stale account', async () => {
-	const { load, settings, select, panel, tree, messages, adapter, cursors, drive, writes, account, listeners } = upgrade(true);
+	const { load, settings, select, panel, tree, messages, adapter, cursors, drive, writes, account, listeners, importCredentials } = upgrade(true);
 	settings.syncOnStartup = false;
 	drive.allowUpload = true;
-	tree.items.push(note, { ...note, id: 'a', name: 'duplicate.md' }, { ...note, id: 'b', name: 'duplicate.md' });
+	const dupA = { ...note, id: 'a', name: 'duplicate.md' };
+	const dupB = { ...note, id: 'b', name: 'duplicate.md' };
+	tree.items.push(note, dupA, dupB);
+	tree.changes.push({ fileId: dupA.id, file: dupA }, { fileId: dupB.id, file: dupB });
 	const stop = await load();
 	await adapter.write('pending.md', 'other edit');
 	listeners.get('modify')!({ path: 'pending.md' });
@@ -1447,13 +1482,20 @@ it('syncs a selected note past unrelated Drive duplicates without consuming the 
 	await select('Sync this file with Drive');
 	expect(messages).toContain('File synced · note.md');
 	expect([...writes.entries()]).toEqual([['note.md', 'edited']]);
-	expect(cursors).toEqual([]);
-	expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: 'current', lastSyncAt: 2000 });
-	await vi.advanceTimersByTimeAsync(12000);
 	expect(cursors).toEqual(['current']);
+	expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: 'current', lastSyncAt: 2000 });
+	tree.changes.length = 0;
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(cursors).toEqual(['current', 'current']);
 	expect(writes.get('pending.md')).toBe('other edit');
 	await adapter.write('note.md', 'must stay local');
 	account.permissionId = 'other';
+	await importCredentials({
+		clientId: 'demo',
+		clientSecret: 'sample',
+		refreshToken: 'fixture-other',
+		remoteFolderName: 'Demo',
+	});
 	await panel();
 	await select('Sync this file with Drive');
 	expect(writes.get('note.md')).toBe('edited');
@@ -1597,14 +1639,14 @@ it('reuses 337 tracked notes and verifies all bodies when confirmation spans a t
 	expect({ idle, preview, confirm }).toEqual({
 		idle: { reads: 0, requests: 1, sent: 0, received: 41 },
 		preview: { reads: 0, requests: 2, sent: 0, received: 129 },
-		confirm: { reads: 0, requests: 3, sent: 0, received: 164 },
+		confirm: { reads: 0, requests: 2, sent: 0, received: 129 },
 	});
 	expect(messages.at(-1)).toMatch(/up to date/i);
 	stop();
 	const unload = await load();
 	await select('preview-sync');
 	const afterReload = await measure('Sync now');
-	expect(afterReload).toEqual({ reads: 337, requests: 3, sent: 0, received: 164 });
+	expect(afterReload).toEqual({ reads: 337, requests: 2, sent: 0, received: 129 });
 	unload();
 });
 
@@ -1959,28 +2001,36 @@ it.each(['before', 'after'])('recovers a failure %s moving a received copy witho
 	expect(await adapter.exists(copies[0]!)).toBe(false);
 	expect(writes.get('note.md')).toBe('mine');
 	await select('sync-now');
-	expect(uploads).toEqual(['def', 'mine']);
+	expect(uploads).toEqual(['mine']);
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
 	expect(await a.adapter.read('note.md')).toBe('def');
 	stop();
 });
 
-it('blocks a late Drive collision at the reviewed conflict destination before writing either version', async () => {
-	const { load, select, adapter, messages, expand, writes, drive, tree, remote } = host({ 'note.md': 'mine' });
-	drive.allowUpload = true;
-	const stop = await load();
-	await select('preview-sync');
-	await select('Merge both sides');
-	expand();
-	const copy = messages.find(text => text.startsWith('note.md · Keep local and update Drive'))!.split(' → ')[1]!;
-	drive.onDownload = () => {
-		tree.items.push(remote, { ...remote, id: 'occupied', name: copy });
-	};
-	await select('Confirm merge');
-	expect(writes.size).toBe(0);
-	expect(await adapter.exists(copy)).toBe(false);
-	expect(await adapter.read('note.md')).toBe('mine');
-	stop();
+it('stops safely without overwriting the original Drive file if server-side conflict copy fails or returns an unverified checksum', async () => {
+	for (const mode of ['copy-error', 'missing-md5', 'mismatched-md5'] as const) {
+		const { load, select, adapter, messages, expand, writes, uploads, drive } = host({ 'note.md': 'mine' });
+		drive.allowUpload = true;
+		if (mode === 'copy-error') drive.failCopy = true;
+		else {
+			drive.onCopy = (_id, _req, copied) => ({
+				...copied,
+				md5Checksum: mode === 'missing-md5' ? undefined : createHash('md5').update('wrong').digest('hex'),
+			});
+		}
+		const stop = await load();
+		await select('preview-sync');
+		await select('Merge both sides');
+		expand();
+		const copy = messages.find(text => text.startsWith('note.md · Keep local and update Drive'))!.split(' → ')[1]!;
+		await select('Confirm merge');
+		expect(uploads).toEqual([]);
+		expect(writes.has('note.md')).toBe(false);
+		expect(await adapter.read('note.md')).toBe('mine');
+		expect(await adapter.read(copy)).toBe('abc');
+		expect(messages.at(-1)).toMatch(/1 failed|partial/i);
+		stop();
+	}
 });
 
 it('shows the local sync summary in Chinese and keeps sensitive or destructive actions in subpages', async () => {
@@ -2039,5 +2089,2012 @@ it('keeps automatic settings accessible without offering to pause an inactive sc
 	expect(home).toMatch(/Manual sync only.*Automatic triggers/);
 	expect(home).not.toContain('Pause automatic sync');
 	expect(requests).toEqual([]);
+	stop();
+});
+
+it.each(['en', 'zh'])('browses revisions, restores a verified copy and filters local activity in %s', async language => {
+	const { load, getLanguage, settings, panel, select, buttons, messages, requests, writes, adapter, dismiss } = upgrade(true);
+	settings.syncOnStartup = false;
+	getLanguage.mockReturnValue(language);
+	const text = (en: string, zh: string) => language === 'zh' ? zh : en;
+	const stop = await load();
+	await panel();
+	await select(text('Drive version history', '云端版本历史'));
+	expect(messages.join(' ')).toContain('unavailable');
+	expect(requests.some(p => p.endsWith('?alt=media'))).toBe(false);
+	await select(text('Next page', '下一页'));
+	const action = [...buttons.keys()].find(label => label.startsWith(text('Save copy · ', '保存副本 · ')))!;
+	expect(action).toContain('old');
+	await select(action);
+	const path = [...messages].reverse().find(p => p.startsWith('GDrive recovery/'))!;
+	expect(await adapter.read(path)).toBe('old');
+	expect(await adapter.read('note.md')).toBe('abc');
+	expect(writes.size).toBe(0);
+	await dismiss();
+	const count = requests.length;
+	await panel();
+	await select(text('File sync history', '文件同步记录'));
+	expect(messages.at(-1)).toContain('note.md');
+	expect(requests.length).toBe(count);
+	stop();
+});
+
+it.each(['paused', 'replaced', 'account changed', 'corrupt', 'permission denied'])(
+	'protects the original and cursor when restoring a revision · %s', async reason => {
+		const { load, settings, panel, select, buttons, requests, writes, adapter, drive, account, remote, folders } = upgrade(true);
+		settings.syncOnStartup = false;
+		if (reason === 'paused') Object.assign(settings, { automaticPause: 'manual' });
+		const stop = await load();
+		const cursor = await adapter.read(cursorPath);
+		await panel();
+		await select('Drive version history');
+		await select('Next page');
+		if (reason === 'replaced') remote.id = 'replacement';
+		if (reason === 'account changed') account.permissionId = 'another';
+		if (reason === 'corrupt') drive.revisionData = 'bad';
+		if (reason === 'permission denied') drive.failedPath = '/drive/v3/files/note/revisions/old';
+		await select([...buttons.keys()].find(label => label.startsWith('Save copy · '))!);
+		if (reason === 'paused') await select('Cancel');
+		if (reason !== 'corrupt' && reason !== 'permission denied') expect(requests.some(p => p.endsWith('?alt=media'))).toBe(false);
+		expect(await adapter.read(cursorPath)).toBe(cursor);
+		expect(await adapter.read('note.md')).toBe('abc');
+		expect(folders.has('GDrive recovery')).toBe(false);
+		expect(writes.size).toBe(0);
+		stop();
+	},
+);
+
+it('shows a Chinese conflict preview with safe cancellation and a localized health report', async () => {
+	const { settings, load, select, getLanguage, messages, writes, commandNames } = host({ 'note.md': 'draft' });
+	settings.syncOnStartup = false;
+	getLanguage.mockReturnValue('zh-CN');
+	const stop = await load();
+	expect(commandNames.get('sync-now')).toBe('立即同步');
+	await select('preview-sync');
+	await select('双向合并');
+	expect(messages.join(' ')).toMatch(/设置此笔记库.*云端文件夹.*双向同步.*1 项冲突/);
+	await select('取消');
+	await select('check-sync-health');
+	expect(messages.join(' ')).toContain('快速检查 · 只读');
+	expect(writes.size).toBe(0);
+	stop();
+});
+
+it('tracks observable state-adapter I/O and local body reads without altering sync behavior', async () => {
+	const { load, select, adapter, drive, stateIO, bodyReads } = upgrade(true);
+	drive.allowUpload = true;
+	const stop = await load();
+	expect(stateIO.reads).toBeGreaterThan(0);
+	expect(stateIO.readBytes).toBeGreaterThan(0);
+	expect(stateIO.writes).toBeGreaterThan(0);
+	expect(stateIO.writeBytes).toBeGreaterThan(0);
+	stateIO.reset();
+	bodyReads.length = 0;
+	// Non-plugin vault writes must not be counted in stateIO
+	await adapter.write('note.md', 'edited');
+	expect(stateIO.writes).toBe(0);
+	expect(stateIO.writeBytes).toBe(0);
+	await select('sync-now');
+	expect(stateIO.writes).toBeGreaterThan(0);
+	expect(stateIO.writeBytes).toBeGreaterThan(0);
+	expect(bodyReads.length).toBeGreaterThan(0);
+	expect(bodyReads.every(r => r.path === 'note.md')).toBe(true);
+	stop();
+
+	// Also verify append tracking via receive-only receipt log
+	const receive = host();
+	const unload = await receive.load();
+	receive.stateIO.reset();
+	await receive.select('sync-now');
+	await receive.select('Receive only');
+	await receive.select('Confirm downloads');
+	expect(receive.stateIO.entries.some(e => e.op === 'append')).toBe(true);
+	expect(receive.stateIO.writeBytes).toBeGreaterThan(0);
+	unload();
+});
+
+it('records baseline performance budgets for idle poll, 1-file edit, folder rename, single-file sync and two-way conflict', async () => {
+	type BudgetSample = {
+		driveRequests: number;
+		driveSent: number;
+		driveReceived: number;
+		stateReads: number;
+		stateReadBytes: number;
+		stateWrites: number;
+		stateWriteBytes: number;
+		bodyReads: number;
+		vaultScans: number;
+		requests: string[];
+	};
+	const sample = (fx: ReturnType<typeof host>): BudgetSample => ({
+		driveRequests: fx.driveIO.length,
+		driveSent: fx.driveIO.reduce((s, io) => s + io.sent, 0),
+		driveReceived: fx.driveIO.reduce((s, io) => s + io.received, 0),
+		stateReads: fx.stateIO.reads,
+		stateReadBytes: fx.stateIO.readBytes,
+		stateWrites: fx.stateIO.writes,
+		stateWriteBytes: fx.stateIO.writeBytes,
+		bodyReads: fx.bodyReads.length,
+		vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+		requests: [...fx.requests],
+	});
+	const reset = (fx: ReturnType<typeof host>) => {
+		fx.driveIO.length = 0;
+		fx.requests.length = 0;
+		fx.stateIO.reset();
+		fx.bodyReads.length = 0;
+		fx.vault.getAllLoadedFiles.mockClear();
+	};
+
+	// 1. Idle poll on 337-note vault (first poll advances cursor initial->next; second steady-state poll is unchanged)
+	const idleFx = await trackedNotes(337);
+	const v3SnapshotBytes = new TextEncoder().encode(await idleFx.adapter.read(statePath)).byteLength;
+	reset(idleFx);
+	await vi.advanceTimersByTimeAsync(180000);
+	const idleCursorAdvance = sample(idleFx);
+	reset(idleFx);
+	await vi.advanceTimersByTimeAsync(180000);
+	const idle = sample(idleFx);
+	idleFx.stop();
+
+	// 2. Single edited note sync on 337-note vault
+	const editFx = await trackedNotes(337, false, undefined, '1');
+	editFx.drive.allowUpload = true;
+	await editFx.adapter.write('0.md', 'edited');
+	editFx.listeners.get('modify')!({ path: '0.md' });
+	reset(editFx);
+	await vi.advanceTimersByTimeAsync(12000);
+	const singleEdit = sample(editFx);
+	expect(editFx.writes.get('0.md')).toBe('edited');
+	editFx.stop();
+
+	// 3. Folder rename (183 distinct notes in Box/ -> RenamedBox/)
+	const renameFx = host();
+	renameFx.settings.syncOnStartup = false;
+	renameFx.folders.add('Box');
+	renameFx.tree.items.push({ id: 'box', name: 'Box', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime });
+	for (let i = 0; i < 183; i++) {
+		const name = i + '.md';
+		const content = 'note-' + i;
+		await renameFx.adapter.write('Box/' + name, content);
+		renameFx.tree.items.push({
+			...note, name, id: 'r' + i, parents: ['box'], size: String(content.length),
+			md5Checksum: createHash('md5').update(content).digest('hex'),
+		});
+	}
+	const renameStop = await renameFx.load();
+	await renameFx.select('sync-now');
+	await renameFx.select('Merge both sides');
+	await renameFx.select('Confirm merge');
+	await renameFx.fileManager.renameFile(renameFx.vault.getFolderByPath('Box')!, 'RenamedBox');
+	renameFx.listeners.get('rename')!({ path: 'RenamedBox', children: [] }, 'Box');
+	reset(renameFx);
+	await vi.advanceTimersByTimeAsync(12000);
+	const folderRename = sample(renameFx);
+	expect(renameFx.tree.items.find(i => i.id === 'box')?.name).toBe('RenamedBox');
+	renameStop();
+
+	// 4. Single-file sync at depth 3 (a/b/c/note.md)
+	const deepFx = host();
+	deepFx.settings.syncOnStartup = false;
+	deepFx.drive.allowUpload = true;
+	deepFx.folders.add('a');
+	deepFx.folders.add('a/b');
+	deepFx.folders.add('a/b/c');
+	await deepFx.adapter.write('a/b/c/note.md', 'abc');
+	deepFx.tree.items.push(
+		{ id: 'dirA', name: 'a', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' },
+		{ id: 'dirB', name: 'b', parents: ['dirA'], mimeType: 'application/vnd.google-apps.folder' },
+		{ id: 'dirC', name: 'c', parents: ['dirB'], mimeType: 'application/vnd.google-apps.folder' },
+		{ ...note, id: 'deep', name: 'note.md', parents: ['dirC'], version: '1' },
+	);
+	const deepStop = await deepFx.load();
+	await deepFx.select('sync-now');
+	await deepFx.select('Merge both sides');
+	await deepFx.select('Confirm merge');
+	await deepFx.adapter.write('a/b/c/note.md', 'edited');
+	reset(deepFx);
+	await deepFx.panel('a/b/c/note.md');
+	await deepFx.select('Sync this file with Drive');
+	const singleFile = sample(deepFx);
+	expect(deepFx.writes.get('note.md')).toBe('edited');
+	deepStop();
+
+	// 5. Two-way conflict on 1 synced file (warm steady-state session)
+	const conflictFx = upgrade(true);
+	conflictFx.drive.allowUpload = true;
+	const conflictStop = await conflictFx.load();
+	await conflictFx.adapter.write('note.md', 'mine');
+	conflictFx.remote.md5Checksum = createHash('md5').update('def').digest('hex');
+	conflictFx.tree.items.push(conflictFx.remote);
+	conflictFx.tree.media.set('note.md', 'def');
+	conflictFx.tree.changes.push({ fileId: conflictFx.remote.id, file: conflictFx.remote });
+	reset(conflictFx);
+	await conflictFx.select('sync-now');
+	const twoWayConflict = sample(conflictFx);
+	expect(conflictFx.writes.get('note.md')).toBe('mine');
+	expect(conflictFx.uploads).toEqual(['mine']);
+	conflictStop();
+
+	// Compacted v3 snapshot on 337-note fixture is < 50% of legacy v2 (~70,696 B)
+	expect(v3SnapshotBytes).toBeLessThan(35000);
+
+	// 1. Idle poll (337 notes): O(1) short-circuit — 0 vault scans, 0 body reads, 0 state reads, 0 writes when cursor unchanged
+	expect(idleCursorAdvance).toMatchObject({
+		driveRequests: 1,
+		driveSent: 0,
+		driveReceived: 41,
+		stateReads: 0,
+		stateReadBytes: 0,
+		stateWrites: 1,
+		bodyReads: 0,
+		vaultScans: 0,
+		requests: ['/drive/v3/changes'],
+	});
+	expect(idleCursorAdvance.stateWriteBytes).toBeLessThan(320);
+	expect(idle).toMatchObject({
+		driveRequests: 1,
+		driveSent: 0,
+		driveReceived: 41,
+		stateReads: 0,
+		stateReadBytes: 0,
+		stateWrites: 0,
+		stateWriteBytes: 0,
+		bodyReads: 0,
+		vaultScans: 0,
+		requests: ['/drive/v3/changes'],
+	});
+
+	// 2. Single edited note (337 notes): 2 Drive calls (optimistic PATCH, 0 /about, 0 requireRoot, 0 pre-PATCH GET) + 0 state reads + tiny WAL append (< 300 B)
+	expect(singleEdit).toMatchObject({
+		driveRequests: 2,
+		driveReceived: 227,
+		stateReads: 0,
+		stateReadBytes: 0,
+		stateWrites: 1,
+		bodyReads: 2,
+		vaultScans: 1,
+		requests: [
+			'/drive/v3/changes',
+			'/upload/drive/v3/files/id0',
+		],
+	});
+	expect(singleEdit.driveSent).toBeGreaterThan(240);
+	expect(singleEdit.stateWriteBytes).toBeLessThan(300);
+
+	// 3. Folder rename (183 notes): 3 Drive calls (0 subtree listings, 1 PATCH rename) + 0 body reads + 0 state reads
+	expect(folderRename).toMatchObject({
+		driveRequests: 3,
+		driveSent: 21,
+		stateReads: 0,
+		stateReadBytes: 0,
+		stateWrites: 1,
+		bodyReads: 0,
+		vaultScans: 1,
+		requests: [
+			'/drive/v3/changes',
+			'/drive/v3/files/folder',
+			'/drive/v3/files/box',
+		],
+	});
+	expect(folderRename.driveReceived).toBeLessThan(500);
+	expect(folderRename.stateWriteBytes).toBeLessThan(20000);
+
+	// 4. Single-file sync at depth 3: 2 Drive calls (1 changes refresh + 1 uploadUpdate) + 0 state reads + tiny WAL append (< 300 B)
+	expect(singleFile).toMatchObject({
+		driveRequests: 2,
+		stateReads: 0,
+		stateReadBytes: 0,
+		stateWrites: 1,
+		bodyReads: 2,
+		vaultScans: 0,
+		requests: [
+			'/drive/v3/changes',
+			'/upload/drive/v3/files/deep',
+		],
+	});
+	expect(singleFile.driveSent).toBeGreaterThan(240);
+	expect(singleFile.stateWriteBytes).toBeLessThan(300);
+
+	// 5. Two-way conflict on 1 synced file: 4 Drive calls (down from 15 originally / 11 after #36), 0 upload bytes for server-side copy, 0 state reads, checkpoint + WAL write
+	expect(twoWayConflict).toMatchObject({
+		driveRequests: 4,
+		stateReads: 0,
+		stateWrites: 2,
+		bodyReads: 4,
+		vaultScans: 1,
+		requests: [
+			'/drive/v3/changes',
+			'/drive/v3/files/note?alt=media',
+			'/drive/v3/files/note/copy',
+			'/upload/drive/v3/files/note',
+		],
+	});
+	expect(twoWayConflict.driveSent).toBeLessThan(350);
+	expect(twoWayConflict.driveReceived).toBeLessThan(900);
+	expect(twoWayConflict.stateReadBytes).toBe(0);
+	expect(twoWayConflict.stateWriteBytes).toBeLessThan(1300);
+});
+
+it('recovers from a truncated WAL tail and interrupted compaction on restart in the packaged plugin', async () => {
+	const walPath = statePath.replace('local-state.json', 'local-state.wal');
+	const fx = await trackedNotes(5);
+	fx.drive.allowUpload = true;
+
+	// Commit 1 -> creates WAL record 1
+	await fx.adapter.write('0.md', 'edit-1');
+	fx.listeners.get('modify')!({ path: '0.md' });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fx.writes.get('0.md')).toBe('edit-1');
+	expect(await fx.adapter.exists(walPath)).toBe(true);
+	const walAfterFirst = await fx.adapter.read(walPath);
+
+	// Append a truncated trailing line simulating crash mid-write AND simulate interrupted rename (.previous only)
+	await fx.adapter.write(walPath, walAfterFirst + 'deadbeef\t{"r":"broken","q":2');
+	await fx.adapter.rename(statePath, statePath + '.previous');
+	fx.stop();
+
+	// Reload packaged plugin: must recover commit 1 cleanly without re-uploading 0.md,
+	// and immediately compact the damaged WAL & restore local-state.json on saveCursor
+	fx.uploads.length = 0;
+	const stop2 = await fx.load();
+	await fx.select('sync-now');
+	expect(fx.uploads).toEqual([]);
+	expect(await fx.adapter.exists(statePath)).toBe(true);
+	expect(await fx.adapter.exists(walPath)).toBe(false);
+	expect((JSON.parse(await fx.adapter.read(statePath)) as { version: number }).version).toBe(3);
+
+	// Next edit appends a clean WAL delta on top of the compacted v3 snapshot
+	await fx.adapter.write('1.md', 'edit-2');
+	await fx.select('sync-now');
+	expect(fx.writes.get('1.md')).toBe('edit-2');
+	expect(await fx.adapter.exists(statePath)).toBe(true);
+	expect(await fx.adapter.exists(walPath)).toBe(true);
+	stop2();
+});
+
+it('reuses cached accountId and plugin-scoped count=1000 ID pool across syncs, and clears both on credential change', async () => {
+	const { load, select, adapter, drive, requests, importCredentials, account, writes } = upgrade(true);
+	drive.allowUpload = true;
+	const stop = await load();
+
+	// Initial startup sync verified /about once; subsequent routine writes make 0 /about calls
+	// and creating 3 new notes across 3 separate sync runs fetches generateIds(count=1000) once.
+	requests.length = 0;
+	drive.generateIdsCounts.length = 0;
+
+	await adapter.write('first.md', 'one');
+	await select('sync-now');
+	expect(writes.get('first.md')).toBe('one');
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual([]);
+	expect(drive.generateIdsCounts).toEqual([1000]);
+
+	requests.length = 0;
+	await adapter.write('second.md', 'two');
+	await select('sync-now');
+	expect(writes.get('second.md')).toBe('two');
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual([]);
+	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual([]);
+	expect(drive.generateIdsCounts).toEqual([1000]);
+
+	requests.length = 0;
+	await adapter.write('third.md', 'three');
+	await select('sync-now');
+	expect(writes.get('third.md')).toBe('three');
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual([]);
+	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual([]);
+	expect(drive.generateIdsCounts).toEqual([1000]);
+
+	// Preview + confirm with unchanged credentials makes 0 /about requests
+	requests.length = 0;
+	await select('preview-sync');
+	await select('Sync now');
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual([]);
+
+	// Importing new credentials (same account, new refresh token) invalidates both cached accountId and ID pool
+	await importCredentials({
+		clientId: 'demo',
+		clientSecret: 'sample',
+		refreshToken: 'fixture-rotated',
+		remoteFolderName: 'Demo',
+	});
+	requests.length = 0;
+	await adapter.write('fourth.md', 'four');
+	await select('sync-now');
+	expect(writes.get('fourth.md')).toBe('four');
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual(['/drive/v3/about']);
+	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual(['/drive/v3/files/generateIds']);
+	expect(drive.generateIdsCounts).toEqual([1000, 1000]);
+
+	// Importing credentials for a different Google account stops writes safely before uploading
+	account.permissionId = 'other-account';
+	await importCredentials({
+		clientId: 'demo',
+		clientSecret: 'sample',
+		refreshToken: 'fixture-other',
+		remoteFolderName: 'Demo',
+	});
+	requests.length = 0;
+	await adapter.write('fifth.md', 'five');
+	await select('sync-now');
+	expect(writes.has('fifth.md')).toBe(false);
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual(['/drive/v3/about']);
+	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual([]);
+	stop();
+});
+
+it('lists a 337-item depth-3 vault in 1 files.list call under drive.file and falls back to BFS when >50% is outside root (#43)', async () => {
+	// 1. Single-page drive.file cold list: 30 folders across depth 1..3 + 307 notes = 337 items + 20 foreign items
+	const fx = host();
+	fx.settings.syncOnStartup = false;
+	fx.settings.oauthScope = 'drive.file';
+	const listingQueries: string[] = [];
+	fx.drive.onRequest = async ({ method, pathname, searchParams }) => {
+		if (method === 'GET' && pathname === '/drive/v3/files') {
+			listingQueries.push(searchParams.get('q') ?? '');
+		}
+		return undefined;
+	};
+	for (let i = 0; i < 10; i++) {
+		fx.tree.items.push(
+			{ id: `d1-${i}`, name: `d1-${i}`, parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+			{ id: `d2-${i}`, name: `d2-${i}`, parents: [`d1-${i}`], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+			{ id: `d3-${i}`, name: `d3-${i}`, parents: [`d2-${i}`], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+		);
+	}
+	for (let i = 0; i < 307; i++) {
+		const bucket = i % 10;
+		const parent = i % 3 === 0 ? `d3-${bucket}` : i % 3 === 1 ? `d2-${bucket}` : `d1-${bucket}`;
+		fx.tree.items.push({ ...note, id: `f-${i}`, name: `n-${i}.md`, parents: [parent] });
+	}
+	fx.tree.items.push({ id: 'other-root', name: 'OtherVault', parents: ['my-drive'], mimeType: 'application/vnd.google-apps.folder' });
+	for (let i = 0; i < 19; i++) {
+		fx.tree.items.push({ ...note, id: `other-${i}`, name: `foreign-${i}.md`, parents: ['other-root'] });
+	}
+
+	const stop = await fx.load();
+	await fx.select('preview-sync');
+	const subtreeQueries = listingQueries.filter(q => !q.includes('appProperties') && !q.includes("'root' in parents"));
+	expect(subtreeQueries).toEqual(['trashed=false']);
+	expect(fx.messages.join(' ')).toContain('337');
+	await fx.select('Cancel');
+	stop();
+
+	// 2. Multi-page multi-vault: >50% of page 1 lies outside root -> aborts flat pagination and falls back to BFS
+	const multi = host();
+	multi.settings.syncOnStartup = false;
+	multi.settings.oauthScope = 'drive.file';
+	multi.drive.flatPageSize = 20;
+	const multiQueries: string[] = [];
+	multi.drive.onRequest = async ({ method, pathname, searchParams }) => {
+		if (method === 'GET' && pathname === '/drive/v3/files') {
+			multiQueries.push(searchParams.get('q') ?? '');
+		}
+		return undefined;
+	};
+	// First 16 items on page 1 belong to other-root (80% outside > 50%), followed by 4 vault items + 5 more on page 2
+	multi.tree.items.push({ id: 'other-root', name: 'OtherVault', parents: ['my-drive'], mimeType: 'application/vnd.google-apps.folder' });
+	for (let i = 0; i < 15; i++) {
+		multi.tree.items.push({ ...note, id: `x-${i}`, name: `x-${i}.md`, parents: ['other-root'] });
+	}
+	multi.tree.items.push(
+		{ id: 'v-dir1', name: 'Dir1', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+		{ id: 'v-dir2', name: 'Dir2', parents: ['v-dir1'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+		{ ...note, id: 'v-1', name: 'v1.md', parents: ['folder'] },
+		{ ...note, id: 'v-2', name: 'v2.md', parents: ['v-dir1'] },
+		{ ...note, id: 'v-3', name: 'v3.md', parents: ['v-dir2'] },
+	);
+
+	const stopMulti = await multi.load();
+	await multi.select('preview-sync');
+	const multiSubtree = multiQueries.filter(q => !q.includes('appProperties') && !q.includes("'root' in parents"));
+	// Page 1 was trashed=false (aborted before page 2), followed by BFS rounds for folder -> v-dir1 -> v-dir2
+	expect(multiSubtree[0]).toBe('trashed=false');
+	expect(multiSubtree.filter(q => q === 'trashed=false')).toHaveLength(1);
+	expect(multiSubtree.some(q => q.includes("'folder' in parents"))).toBe(true);
+	expect(multiSubtree.some(q => q.includes("'v-dir1' in parents"))).toBe(true);
+	expect(multi.messages.join(' ')).toContain('5');
+	await multi.select('Cancel');
+	stopMulti();
+});
+
+it('scales AIMD concurrency >4 for 319 small files, halves on 429 burst, bounds mobile, and keeps >=5 MB serial (#43)', async () => {
+	// 1. Desktop: 319 small files + 1 large 5.5 MB file
+	const files: Record<string, string> = {};
+	for (let i = 0; i < 319; i++) files[`s-${i}.md`] = `small-note-${i}`;
+	const fx = host(files);
+	fx.settings.syncOnStartup = false;
+	fx.drive.allowUpload = true;
+	fx.drive.empty = true;
+	const bigPayload = new Uint8Array(5.5 * 1024 * 1024).fill(65).buffer;
+	await fx.adapter.writeBinary('big.bin', bigPayload);
+
+	let activeUploads = 0;
+	let peakDesktop = 0;
+	let peakBeforeBurst = 0;
+	let postBurstMinActive = Infinity;
+	let postBurstObserved = false;
+	let peakDuringLarge = 0;
+	let burstRemaining = 1;
+	let burstFired = false;
+	let burstDoneCount = 0;
+	let activeSmallAtLarge = 0;
+
+	fx.drive.onRequest = async ({ method, pathname }) => {
+		if (method === 'POST' && pathname === '/upload/drive/v3/files') {
+			activeUploads++;
+			peakDesktop = Math.max(peakDesktop, activeUploads);
+			if (!burstFired) peakBeforeBurst = Math.max(peakBeforeBurst, activeUploads);
+			// Simulate async network latency so concurrent slots overlap
+			await Promise.resolve();
+			if (!burstFired && activeUploads >= 9) {
+				burstFired = true;
+			}
+			if (burstFired && burstRemaining > 0) {
+				burstRemaining--;
+				activeUploads--;
+				return { status: 429, headers: { 'Retry-After': '1' }, text: 'Too Many Requests' };
+			}
+			if (burstFired && burstRemaining === 0) {
+				burstDoneCount++;
+				if (burstDoneCount >= 5 && burstDoneCount <= 10) {
+					postBurstMinActive = Math.min(postBurstMinActive, activeUploads);
+					postBurstObserved = true;
+				}
+			}
+			queueMicrotask(() => { activeUploads--; });
+		}
+		if (method === 'PUT' && pathname.startsWith('/upload/session/')) {
+			activeSmallAtLarge += activeUploads;
+			peakDuringLarge = Math.max(peakDuringLarge, activeUploads + 1);
+		}
+		return undefined;
+	};
+
+	const stop = await fx.load();
+	await fx.select('sync-now');
+	await fx.select('Merge both sides');
+	const confirm = fx.select('Confirm merge');
+	await vi.advanceTimersByTimeAsync(2000);
+	await confirm;
+
+	expect(peakDesktop).toBeGreaterThan(4);
+	expect(peakDesktop).toBeLessThanOrEqual(16);
+	expect(burstFired).toBe(true);
+	expect(postBurstObserved).toBe(true);
+	expect(postBurstMinActive).toBeLessThanOrEqual(Math.max(2, Math.floor(peakBeforeBurst / 2)));
+	expect(activeSmallAtLarge).toBe(0);
+	expect(peakDuringLarge).toBe(1);
+	// All 319 small files + 1 big.bin uploaded with zero lost items and never via batch
+	expect(fx.writes.size).toBe(320);
+	expect(fx.writes.get('big.bin')).toBe(`<binary:${bigPayload.byteLength}>`);
+	expect(fx.requests.filter(r => r === '/batch/drive/v3')).toEqual([]);
+	stop();
+
+	// 2. Mobile: bounded to <= 8
+	const mobFiles: Record<string, string> = {};
+	for (let i = 0; i < 40; i++) mobFiles[`m-${i}.md`] = `mobile-note-${i}`;
+	const mob = host(mobFiles);
+	mob.platform.isDesktopApp = false;
+	mob.settings.syncOnStartup = false;
+	mob.drive.allowUpload = true;
+	mob.drive.empty = true;
+	let mobActive = 0;
+	let mobPeak = 0;
+	mob.drive.onRequest = async ({ method, pathname }) => {
+		if (method === 'POST' && pathname === '/upload/drive/v3/files') {
+			mobActive++;
+			mobPeak = Math.max(mobPeak, mobActive);
+			await Promise.resolve();
+			queueMicrotask(() => { mobActive--; });
+		}
+		return undefined;
+	};
+	const stopMob = await mob.load();
+	await mob.select('sync-now');
+	await mob.select('Merge both sides');
+	await mob.select('Confirm merge');
+	expect(mobPeak).toBeGreaterThanOrEqual(4);
+	expect(mobPeak).toBeLessThanOrEqual(8);
+	expect(mob.writes.size).toBe(40);
+	stopMob();
+});
+
+it('batches 30 folder creates and 20 moves into single /batch/drive/v3 calls and retries only 429 in mixed partial batches (#43)', async () => {
+	// 1. Create 30 top-level folders in 1 POST /batch/drive/v3 request
+	const folderFx = host();
+	folderFx.settings.syncOnStartup = false;
+	folderFx.drive.empty = true;
+	for (let i = 0; i < 30; i++) {
+		folderFx.folders.add(`dir-${String(i).padStart(2, '0')}`);
+	}
+	const stopFolder = await folderFx.load();
+	await folderFx.select('sync-now');
+	await folderFx.select('Merge both sides');
+	folderFx.requests.length = 0;
+	folderFx.drive.batchRequests.length = 0;
+	await folderFx.select('Confirm merge');
+
+	expect(folderFx.requests.filter(r => r === '/batch/drive/v3')).toHaveLength(1);
+	expect(folderFx.drive.batchRequests).toHaveLength(1);
+	expect(folderFx.drive.batchRequests[0]?.count).toBe(30);
+	expect(folderFx.drive.created).toHaveLength(30);
+	stopFolder();
+
+	// 2. Move 20 files in 1 PATCH batch request (and 1 GET unchanged batch)
+	const moveFx = host();
+	moveFx.settings.syncOnStartup = false;
+	for (let i = 0; i < 20; i++) {
+		const content = `move-unique-${i}`;
+		const name = `old-${i}.md`;
+		await moveFx.adapter.write(name, content);
+		moveFx.tree.items.push({
+			...note,
+			id: `mv-${i}`,
+			name,
+			parents: ['folder'],
+			size: String(content.length),
+			md5Checksum: createHash('md5').update(content).digest('hex'),
+		});
+	}
+	const stopMove = await moveFx.load();
+	await moveFx.select('sync-now');
+	await moveFx.select('Merge both sides');
+	await moveFx.select('Confirm merge');
+	for (let i = 0; i < 20; i++) {
+		await moveFx.adapter.rename(`old-${i}.md`, `new-${i}.md`);
+	}
+	moveFx.requests.length = 0;
+	moveFx.drive.batchRequests.length = 0;
+	await moveFx.select('sync-now');
+
+	const patchBatches = moveFx.drive.batchRequests.filter(b => b.methods.every(m => m === 'PATCH'));
+	expect(patchBatches).toHaveLength(1);
+	expect(patchBatches[0]?.count).toBe(20);
+	expect(moveFx.tree.items.filter(item => item.name.startsWith('new-'))).toHaveLength(20);
+	stopMove();
+
+	// 3. Partial batch failure (200 + 429 + 404): retries ONLY 429 without duplicating 200 and reports 404
+	const partialFx = await removedFiles(3, false, 0);
+	let sawTrashBatch = false;
+	partialFx.drive.onBatchPart = ({ method, contentId }) => {
+		if (method !== 'PATCH') return undefined;
+		if (!sawTrashBatch) {
+			if (contentId === 'item-1') {
+				return { status: 429, headers: { 'Retry-After': '1' }, body: { error: { code: 429, message: 'Rate limit' } } };
+			}
+			if (contentId === 'item-2') {
+				return { status: 404, body: { error: { code: 404, message: 'Not found' } } };
+			}
+		}
+		return undefined;
+	};
+	const origOnBatch = partialFx.drive.onBatchPart;
+	partialFx.drive.onBatchPart = (part) => {
+		const res = origOnBatch(part);
+		if (part.method === 'PATCH' && part.contentId === 'item-2') sawTrashBatch = true;
+		return res;
+	};
+
+	partialFx.drive.batchRequests.length = 0;
+	const syncPromise = partialFx.select('sync-now');
+	await vi.advanceTimersByTimeAsync(2000);
+	await syncPromise;
+
+	const trashBatches = partialFx.drive.batchRequests.filter(b => b.methods.every(m => m === 'PATCH'));
+	expect(trashBatches).toHaveLength(2);
+	expect(trashBatches[0]?.contentIds).toEqual(['item-0', 'item-1', 'item-2']);
+	expect(trashBatches[1]?.contentIds).toEqual(['item-1']);
+	// item-0 trashed once, item-1 trashed on retry, item-2 permanently failed (404)
+	expect(partialFx.tree.trash).toEqual(['id0', 'id1']);
+	expect(partialFx.messages.at(-1)).toMatch(/1 failed/);
+	partialFx.stop();
+});
+
+it('short-circuits idle polls in O(1) on 337 notes and resumes full planning on local edits, remote changes, or retry after error', async () => {
+	const fx = await trackedNotes(337);
+	fx.drive.allowUpload = true;
+	fx.settings.autoSync = false;
+	// First poll advances cursor initial -> next in O(1)
+	await vi.advanceTimersByTimeAsync(180000);
+
+	// Steady-state idle poll: 0 vault scans, 0 body reads, 0 state reads, 0 state writes, 1 Drive changes request
+	fx.requests.length = 0;
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	fx.vault.getAllLoadedFiles.mockClear();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect({
+		vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+		bodyReads: fx.bodyReads.length,
+		stateReads: fx.stateIO.reads,
+		stateWrites: fx.stateIO.writes,
+		requests: [...fx.requests],
+	}).toEqual({
+		vaultScans: 0,
+		bodyReads: 0,
+		stateReads: 0,
+		stateWrites: 0,
+		requests: ['/drive/v3/changes'],
+	});
+
+	// Local edit breaks out of O(1) short-circuit on next poll
+	await fx.adapter.write('0.md', 'poll-edit');
+	fx.listeners.get('modify')!({ path: '0.md' });
+	fx.vault.getAllLoadedFiles.mockClear();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(fx.vault.getAllLoadedFiles.mock.calls.length).toBe(1);
+	expect(fx.writes.get('0.md')).toBe('poll-edit');
+
+	// Remote change that fails to download must NOT allow next poll to short-circuit until retried cleanly
+	const remoteFile = {
+		...note,
+		id: 'remote-retry',
+		name: 'remote-retry.md',
+		parents: ['folder'],
+		md5Checksum: createHash('md5').update('remote-body').digest('hex'),
+		size: '11',
+	};
+	fx.tree.items.push(remoteFile);
+	fx.tree.media.set('remote-retry.md', 'remote-body');
+	fx.tree.changes.push({ fileId: remoteFile.id, file: remoteFile });
+	fx.tree.interrupt = remoteFile.id;
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(await fx.adapter.exists('remote-retry.md')).toBe(false);
+
+	// Clear interrupt; next poll MUST scan and retry downloading remote-retry.md even though remoteNodes already contains it
+	fx.tree.interrupt = '';
+	fx.vault.getAllLoadedFiles.mockClear();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect(fx.vault.getAllLoadedFiles.mock.calls.length).toBe(1);
+	expect(await fx.adapter.read('remote-retry.md')).toBe('remote-body');
+
+	// Once clean again, subsequent idle poll returns to O(1) short-circuit
+	fx.tree.changes.length = 0;
+	fx.requests.length = 0;
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	fx.vault.getAllLoadedFiles.mockClear();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect({
+		vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+		bodyReads: fx.bodyReads.length,
+		stateReads: fx.stateIO.reads,
+		stateWrites: fx.stateIO.writes,
+		requests: [...fx.requests],
+	}).toEqual({
+		vaultScans: 0,
+		bodyReads: 0,
+		stateReads: 0,
+		stateWrites: 0,
+		requests: ['/drive/v3/changes'],
+	});
+	fx.stop();
+});
+
+it('suppresses plugin self-write events without reconcile body reads while preserving immediate user edits including same-stat edits', async () => {
+	const fx = await trackedNotes(3);
+	fx.drive.allowUpload = true;
+	fx.settings.pollIntervalMin = 0;
+
+	// Wire realistic Obsidian vault event emissions on plugin-initiated local writes
+	const origCreateBinary = fx.vault.createBinary.getMockImplementation()!;
+	fx.vault.createBinary.mockImplementation(async (p, data, opts) => {
+		const created = await origCreateBinary(p, data, opts);
+		fx.listeners.get('create')!(created);
+		return created;
+	});
+	const origModifyBinary = fx.vault.modifyBinary.getMockImplementation()!;
+	fx.vault.modifyBinary.mockImplementation(async (file, data, opts) => {
+		await origModifyBinary(file, data, opts);
+		fx.listeners.get('modify')!(fx.vault.getFileByPath(file.path)!);
+	});
+	const origCreateFolder = fx.vault.createFolder.getMockImplementation()!;
+	fx.vault.createFolder.mockImplementation(async p => {
+		const folder = await origCreateFolder(p);
+		fx.listeners.get('create')!(folder);
+		return folder;
+	});
+	const origTrash = fx.fileManager.trashFile.getMockImplementation()!;
+	fx.fileManager.trashFile.mockImplementation(async file => {
+		await origTrash(file);
+		fx.listeners.get('delete')!(file);
+	});
+	const origRename = fx.fileManager.renameFile.getMockImplementation()!;
+	fx.fileManager.renameFile.mockImplementation(async (file, to) => {
+		const old = file.path;
+		await origRename(file, to);
+		const moved = fx.vault.getAbstractFileByPath(to);
+		if (moved) fx.listeners.get('rename')!(moved, old);
+	});
+
+	// 1. Remote creates Sub/added.md, modifies 0.md, moves 1.md -> Moved/1.md, and trashes 2.md
+	const subDir = { id: 'subDir', name: 'Sub', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: '2026-02-01T00:00:00Z' };
+	const movedDir = { id: 'movedDir', name: 'Moved', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: '2026-02-01T00:00:00Z' };
+	const added = {
+		...note, id: 'added', name: 'added.md', parents: ['subDir'],
+		modifiedTime: '2026-02-01T00:00:00Z',
+		md5Checksum: createHash('md5').update('from-drive').digest('hex'),
+		size: '10', version: '1',
+	};
+	const updated0 = {
+		...fx.tree.items[0]!,
+		modifiedTime: '2026-02-01T00:00:00Z',
+		md5Checksum: createHash('md5').update('remote-new').digest('hex'),
+		size: '10', version: '2',
+	};
+	const moved1 = { ...fx.tree.items[1]!, parents: ['movedDir'], version: '2' };
+	const trashed2 = { ...fx.tree.items[2]!, trashed: true, version: '2' };
+	fx.tree.items[0] = updated0;
+	fx.tree.items[1] = moved1;
+	fx.tree.items[2] = trashed2;
+	fx.tree.items.push(subDir, movedDir, added);
+	fx.tree.media.set('added.md', 'from-drive');
+	fx.tree.media.set('0.md', 'remote-new');
+	fx.tree.changes.push(
+		{ fileId: subDir.id, file: subDir },
+		{ fileId: movedDir.id, file: movedDir },
+		{ fileId: added.id, file: added },
+		{ fileId: updated0.id, file: updated0 },
+		{ fileId: moved1.id, file: moved1 },
+		{ fileId: trashed2.id, file: trashed2 },
+	);
+
+	fx.bodyReads.length = 0;
+	await fx.select('sync-now');
+	fx.tree.changes.length = 0;
+
+	expect(await fx.adapter.read('Sub/added.md')).toBe('from-drive');
+	expect(await fx.adapter.read('0.md')).toBe('remote-new');
+	expect(await fx.adapter.exists('Moved/1.md')).toBe(true);
+	expect(await fx.adapter.exists('2.md')).toBe(false);
+
+	// Self-write suppression: 0 reconcile reads on newly created Sub/added.md, and only the 1 pre-write verify read on 0.md (not 2!)
+	expect(fx.bodyReads.filter(r => r.path === 'Sub/added.md')).toHaveLength(0);
+	expect(fx.bodyReads.filter(r => r.path === '0.md')).toHaveLength(1);
+	expect(fx.bodyReads.filter(r => r.path === 'Moved/1.md')).toHaveLength(0);
+
+	// No spurious auto-sync triggered by self-write events
+	const cursorsAfterDownload = fx.cursors.length;
+	await vi.advanceTimersByTimeAsync(20000);
+	expect(fx.cursors).toHaveLength(cursorsAfterDownload);
+
+	// 2. User immediately performs a SAME-STAT edit on Sub/added.md (same mtime, same 10-byte length!)
+	const addedStat = (await fx.adapter.stat('Sub/added.md'))!;
+	await fx.adapter.writeBinary('Sub/added.md', new TextEncoder().encode('user-edit!').buffer, { mtime: addedStat.mtime });
+	fx.listeners.get('modify')!({ path: 'Sub/added.md' });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fx.writes.get('added.md')).toBe('user-edit!');
+
+	// 3. User immediately edits 0.md with a different size/mtime right after a plugin write -> detected and uploaded
+	await fx.adapter.write('0.md', 'user-longer-edit');
+	fx.listeners.get('modify')!({ path: '0.md' });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fx.writes.get('0.md')).toBe('user-longer-edit');
+	fx.stop();
+});
+
+it('renames a 183-note 10-subfolder directory with 0 body reads, 0 subtree listings and 1 Drive rename while keeping folder-trash subtree checks', async () => {
+	const fx = host();
+	fx.settings.syncOnStartup = false;
+	fx.drive.allowUpload = true;
+	fx.folders.add('Box');
+	fx.tree.items.push({ id: 'box', name: 'Box', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime });
+	const subfolders: string[] = [];
+	for (let s = 0; s < 9; s++) {
+		const sub = 'sub' + s;
+		subfolders.push(sub);
+		fx.folders.add('Box/' + sub);
+		fx.tree.items.push({ id: 'dir-' + s, name: sub, parents: ['box'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime });
+	}
+	const notePaths: string[] = [];
+	for (let i = 0; i < 183; i++) {
+		const sub = subfolders[i % 9]!;
+		const name = i + '.md';
+		const path = `Box/${sub}/${name}`;
+		notePaths.push(path);
+		const content = 'note-' + i;
+		await fx.adapter.write(path, content);
+		fx.tree.items.push({
+			...note, name, id: 'r' + i, parents: ['dir-' + (i % 9)], size: String(content.length),
+			md5Checksum: createHash('md5').update(content).digest('hex'),
+		});
+	}
+	const stop = await fx.load();
+	await fx.select('sync-now');
+	await fx.select('Merge both sides');
+	await fx.select('Confirm merge');
+
+	// Rename Box -> RenamedBox locally and emit realistic Obsidian folder + child rename events
+	await fx.fileManager.renameFile(fx.vault.getFolderByPath('Box')!, 'RenamedBox');
+	fx.listeners.get('rename')!({ path: 'RenamedBox', children: [] }, 'Box');
+	for (const sub of subfolders) {
+		fx.listeners.get('rename')!({ path: 'RenamedBox/' + sub, children: [] }, 'Box/' + sub);
+	}
+	for (const oldPath of notePaths) {
+		fx.listeners.get('rename')!({ path: 'RenamedBox' + oldPath.slice(3) }, oldPath);
+	}
+
+	fx.bodyReads.length = 0;
+	fx.requests.length = 0;
+	fx.driveIO.length = 0;
+	fx.stateIO.reset();
+	await vi.advanceTimersByTimeAsync(12000);
+
+	expect(fx.bodyReads).toEqual([]);
+	expect(fx.requests.filter(r => r === '/drive/v3/files')).toEqual([]);
+	expect(fx.requests.filter(r => r === '/drive/v3/files/box')).toEqual(['/drive/v3/files/box']);
+	expect(fx.tree.items.find(i => i.id === 'box')?.name).toBe('RenamedBox');
+	expect(fx.tree.trash).toEqual([]);
+
+	// Subsequent idle poll confirms all 183 notes are tracked cleanly at their new paths in O(1)
+	await vi.advanceTimersByTimeAsync(180000); // cursor initial -> next
+	fx.bodyReads.length = 0;
+	fx.requests.length = 0;
+	fx.stateIO.reset();
+	fx.vault.getAllLoadedFiles.mockClear();
+	await vi.advanceTimersByTimeAsync(180000);
+	expect({
+		vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+		bodyReads: fx.bodyReads.length,
+		stateReads: fx.stateIO.reads,
+		stateWrites: fx.stateIO.writes,
+		requests: [...fx.requests],
+	}).toEqual({
+		vaultScans: 0,
+		bodyReads: 0,
+		stateReads: 0,
+		stateWrites: 0,
+		requests: ['/drive/v3/changes'],
+	});
+
+	// Destructive folder deletion STILL verifies the full Drive subtree and blocks if another device added an unlisted child
+	for (const oldPath of notePaths) await fx.adapter.remove('RenamedBox' + oldPath.slice(3));
+	for (const sub of subfolders) fx.folders.delete('RenamedBox/' + sub);
+	fx.folders.delete('RenamedBox');
+	await fx.select('sync-now');
+	expect(fx.messages.join(' ')).toMatch(/Trash on Drive · 183 files, 10 folders/);
+	fx.tree.items.push({ ...note, id: 'late-child', name: 'late.md', parents: ['dir-0'] });
+	fx.requests.length = 0;
+	await fx.select('Sync now');
+	expect(fx.requests.filter(r => r === '/drive/v3/files').length).toBeGreaterThan(0);
+	expect(fx.tree.trash).toEqual([]);
+	expect(fx.messages.at(-1)).toMatch(/1 failed/);
+	stop();
+});
+
+it('confirms unchanged preview and single-edit preview on 337 notes without re-reading unchanged files or re-parsing state from disk', async () => {
+	const fx = await trackedNotes(337);
+	fx.drive.allowUpload = true;
+	fx.settings.autoSync = false;
+	fx.settings.pollIntervalMin = 0;
+
+	// Advance cursor once so steady-state cursor is 'next'
+	await fx.select('sync-now');
+
+	// 1. Unchanged preview -> confirm: 0 body reads, 0 state reads, 0 state writes
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	await fx.select('preview-sync');
+	expect(fx.bodyReads).toEqual([]);
+	expect(fx.stateIO.reads).toBe(0);
+
+	await vi.advanceTimersByTimeAsync(3000);
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	await fx.select('Sync now');
+	expect(fx.bodyReads).toEqual([]);
+	expect(fx.stateIO.reads).toBe(0);
+	expect(fx.stateIO.writes).toBe(0);
+
+	// 2. Single edited note preview -> confirm (336 unchanged notes untouched, 0 state disk reads)
+	await fx.adapter.write('0.md', 'preview-edited');
+	fx.listeners.get('modify')!({ path: '0.md' });
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	await fx.select('preview-sync');
+	expect(fx.bodyReads.map(r => r.path)).toEqual(['0.md']);
+	expect(fx.stateIO.reads).toBe(0);
+
+	await vi.advanceTimersByTimeAsync(3000);
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	await fx.select('Sync now');
+	expect(fx.bodyReads.every(r => r.path === '0.md')).toBe(true);
+	expect(fx.stateIO.reads).toBe(0);
+	expect(fx.writes.get('0.md')).toBe('preview-edited');
+	fx.stop();
+});
+
+it('handles optimistic PATCH fast path, benign async version drift, concurrent revision rescue, and unrecoverable failures (#42)', async () => {
+	// 1. Optimistic PATCH fast path (1-file edit = 2 Drive requests, 3-file batch edit = 4 Drive requests)
+	const fast = host();
+	fast.settings.syncOnStartup = false;
+	fast.drive.allowUpload = true;
+	for (let i = 0; i < 3; i++) {
+		await fast.adapter.write(`${i}.md`, 'abc');
+		fast.tree.items.push({ ...note, id: `f${i}`, name: `${i}.md`, version: '1', headRevisionId: `rev-f${i}-1` });
+	}
+	fast.drive.onPatch = (id, base, _content, uploaded) => ({
+		...uploaded,
+		version: String(Number(base.version ?? '1') + 1),
+		headRevisionId: `rev-${id}-2`,
+	});
+	const stopFast = await fast.load();
+	await fast.select('sync-now');
+	await fast.select('Merge both sides');
+	await fast.select('Confirm merge');
+
+	// Single existing-note edit: <= 2 Drive requests (/changes + PATCH)
+	fast.requests.length = 0;
+	fast.driveIO.length = 0;
+	await fast.adapter.write('0.md', 'one-edit');
+	fast.listeners.get('modify')!({ path: '0.md' });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fast.writes.get('0.md')).toBe('one-edit');
+	expect(fast.driveIO.length).toBe(2);
+	expect(fast.requests).toEqual(['/drive/v3/changes', '/upload/drive/v3/files/f0']);
+
+	// 3-file batch edit: 4 Drive requests (/changes + 3x PATCH), 0 pre-PATCH GETs, 0 requireRoot
+	fast.requests.length = 0;
+	fast.driveIO.length = 0;
+	for (let i = 0; i < 3; i++) {
+		await fast.adapter.write(`${i}.md`, `batch-${i}`);
+		fast.listeners.get('modify')!({ path: `${i}.md` });
+	}
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fast.driveIO.length).toBe(4);
+	expect(fast.requests[0]).toBe('/drive/v3/changes');
+	expect(fast.requests.slice(1).sort()).toEqual([
+		'/upload/drive/v3/files/f0',
+		'/upload/drive/v3/files/f1',
+		'/upload/drive/v3/files/f2',
+	]);
+	stopFast();
+
+	// 2. Quirk A + Quirk B: async Drive version jump (+2) with NO concurrent edit and backdated local mtime -> 0 false conflicts
+	const drift = host();
+	drift.settings.syncOnStartup = false;
+	drift.drive.allowUpload = true;
+	await drift.adapter.write('note.md', 'abc');
+	drift.tree.items.push({ ...note, id: 'n1', name: 'note.md', version: '1', headRevisionId: 'rev-1' });
+	const driftLocalHash = createHash('md5').update('local-v2').digest('hex');
+	drift.drive.onPatch = (_id, _base, _content, uploaded) => ({
+		...uploaded,
+		version: '3',
+		headRevisionId: 'rev-2',
+		modifiedTime: '2025-12-31T23:55:00Z',
+	});
+	drift.drive.revisions.set('n1', {
+		pages: [
+			{
+				revisions: [
+					{ id: 'rev-2', modifiedTime: '2025-12-31T23:55:00Z', md5Checksum: driftLocalHash, size: '8' },
+					{ id: 'rev-1', modifiedTime: note.modifiedTime, md5Checksum: note.md5Checksum, size: '3' },
+				],
+			},
+		],
+		media: new Map(),
+	});
+	const stopDrift = await drift.load();
+	await drift.select('sync-now');
+	await drift.select('Merge both sides');
+	await drift.select('Confirm merge');
+	drift.requests.length = 0;
+	await drift.adapter.write('note.md', 'local-v2');
+	await drift.select('sync-now');
+	expect(drift.requests).toEqual([
+		'/drive/v3/changes',
+		'/upload/drive/v3/files/n1',
+		'/drive/v3/files/n1/revisions',
+	]);
+	expect(drift.vault.getAllLoadedFiles().filter(f => 'stat' in f && !f.path.startsWith('.obsidian/')).map(f => f.path)).toEqual(['note.md']);
+	expect(drift.messages.at(-1)).toBe('Sync complete · 1 file uploaded');
+	stopDrift();
+
+	// 3. Real concurrent edit on version jump (+2) with Quirk B backdated order -> rescues exact concurrent revision locally & on Drive
+	const race = host();
+	race.settings.syncOnStartup = false;
+	race.drive.allowUpload = true;
+	await race.adapter.write('note.md', 'abc');
+	race.tree.items.push({ ...note, id: 'n1', name: 'note.md', version: '1', headRevisionId: 'rev-1' });
+	const raceLocalHash = createHash('md5').update('local-race').digest('hex');
+	const concurrentBody = 'concurrent-device-b';
+	const concurrentHash = createHash('md5').update(concurrentBody).digest('hex');
+	race.drive.onPatch = (_id, _base, _content, uploaded) => ({
+		...uploaded,
+		version: '3',
+		headRevisionId: 'rev-3',
+		modifiedTime: '2025-12-31T23:55:00Z',
+	});
+	race.drive.revisions.set('n1', {
+		pages: [
+			{
+				revisions: [
+					{ id: 'rev-3', modifiedTime: '2025-12-31T23:55:00Z', md5Checksum: raceLocalHash, size: '10' },
+					{ id: 'rev-1', modifiedTime: note.modifiedTime, md5Checksum: note.md5Checksum, size: '3' },
+					{ id: 'rev-2', modifiedTime: '2026-01-01T00:05:00Z', md5Checksum: concurrentHash, size: String(concurrentBody.length) },
+				],
+			},
+		],
+		media: new Map([['rev-2', concurrentBody]]),
+	});
+	const stopRace = await race.load();
+	await race.select('sync-now');
+	await race.select('Merge both sides');
+	await race.select('Confirm merge');
+	await race.adapter.write('note.md', 'local-race');
+	await race.select('sync-now');
+	const vaultFiles = race.vault.getAllLoadedFiles().filter(f => 'stat' in f && !f.path.startsWith('.obsidian/')).map(f => f.path);
+	const conflictCopy = vaultFiles.find(f => f !== 'note.md');
+	expect(conflictCopy).toMatch(/^note \(conflict .+\)\.md$/);
+	expect(await race.adapter.read('note.md')).toBe('local-race');
+	expect(await race.adapter.read(conflictCopy!)).toBe(concurrentBody);
+	expect(race.writes.get(conflictCopy!)).toBe(concurrentBody);
+	expect(race.messages.at(-1)).toContain('Saved 1 conflict copy');
+	stopRace();
+
+	// 4. Unrecoverable version-jump failure during automatic sync (EN + ZH) -> halts cursor, shows warning Notice, logs & saves failure summary
+	for (const lang of ['en', 'zh'] as const) {
+		const fail = host();
+		fail.getLanguage.mockReturnValue(lang);
+		fail.settings.syncOnStartup = false;
+		fail.drive.allowUpload = true;
+		await fail.adapter.write('note.md', 'abc');
+		fail.tree.items.push({ ...note, id: 'n1', name: 'note.md', version: '1', headRevisionId: 'rev-1' });
+		const failLocalHash = createHash('md5').update('local-fail').digest('hex');
+		fail.drive.onPatch = (_id, _base, _content, uploaded) => ({
+			...uploaded,
+			version: '3',
+			headRevisionId: 'rev-3',
+		});
+		fail.drive.revisions.set('n1', {
+			pages: [
+				{
+					revisions: [
+						{ id: 'rev-1', modifiedTime: note.modifiedTime, md5Checksum: note.md5Checksum, size: '3' },
+						{ id: 'rev-2', modifiedTime: '2026-01-01T00:05:00Z', md5Checksum: concurrentHash, size: String(concurrentBody.length) },
+						{ id: 'rev-3', modifiedTime: '2026-01-01T00:06:00Z', md5Checksum: failLocalHash, size: '10' },
+					],
+				},
+			],
+			media: new Map(),
+			failDownload: new Set(['rev-2']),
+		});
+		const stopFail = await fail.load();
+		await fail.select('sync-now');
+		await fail.select(lang === 'zh' ? '双向合并' : 'Merge both sides');
+		await fail.select(lang === 'zh' ? '确认合并' : 'Confirm merge');
+
+		fail.cursors.length = 0;
+		fail.messages.length = 0;
+		await fail.adapter.write('note.md', 'local-fail');
+		fail.listeners.get('modify')!({ path: 'note.md' });
+		await vi.advanceTimersByTimeAsync(12000);
+
+		// Cursor MUST NOT advance past 'initial'
+		expect(fail.cursors).toEqual(['initial']);
+		// Visible warning Notice emitted even on automatic sync
+		expect(fail.messages.join(' ')).toMatch(
+			lang === 'zh' ? /无法抢救 note\.md 的云端并发编辑.*版本历史/ : /Concurrent Drive edit could not be rescued for note\.md.*version history/,
+		);
+		// Sync log modal records the revisionRescue error with path
+		fail.messages.length = 0;
+		await fail.select('open-sync-log');
+		expect(fail.messages.join(' ')).toMatch(
+			lang === 'zh' ? /失败 · 抢救云端并发版本 · note\.md/ : /Failed · Rescue concurrent Drive revision · note\.md/,
+		);
+		await fail.select(lang === 'zh' ? '关闭' : 'Close');
+		// Next poll re-reads from the unadvanced 'initial' cursor
+		await vi.advanceTimersByTimeAsync(180000);
+		expect(fail.cursors).toEqual(['initial', 'initial']);
+		stopFail();
+	}
+});
+
+it('runs adaptive polling with O(1) idle backoff, hidden suspension, online/focus wake cooldown, and fixed-interval toggle (#44)', async () => {
+	const fx = await trackedNotes(20);
+	fx.stop();
+	delete (fx.settings as { adaptivePolling?: boolean }).adaptivePolling;
+	Object.assign(fx.settings, { pollIntervalMin: 5, syncOnStartup: false, syncOnFocus: false, autoSync: false });
+	const stop = await fx.load();
+
+	// Legacy data.json without adaptivePolling defaults to adaptive mode in EN and ZH overview
+	expect(await fx.overview()).toContain('adaptively every 25s–5 min');
+	fx.getLanguage.mockReturnValue('zh');
+	expect(await fx.overview()).toContain('自适应轮询（25 秒–5 分钟）');
+	fx.getLanguage.mockReturnValue('en');
+
+	// First adaptive poll at 25s warms auth/account cache and advances cursor initial -> next
+	fx.requests.length = 0;
+	await vi.advanceTimersByTimeAsync(24999);
+	expect(fx.requests).toEqual([]);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(fx.requests).toContain('/drive/v3/changes');
+
+	// Backoff cadence: 50s -> 100s -> 200s -> capped at 300s (all O(1) zero-scan, zero-write idle polls)
+	for (const waitMs of [50_000, 100_000, 200_000, 300_000]) {
+		fx.requests.length = 0;
+		fx.bodyReads.length = 0;
+		fx.stateIO.reset();
+		fx.vault.getAllLoadedFiles.mockClear();
+		await vi.advanceTimersByTimeAsync(waitMs - 1);
+		expect(fx.requests).toEqual([]);
+		await vi.advanceTimersByTimeAsync(1);
+		expect({
+			vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+			bodyReads: fx.bodyReads.length,
+			stateReads: fx.stateIO.reads,
+			stateWrites: fx.stateIO.writes,
+			requests: [...fx.requests],
+		}).toEqual({
+			vaultScans: 0,
+			bodyReads: 0,
+			stateReads: 0,
+			stateWrites: 0,
+			requests: ['/drive/v3/changes'],
+		});
+	}
+
+	// Non-empty remote sync resets backoff immediately back to 25s
+	const remoteNote = {
+		...note,
+		id: 'remote-adaptive',
+		name: 'remote-adaptive.md',
+		parents: ['folder'],
+		md5Checksum: createHash('md5').update('from-other-device').digest('hex'),
+		size: '17',
+	};
+	fx.tree.items.push(remoteNote);
+	fx.tree.media.set('remote-adaptive.md', 'from-other-device');
+	fx.tree.changes.push({ fileId: remoteNote.id, file: remoteNote });
+	await vi.advanceTimersByTimeAsync(300_000);
+	expect(await fx.adapter.read('remote-adaptive.md')).toBe('from-other-device');
+	fx.tree.changes.length = 0;
+	fx.requests.length = 0;
+	await vi.advanceTimersByTimeAsync(24999);
+	expect(fx.requests).toEqual([]);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(fx.requests).toEqual(['/drive/v3/changes']);
+
+	// Hide document: polling suspends cleanly with zero active timers
+	fx.document.visibilityState = 'hidden';
+	fx.listeners.get('visibilitychange')!();
+	expect(vi.getTimerCount()).toBe(0);
+	fx.requests.length = 0;
+	await vi.advanceTimersByTimeAsync(600_000);
+	expect(fx.requests).toEqual([]);
+
+	// Return visible: triggers immediate wake sync; rapid focus + online within cooldown do not storm
+	fx.document.visibilityState = 'visible';
+	fx.listeners.get('visibilitychange')!();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(fx.requests).toEqual(['/drive/v3/changes']);
+	fx.requests.length = 0;
+	fx.listeners.get('focus')!();
+	fx.listeners.get('online')!();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(fx.requests).toEqual([]);
+
+	// After cooldown elapses, online triggers immediate O(1) lightweight sync and resets backoff to 25s
+	await vi.advanceTimersByTimeAsync(35_000);
+	fx.requests.length = 0;
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	fx.vault.getAllLoadedFiles.mockClear();
+	fx.listeners.get('online')!();
+	await vi.advanceTimersByTimeAsync(0);
+	expect({
+		vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+		bodyReads: fx.bodyReads.length,
+		stateReads: fx.stateIO.reads,
+		stateWrites: fx.stateIO.writes,
+		requests: [...fx.requests],
+	}).toEqual({
+		vaultScans: 0,
+		bodyReads: 0,
+		stateReads: 0,
+		stateWrites: 0,
+		requests: ['/drive/v3/changes'],
+	});
+
+	// Switching Adaptive polling off restores fixed 5-minute interval and fixed overview label
+	await fx.setting('Automatic sync', 'Automatic triggers');
+	await fx.setting('Adaptive polling', 'Toggle');
+	await fx.setting('Automatic triggers', 'Back to overview');
+	expect(await fx.overview()).toContain('every 5 minutes');
+	fx.requests.length = 0;
+	await vi.advanceTimersByTimeAsync(299_999);
+	expect(fx.requests).toEqual([]);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(fx.requests).toEqual(['/drive/v3/changes']);
+	stop();
+});
+
+it('supports 3-second edit delay and flushes pending edits promptly on note switch or window blur without overlapping syncs (#44)', async () => {
+	const fx = upgrade(true);
+	fx.drive.allowUpload = true;
+	Object.assign(fx.settings, {
+		autoSync: true,
+		autoSyncDelaySec: 3,
+		pollIntervalMin: 0,
+		syncOnFocus: false,
+		syncOnStartup: false,
+	});
+	const stop = await fx.load();
+
+	// 3-second debounce fires at exactly 3000ms
+	await fx.adapter.write('note.md', 'three-sec');
+	fx.listeners.get('modify')!({ path: 'note.md' });
+	await vi.advanceTimersByTimeAsync(2999);
+	expect(fx.uploads).toEqual([]);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(fx.uploads).toEqual(['three-sec']);
+
+	// No pending edits: note switch and blur do nothing
+	fx.requests.length = 0;
+	fx.listeners.get('active-leaf-change')!();
+	fx.listeners.get('blur')!();
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(fx.requests).toEqual([]);
+
+	// With longer 15s delay, note switch + blur flush promptly and cancel the 15s timer (no duplicate sync)
+	fx.settings.autoSyncDelaySec = 15;
+	await fx.adapter.write('note.md', 'flushed-on-blur');
+	fx.listeners.get('modify')!({ path: 'note.md' });
+	await vi.advanceTimersByTimeAsync(400);
+	expect(fx.uploads).toEqual(['three-sec']);
+	fx.listeners.get('active-leaf-change')!();
+	fx.listeners.get('blur')!();
+	await vi.advanceTimersByTimeAsync(400);
+	expect(fx.uploads).toEqual(['three-sec', 'flushed-on-blur']);
+	const afterFlushRequests = fx.requests.length;
+	await vi.advanceTimersByTimeAsync(20_000);
+	expect(fx.uploads).toEqual(['three-sec', 'flushed-on-blur']);
+	expect(fx.requests).toHaveLength(afterFlushRequests);
+
+	// Automatic pause blocks edit flush, focus, and online wake
+	await fx.setting('Automatic sync', 'Pause automatic sync');
+	await fx.select('Pause for 15 minutes');
+	fx.requests.length = 0;
+	await fx.adapter.write('note.md', 'paused-edit');
+	fx.listeners.get('modify')!({ path: 'note.md' });
+	fx.listeners.get('active-leaf-change')!();
+	fx.listeners.get('blur')!();
+	fx.listeners.get('focus')!();
+	fx.listeners.get('online')!();
+	await vi.advanceTimersByTimeAsync(60_000);
+	expect(fx.requests).toEqual([]);
+	stop();
+});
+
+it('syncs a depth-3 note via incremental changes in 2 requests, isolated from unrelated duplicates, unreadable files, and pending remote changes', async () => {
+	const fx = host();
+	fx.settings.syncOnStartup = false;
+	fx.drive.allowUpload = true;
+	fx.folders.add('a');
+	fx.folders.add('a/b');
+	fx.folders.add('a/b/c');
+	await fx.adapter.write('a/b/c/note.md', 'abc');
+	await fx.adapter.write('other.md', 'old');
+	await fx.adapter.write('bad.bin', 'bin');
+	fx.tree.items.push(
+		{ id: 'dirA', name: 'a', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' },
+		{ id: 'dirB', name: 'b', parents: ['dirA'], mimeType: 'application/vnd.google-apps.folder' },
+		{ id: 'dirC', name: 'c', parents: ['dirB'], mimeType: 'application/vnd.google-apps.folder' },
+		{ ...note, id: 'deep', name: 'note.md', parents: ['dirC'], version: '1' },
+		{ ...note, id: 'other', name: 'other.md', parents: ['folder'], md5Checksum: createHash('md5').update('old').digest('hex'), size: '3', version: '1' },
+		{ ...note, id: 'bad', name: 'bad.bin', parents: ['folder'], mimeType: 'application/octet-stream', md5Checksum: createHash('md5').update('bin').digest('hex'), size: '3', version: '1' },
+	);
+	const stop = await fx.load();
+	await fx.select('sync-now');
+	await fx.select('Merge both sides');
+	await fx.select('Confirm merge');
+
+	// Introduce unrelated Drive duplicate names, an unrelated remote edit, and an unreadable local attachment
+	const otherUpdated = {
+		...note, id: 'other', name: 'other.md', parents: ['folder'],
+		md5Checksum: createHash('md5').update('remote-other').digest('hex'), size: '12', version: '2',
+	};
+	fx.tree.media.set('other.md', 'remote-other');
+	fx.tree.changes.push(
+		{ fileId: 'dup1', file: { ...note, id: 'dup1', name: 'dup.md', parents: ['folder'] } },
+		{ fileId: 'dup2', file: { ...note, id: 'dup2', name: 'dup.md', parents: ['folder'] } },
+		{ fileId: 'other', file: otherUpdated },
+	);
+	const readBinary = fx.vault.readBinary.getMockImplementation()!;
+	fx.vault.readBinary.mockImplementation(async file => {
+		if (file.path === 'bad.bin') throw new Error('unreadable');
+		return readBinary(file);
+	});
+	await fx.adapter.write('a/b/c/note.md', 'edited');
+
+	fx.requests.length = 0;
+	fx.cursors.length = 0;
+	fx.bodyReads.length = 0;
+	await fx.panel('a/b/c/note.md');
+	await fx.select('Sync this file with Drive');
+
+	// Completes in 2 Drive requests (1 listChanges + 1 PATCH), without scanning or reading bad.bin
+	expect(fx.writes.get('note.md')).toBe('edited');
+	expect(fx.requests).toEqual(['/drive/v3/changes', '/upload/drive/v3/files/deep']);
+	expect(fx.cursors).toEqual(['initial']);
+	expect(fx.bodyReads.every(r => r.path === 'a/b/c/note.md')).toBe(true);
+	// Unrelated remote edit was NOT applied yet and cursor was NOT advanced
+	expect(await fx.adapter.read('other.md')).toBe('old');
+
+	// Once duplicates and unreadable attachment are resolved, vault sync replays from the same cursor and downloads other.md
+	fx.tree.changes.splice(0, 2);
+	fx.vault.readBinary.mockImplementation(readBinary);
+	fx.cursors.length = 0;
+	await fx.select('sync-now');
+	expect(fx.cursors).toEqual(['initial']);
+	expect(await fx.adapter.read('other.md')).toBe('remote-other');
+	stop();
+});
+
+it('resolves two-way conflicts via server-side files.copy in <= 4 Drive requests with 0 copy upload bytes across vault, single-file, and Markdown auto-merge (#41)', async () => {
+	// 1. Large 32 KiB remote file conflict via vault sync: 4 Drive requests, 0 file bytes uploaded for copy
+	const bigRemote = 'R'.repeat(32 * 1024);
+	const bigFx = upgrade(true);
+	bigFx.drive.allowUpload = true;
+	const stopBig = await bigFx.load();
+	await bigFx.adapter.write('note.md', 'local-small');
+	bigFx.remote.md5Checksum = createHash('md5').update(bigRemote).digest('hex');
+	bigFx.remote.size = String(bigRemote.length);
+	bigFx.tree.items.push(bigFx.remote);
+	bigFx.tree.media.set('note.md', bigRemote);
+	bigFx.tree.changes.push({ fileId: bigFx.remote.id, file: bigFx.remote });
+	bigFx.requests.length = 0;
+	bigFx.driveIO.length = 0;
+	await bigFx.select('sync-now');
+
+	expect(bigFx.driveIO.length).toBe(4);
+	expect(bigFx.requests).toEqual([
+		'/drive/v3/changes',
+		'/drive/v3/files/note?alt=media',
+		'/drive/v3/files/note/copy',
+		'/upload/drive/v3/files/note',
+	]);
+	// Copy request sends only JSON metadata (< 200 B), never the 32 KiB body
+	const copyIdx = bigFx.requests.indexOf('/drive/v3/files/note/copy');
+	expect(bigFx.driveIO[copyIdx]!.sent).toBeLessThan(200);
+	expect(bigFx.uploads).toEqual(['local-small']);
+	const [bigCopyPath] = [...bigFx.writes.keys()].filter(k => k !== 'note.md');
+	expect(bigCopyPath).toMatch(/^note \(conflict .+\)\.md$/);
+	expect(await bigFx.adapter.read(bigCopyPath!)).toBe(bigRemote);
+	expect(bigFx.writes.get(bigCopyPath!)).toBe(bigRemote);
+	expect(await bigFx.adapter.read('note.md')).toBe('local-small');
+	expect(bigFx.writes.get('note.md')).toBe('local-small');
+	stopBig();
+
+	// 2. Single-file conflict sync also resolves in 4 Drive requests with 0 copy upload bytes
+	const fileFx = upgrade(true);
+	fileFx.drive.allowUpload = true;
+	const stopFile = await fileFx.load();
+	await fileFx.adapter.write('note.md', 'local-file');
+	fileFx.remote.md5Checksum = createHash('md5').update('remote-file').digest('hex');
+	fileFx.remote.size = '11';
+	fileFx.tree.items.push(fileFx.remote);
+	fileFx.tree.media.set('note.md', 'remote-file');
+	fileFx.tree.changes.push({ fileId: fileFx.remote.id, file: fileFx.remote });
+	fileFx.requests.length = 0;
+	fileFx.driveIO.length = 0;
+	await fileFx.panel('note.md');
+	await fileFx.select('Sync this file with Drive');
+
+	expect(fileFx.driveIO.length).toBe(4);
+	expect(fileFx.requests).toEqual([
+		'/drive/v3/changes',
+		'/drive/v3/files/note?alt=media',
+		'/drive/v3/files/note/copy',
+		'/upload/drive/v3/files/note',
+	]);
+	expect(fileFx.uploads).toEqual(['local-file']);
+	const [fileCopyPath] = [...fileFx.writes.keys()].filter(k => k !== 'note.md');
+	expect(await fileFx.adapter.read(fileCopyPath!)).toBe('remote-file');
+	expect(fileFx.writes.get(fileCopyPath!)).toBe('remote-file');
+	expect(fileFx.writes.get('note.md')).toBe('local-file');
+	stopFile();
+
+	// 3. Opt-in Markdown auto-merge uses server-side files.copy in 4 Drive requests and writes merged Markdown to original
+	const baseText = 'top\nunchanged\nbottom';
+	const localText = 'local\nunchanged\nbottom';
+	const remoteText = 'top\nunchanged\nremote';
+	const mergedText = 'local\nunchanged\nremote';
+	const mdFx = host();
+	Object.assign(mdFx.settings, { syncOnStartup: false, autoMergeMarkdown: true });
+	mdFx.drive.allowUpload = true;
+	mdFx.remote.md5Checksum = createHash('md5').update(baseText).digest('hex');
+	mdFx.remote.size = String(baseText.length);
+	mdFx.tree.items.push(mdFx.remote);
+	mdFx.tree.media.set('note.md', baseText);
+	const stopMd = await mdFx.load();
+	// Initial download populates the in-memory Markdown base cache with baseText
+	await mdFx.select('sync-now');
+	await mdFx.select('Merge both sides');
+	await mdFx.select('Confirm merge');
+	expect(await mdFx.adapter.read('note.md')).toBe(baseText);
+
+	await mdFx.adapter.write('note.md', localText);
+	mdFx.remote.md5Checksum = createHash('md5').update(remoteText).digest('hex');
+	mdFx.remote.size = String(remoteText.length);
+	mdFx.tree.media.set('note.md', remoteText);
+	mdFx.tree.changes.push({ fileId: mdFx.remote.id, file: mdFx.remote });
+	mdFx.requests.length = 0;
+	mdFx.driveIO.length = 0;
+	mdFx.uploads.length = 0;
+	mdFx.writes.clear();
+	await mdFx.select('sync-now');
+
+	expect(mdFx.driveIO.length).toBe(4);
+	expect(mdFx.requests).toEqual([
+		'/drive/v3/changes',
+		'/drive/v3/files/note?alt=media',
+		'/drive/v3/files/note/copy',
+		'/upload/drive/v3/files/note',
+	]);
+	const [mdCopyPath] = [...mdFx.writes.keys()].filter(k => k !== 'note.md');
+	expect(await mdFx.adapter.read(mdCopyPath!)).toBe(remoteText);
+	expect(mdFx.writes.get(mdCopyPath!)).toBe(remoteText);
+	expect(await mdFx.adapter.read('note.md')).toBe(mergedText);
+	expect(mdFx.writes.get('note.md')).toBe(mergedText);
+	expect(mdFx.uploads).toEqual([mergedText]);
+	stopMd();
+});
+
+it('creates, uploads, and downloads zero bootstrap snapshots when enableBootstrapSnapshot is disabled by default (#45)', async () => {
+	const fx = host({ 'a.md': 'alpha', 'b.md': 'beta' });
+	fx.settings.syncOnStartup = false;
+	fx.settings.autoSync = false;
+	fx.settings.pollIntervalMin = 0;
+	fx.drive.allowUpload = true;
+	fx.tree.items.push(
+		{ ...note, id: 'fa', name: 'a.md', parents: ['folder'], size: '5', md5Checksum: createHash('md5').update('alpha').digest('hex'), version: '1' },
+		{ ...note, id: 'fb', name: 'b.md', parents: ['folder'], size: '4', md5Checksum: createHash('md5').update('beta').digest('hex'), version: '1' },
+	);
+	const stop = await fx.load();
+	await fx.select('sync-now');
+	await fx.select('Merge both sides');
+	await fx.select('Confirm merge');
+
+	expect(fx.tree.items.some(f => f.name === '.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+	expect(fx.writes.has('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+
+	// Even if another device placed a snapshot file on Drive, a device with default disabled never downloads it or syncs it locally
+	const snapBytes = new TextEncoder().encode('not-used');
+	const snapNode = {
+		id: 'snap-ignored', name: '.gdrive-sync-bootstrap.v1.gz', parents: ['folder'],
+		mimeType: 'application/gzip', modifiedTime: note.modifiedTime,
+		size: String(snapBytes.byteLength), md5Checksum: createHash('md5').update(snapBytes).digest('hex'), version: '1',
+	};
+	const devB = host();
+	devB.settings.syncOnStartup = false;
+	devB.settings.autoSync = false;
+	devB.settings.pollIntervalMin = 0;
+	devB.tree.items.push(...fx.tree.items, snapNode);
+	devB.tree.media.set('a.md', 'alpha');
+	devB.tree.media.set('b.md', 'beta');
+	devB.tree.binaryMedia.set(snapNode.id, snapBytes);
+	const stopB = await devB.load();
+	await devB.select('sync-now');
+	await devB.select('Receive only');
+	await devB.select('Confirm downloads');
+
+	expect(devB.requests).not.toContain(`/drive/v3/files/${snapNode.id}?alt=media`);
+	expect(await devB.adapter.exists('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+	expect(await devB.adapter.read('a.md')).toBe('alpha');
+	expect(await devB.adapter.read('b.md')).toBe('beta');
+	stopB();
+	stop();
+});
+
+it('accelerates 319-file new-device cold start with 1 snapshot download + 1 incremental file download while preserving local drafts (#45)', async () => {
+	// Device A: 318 plain files across subfolders, opt-in bootstrap snapshot enabled
+	const devA = host();
+	devA.settings.syncOnStartup = false;
+	devA.settings.autoSync = false;
+	devA.settings.pollIntervalMin = 0;
+	devA.settings.enableBootstrapSnapshot = true;
+	devA.drive.allowUpload = true;
+
+	const folderNodes: { id: string; name: string }[] = [];
+	for (let d = 0; d < 6; d++) {
+		const name = `dir${d}`;
+		folderNodes.push({ id: `d-${d}`, name });
+		devA.folders.add(name);
+		devA.tree.items.push({
+			id: `d-${d}`, name, parents: ['folder'],
+			mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime,
+		});
+	}
+
+	const expectedFiles = new Map<string, string>();
+	for (let i = 0; i < 318; i++) {
+		const folder = folderNodes[i % folderNodes.length]!;
+		const fileName = `note-${i}.md`;
+		const relPath = `${folder.name}/${fileName}`;
+		const content = `# Note ${i}\nShared markdown body for bootstrap snapshot verification #${i}.\n`;
+		expectedFiles.set(relPath, content);
+		await devA.adapter.write(relPath, content);
+		devA.tree.items.push({
+			...note,
+			id: `f-${i}`,
+			name: fileName,
+			parents: [folder.id],
+			size: String(new TextEncoder().encode(content).byteLength),
+			md5Checksum: createHash('md5').update(content).digest('hex'),
+			version: '1',
+		});
+	}
+
+	const stopA = await devA.load();
+	await devA.select('sync-now');
+	await devA.select('Merge both sides');
+	await devA.select('Confirm merge');
+
+	// Device A published the hidden compressed snapshot archive in Drive root while keeping all 318 plain files
+	const snapItem = devA.tree.items.find(item => item.name === '.gdrive-sync-bootstrap.v1.gz');
+	expect(snapItem).toBeDefined();
+	expect(snapItem!.parents).toEqual(['folder']);
+	const snapPayload = devA.tree.binaryMedia.get(snapItem!.id);
+	expect(snapPayload).toBeDefined();
+	expect(snapPayload!.byteLength).toBeGreaterThan(0);
+	expect(await devA.adapter.exists('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+
+	// Cooldown prevents re-uploading snapshot on a 1-file edit within 24h
+	devA.requests.length = 0;
+	await devA.adapter.write('dir0/note-0.md', expectedFiles.get('dir0/note-0.md')!);
+	await devA.select('sync-now');
+	expect(devA.requests.filter(r => r.startsWith('/upload/drive/v3/files'))).toEqual([]);
+
+	// Manual Maintenance trigger updates the snapshot on demand (verify EN & ZH buttons work)
+	devA.requests.length = 0;
+	await devA.setting('Troubleshooting', 'Maintenance');
+	await devA.setting('Bootstrap snapshot', 'Update bootstrap snapshot');
+	expect(devA.requests).toContain(`/upload/drive/v3/files/${snapItem!.id}`);
+	devA.getLanguage.mockReturnValue('zh');
+	devA.requests.length = 0;
+	await devA.setting('冷启动快照', '更新冷启动快照');
+	expect(devA.requests).toContain(`/upload/drive/v3/files/${snapItem!.id}`);
+	devA.getLanguage.mockReturnValue('en');
+
+	// Snapshot publish failure is non-fatal and never fails the user's sync
+	devA.requests.length = 0;
+	await devA.adapter.write('dir0/note-1.md', 'edited-while-snap-fails');
+	devA.drive.onRequest = async (req) => {
+		if (req.method === 'PATCH' && req.pathname === `/upload/drive/v3/files/${snapItem!.id}`) {
+			return { status: 500, text: 'temporary snapshot failure' };
+		}
+		return undefined;
+	};
+	await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000 + 1000);
+	await devA.select('sync-now');
+	expect(devA.writes.get('note-1.md')).toBe('edited-while-snap-fails');
+	expect(devA.messages.at(-1)).not.toMatch(/failed/i);
+	devA.drive.onRequest = undefined;
+	// Restore note-1.md content in local vault & Drive and refresh snapshot cleanly for Device B
+	await devA.adapter.write('dir0/note-1.md', expectedFiles.get('dir0/note-1.md')!);
+	await devA.select('sync-now');
+	await devA.setting('Bootstrap snapshot', 'Update bootstrap snapshot');
+
+	// Add a 319th newer Drive file AFTER the snapshot was generated
+	const newerContent = 'created on Drive after bootstrap snapshot';
+	const newerFile = {
+		...note,
+		id: 'f-newer',
+		name: 'newer-after-snap.md',
+		parents: ['folder'],
+		size: String(new TextEncoder().encode(newerContent).byteLength),
+		md5Checksum: createHash('md5').update(newerContent).digest('hex'),
+		version: '1',
+	};
+	expectedFiles.set('newer-after-snap.md', newerContent);
+
+	// Device B: fresh device with pre-existing local draft + a conflicting local draft at dir0/note-0.md
+	const devB = host({
+		'local-draft.md': 'unsynced local draft',
+		'dir0/note-0.md': 'local conflicting draft',
+	});
+	devB.folders.add('dir0');
+	devB.settings.syncOnStartup = false;
+	devB.settings.autoSync = false;
+	devB.settings.pollIntervalMin = 0;
+	devB.settings.enableBootstrapSnapshot = true;
+	devB.tree.items.push(
+		...devA.tree.items.map(item => ({ ...item })),
+		newerFile,
+	);
+	devB.tree.binaryMedia.set(snapItem!.id, devA.tree.binaryMedia.get(snapItem!.id)!);
+	devB.tree.media.set('newer-after-snap.md', newerContent);
+	devB.tree.media.set('note-0.md', expectedFiles.get('dir0/note-0.md')!);
+
+	const stopB = await devB.load();
+	await devB.select('sync-now');
+	await devB.select('Receive only');
+	devB.requests.length = 0;
+	await devB.select('Confirm downloads');
+
+	// Media downloads during cold start: ONLY 1 snapshot download + 1 newer file + 1 conflict recovery copy (NOT 319!)
+	const mediaDownloads = devB.requests.filter(r => r.endsWith('?alt=media'));
+	expect(mediaDownloads).toHaveLength(3);
+	expect(mediaDownloads).toContain(`/drive/v3/files/${snapItem!.id}?alt=media`);
+	expect(mediaDownloads).toContain('/drive/v3/files/f-newer?alt=media');
+	expect(mediaDownloads).toContain('/drive/v3/files/f-0?alt=media');
+
+	// Verify all 317 non-conflicting snapshot files + 1 newer file were materialized with exact contents
+	for (const [path, expected] of expectedFiles) {
+		if (path === 'dir0/note-0.md') continue;
+		expect(await devB.adapter.read(path), path).toBe(expected);
+	}
+	// Pre-existing local drafts were preserved untouched, recovery copy saved, and hidden snapshot never entered local vault
+	expect(await devB.adapter.read('local-draft.md')).toBe('unsynced local draft');
+	expect(await devB.adapter.read('dir0/note-0.md')).toBe('local conflicting draft');
+	expect(await devB.adapter.exists('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+	const recoveryEntries = await devB.adapter.list('GDrive recovery');
+	expect(recoveryEntries.files).toHaveLength(1);
+	expect(await devB.adapter.read(recoveryEntries.files[0]!)).toBe(expectedFiles.get('dir0/note-0.md'));
+
+	// Device C: fresh device with ONLY a non-conflicting local draft -> literally 1 snapshot download + 1 newer file download (2 GETs total!)
+	const devC = host({ 'local-draft.md': 'keep my draft' });
+	devC.settings.syncOnStartup = false;
+	devC.settings.autoSync = false;
+	devC.settings.pollIntervalMin = 0;
+	devC.settings.enableBootstrapSnapshot = true;
+	devC.tree.items.push(
+		...devA.tree.items.map(item => ({ ...item })),
+		newerFile,
+	);
+	devC.tree.binaryMedia.set(snapItem!.id, devA.tree.binaryMedia.get(snapItem!.id)!);
+	devC.tree.media.set('newer-after-snap.md', newerContent);
+	const stopC = await devC.load();
+	await devC.select('sync-now');
+	await devC.select('Receive only');
+	devC.requests.length = 0;
+	await devC.select('Confirm downloads');
+
+	expect(devC.requests.filter(r => r.endsWith('?alt=media'))).toEqual([
+		`/drive/v3/files/${snapItem!.id}?alt=media`,
+		'/drive/v3/files/f-newer?alt=media',
+	]);
+	expect(await devC.adapter.read('local-draft.md')).toBe('keep my draft');
+	expect(await devC.adapter.read('dir0/note-0.md')).toBe(expectedFiles.get('dir0/note-0.md'));
+	expect(await devC.adapter.read('newer-after-snap.md')).toBe(newerContent);
+
+	stopC();
+	stopB();
+	stopA();
+});
+
+it('falls back transparently to normal per-file download when Drive bootstrap snapshot is corrupted (#45)', async () => {
+	const corruptedBytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+	const badSnap = {
+		id: 'bad-snap',
+		name: '.gdrive-sync-bootstrap.v1.gz',
+		parents: ['folder'],
+		mimeType: 'application/gzip',
+		modifiedTime: note.modifiedTime,
+		size: String(corruptedBytes.byteLength),
+		md5Checksum: createHash('md5').update(corruptedBytes).digest('hex'),
+		version: '1',
+	};
+	const devB = host({ 'local-draft.md': 'keep me safe' });
+	devB.settings.syncOnStartup = false;
+	devB.settings.autoSync = false;
+	devB.settings.pollIntervalMin = 0;
+	devB.settings.enableBootstrapSnapshot = true;
+	devB.tree.items.push(
+		badSnap,
+		{ ...note, id: 'f1', name: 'one.md', parents: ['folder'], size: '5', md5Checksum: createHash('md5').update('first').digest('hex'), version: '1' },
+		{ ...note, id: 'f2', name: 'two.md', parents: ['folder'], size: '6', md5Checksum: createHash('md5').update('second').digest('hex'), version: '1' },
+	);
+	devB.tree.binaryMedia.set('bad-snap', corruptedBytes);
+	devB.tree.media.set('one.md', 'first');
+	devB.tree.media.set('two.md', 'second');
+
+	const stopB = await devB.load();
+	await devB.select('sync-now');
+	await devB.select('Receive only');
+	devB.requests.length = 0;
+	await devB.select('Confirm downloads');
+
+	// Attempted snapshot once, fell back cleanly to individual file downloads with zero data loss
+	const mediaDownloads = devB.requests.filter(r => r.endsWith('?alt=media'));
+	expect(mediaDownloads).toContain('/drive/v3/files/bad-snap?alt=media');
+	expect(mediaDownloads).toContain('/drive/v3/files/f1?alt=media');
+	expect(mediaDownloads).toContain('/drive/v3/files/f2?alt=media');
+	expect(await devB.adapter.read('one.md')).toBe('first');
+	expect(await devB.adapter.read('two.md')).toBe('second');
+	expect(await devB.adapter.read('local-draft.md')).toBe('keep me safe');
+	expect(await devB.adapter.exists('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+	stopB();
+});
+
+it('upgrades a legacy v2 local-state.json + cursor cleanly to compact v3 + WAL and localizes partial WAL recovery warnings (#46)', async () => {
+	const walPath = statePath.replace('local-state.json', 'local-state.wal');
+	const v2Base: Record<string, [string, number]> = {
+		DirA: ['d0', 0],
+		DirB: ['d1', 0],
+	};
+	const v2Nodes: Record<string, {
+		id: string; parentId: string; type: 'file' | 'folder'; name: string;
+		size: number; trashed: boolean; md5: string; modifiedTime: string;
+	}> = {
+		d0: { id: 'd0', parentId: 'folder', type: 'folder', name: 'DirA', size: 0, trashed: false, md5: '', modifiedTime: note.modifiedTime },
+		d1: { id: 'd1', parentId: 'folder', type: 'folder', name: 'DirB', size: 0, trashed: false, md5: '', modifiedTime: note.modifiedTime },
+	};
+	const files: Record<string, string> = {};
+	const items: ReturnType<typeof host>['tree']['items'] = [
+		{ id: 'd0', name: 'DirA', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+		{ id: 'd1', name: 'DirB', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+	];
+	for (let i = 0; i < 20; i++) {
+		const dirId = i < 10 ? 'd0' : 'd1';
+		const dirName = i < 10 ? 'DirA' : 'DirB';
+		const name = `n-${i}.md`;
+		const path = `${dirName}/${name}`;
+		const body = `legacy-v2-note-${i}`;
+		const md5 = createHash('md5').update(body).digest('hex');
+		files[path] = body;
+		v2Base[path] = [`f-${i}`, 1000];
+		v2Nodes[`f-${i}`] = {
+			id: `f-${i}`, parentId: dirId, type: 'file', name,
+			size: body.length, trashed: false, md5, modifiedTime: note.modifiedTime,
+		};
+		items.push({ ...note, id: `f-${i}`, name, parents: [dirId], size: String(body.length), md5Checksum: md5, version: '1' });
+	}
+	const legacySnapshot = JSON.stringify({
+		version: 2,
+		revision: 'legacy-rev',
+		rootFolderId: 'folder',
+		changesPageToken: 'initial',
+		lastSyncAt: 1000,
+		target: { clientId: 'demo', accountId: 'account', vaultName: 'TestVault', folderName: 'Demo', scope: 'drive.file' },
+		base: v2Base,
+		remoteNodes: v2Nodes,
+	});
+	const legacyCursor = JSON.stringify({ revision: 'legacy-rev', changesPageToken: 'next', lastSyncAt: 2000 });
+	const v2Bytes = new TextEncoder().encode(legacySnapshot).byteLength;
+
+	const fx = host({ ...files, [statePath]: legacySnapshot, [cursorPath]: legacyCursor });
+	fx.folders.add('DirA');
+	fx.folders.add('DirB');
+	fx.tree.items.push(...items);
+	fx.settings.syncOnStartup = false;
+	fx.settings.autoSync = false;
+	fx.settings.pollIntervalMin = 0;
+	fx.drive.allowUpload = true;
+
+	const stop1 = await fx.load();
+
+	// 1. First sync records selection on cursor without rewriting v2 snapshot; steady-state idle sync does 0 writes
+	fx.uploads.length = 0;
+	await fx.select('sync-now');
+	expect(fx.uploads).toEqual([]);
+	expect(await fx.adapter.read(statePath)).toBe(legacySnapshot);
+	fx.stateIO.reset();
+	await fx.select('sync-now');
+	expect(fx.uploads).toEqual([]);
+	expect(fx.stateIO.entries).toEqual([]);
+	expect(await fx.adapter.read(statePath)).toBe(legacySnapshot);
+
+	// 2. First real edit compacts and upgrades legacy v2 -> compact v3 (< 55% size) and removes legacy cursor file
+	// Legacy v2 node lacks `version`, so it falls back to explicit GET requireUnchanged before PATCH
+	fx.requests.length = 0;
+	await fx.adapter.write('DirA/n-0.md', 'edited-after-v2-upgrade');
+	await fx.select('sync-now');
+	expect(fx.writes.get('n-0.md')).toBe('edited-after-v2-upgrade');
+	expect(fx.requests).toContain('/drive/v3/files/f-0');
+	const v3Raw = await fx.adapter.read(statePath);
+	const v3Parsed = JSON.parse(v3Raw) as { version: number };
+	expect(v3Parsed.version).toBe(3);
+	expect(new TextEncoder().encode(v3Raw).byteLength).toBeLessThan(Math.floor(v2Bytes * 0.55));
+	expect(await fx.adapter.exists(cursorPath)).toBe(false);
+
+	// 3. Second real edit appends a tiny < 300 B WAL delta with 0 state reads
+	await fx.adapter.write('DirB/n-10.md', 'wal-delta-after-v3');
+	fx.stateIO.reset();
+	await fx.select('sync-now');
+	expect(fx.writes.get('n-10.md')).toBe('wal-delta-after-v3');
+	expect(fx.stateIO.reads).toBe(0);
+	expect(fx.stateIO.writes).toBe(1);
+	expect(fx.stateIO.writeBytes).toBeLessThan(300);
+	expect(await fx.adapter.exists(walPath)).toBe(true);
+
+	// 4. Truncated WAL tail on restart recovers cleanly and renders localized Simplified Chinese warning in Sync log
+	const walRaw = await fx.adapter.read(walPath);
+	await fx.adapter.write(walPath, walRaw + 'badc0de0\t{"r":"truncated');
+	stop1();
+
+	fx.getLanguage.mockReturnValue('zh');
+	fx.uploads.length = 0;
+	const stop2 = await fx.load();
+	await fx.select('sync-now');
+	expect(fx.uploads).toEqual([]);
+	fx.messages.length = 0;
+	await fx.select('open-sync-log');
+	expect(fx.messages.join(' ')).toContain('已从部分预写日志恢复同步索引。');
+	await fx.select('关闭');
+	stop2();
+});
+
+it('publishes routine bootstrap snapshots asynchronously without blocking sync completion notice or subsequent syncs (#45)', async () => {
+	const fx = host({ 'a.md': 'initial' });
+	fx.settings.syncOnStartup = false;
+	fx.settings.autoSync = false;
+	fx.settings.pollIntervalMin = 0;
+	fx.settings.enableBootstrapSnapshot = true;
+	fx.drive.allowUpload = true;
+	fx.tree.items.push({
+		...note,
+		id: 'fa',
+		name: 'a.md',
+		parents: ['folder'],
+		size: '7',
+		md5Checksum: createHash('md5').update('initial').digest('hex'),
+		version: '1',
+	});
+
+	let releaseSnapshotUpload: (() => void) | undefined;
+	let snapshotUploadStarted = false;
+	fx.drive.onRequest = async (req) => {
+		if (req.method === 'POST' && req.pathname === '/upload/drive/v3/files') {
+			snapshotUploadStarted = true;
+			await new Promise<void>((resolve) => {
+				releaseSnapshotUpload = resolve;
+			});
+		}
+		return undefined;
+	};
+
+	const stop = await fx.load();
+	await fx.select('sync-now');
+	await fx.select('Merge both sides');
+	await fx.select('Confirm merge');
+
+	// Sync completion notice appeared immediately even though the background snapshot upload is still pending!
+	expect(snapshotUploadStarted).toBe(true);
+	expect(fx.messages.at(-1)).toBe('Vault is already up to date.');
+
+	// Triggering a subsequent sync while background snapshot is pending must NOT report "already running"
+	fx.messages.length = 0;
+	const nextSync = fx.select('sync-now');
+	releaseSnapshotUpload!();
+	await nextSync;
+	expect(fx.messages.join(' ')).not.toContain('already running');
+	stop();
+});
+
+it('renders Chinese schedule punctuation, paused preview copy, and unified full-rescan button label', async () => {
+	const fx = upgrade(true);
+	fx.getLanguage.mockReturnValue('zh');
+	fx.settings.autoSync = true;
+	fx.settings.syncOnFocus = true;
+	fx.settings.pollIntervalMin = 5;
+	fx.settings.syncOnStartup = false;
+	const stop = await fx.load();
+
+	// Active schedule preview uses Chinese '、' and '。'
+	fx.messages.length = 0;
+	await fx.select('preview-sync');
+	const previewText = fx.messages.join(' ');
+	expect(previewText).toContain('自动同步触发条件为');
+	expect(previewText).toContain('、');
+	expect(previewText).not.toMatch(/自动同步触发条件为[^。]*,/);
+	await fx.select('关闭预览');
+
+	// Paused preview renders Chinese pause suffix
+	fx.listeners.get('click')!();
+	await fx.select('暂停至手动恢复');
+	fx.messages.length = 0;
+	await fx.select('preview-sync');
+	expect(fx.messages.join(' ')).toContain('。单次同步后自动同步仍保持暂停。');
+	await fx.select('关闭预览');
+
+	// Maintenance page uses unified "完整扫描并同步" label
+	await fx.setting('诊断与维护', '维护工具');
+	const maint = await fx.overview();
+	expect(maint).toContain('完整扫描并同步');
+	expect(maint).not.toContain('全量扫描并同步');
 	stop();
 });

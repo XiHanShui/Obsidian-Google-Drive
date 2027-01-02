@@ -46,6 +46,8 @@ async function pair() {
 		requireUnchanged: async (n: RemoteNode) => expect(nodes[n.id]).toEqual(n),
 		uploadFile: async (name: string, _parent: string, content: ArrayBuffer) =>
 			write(String(changes.length), name, content),
+		copyFile: async (id: string, name: string, _parent: string) =>
+			write(String(changes.length), name, new TextEncoder().encode(cloud[nodes[id]!.name]).buffer),
 		updateFile: async (id: string, content: ArrayBuffer) => write(id, nodes[id]!.name, content),
 		downloadFile: async (id: string) => new TextEncoder().encode(cloud[nodes[id]!.name]).buffer,
 	};

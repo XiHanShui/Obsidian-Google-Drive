@@ -2,9 +2,8 @@ import type { GoogleDriveClient } from '../drive/client';
 import type { LocalFileEntry, RemoteFileEntry, RemoteNode, SyncAction, SyncState } from '../types';
 import { md5 } from '../utils/md5';
 import { baseNameOf, inferMimeType, parentPathOf } from '../utils/path';
-import { verifyCopyDestination } from './conflict-copies';
-import { requireRoot } from './remote';
 import type { localFiles } from './local';
+import { needsRevisionCheck, parseVersion, rescueConcurrentRevision } from './revisions-rescue';
 
 export function rememberFile(
 	state: SyncState,
@@ -31,7 +30,7 @@ export function transfers(
 	local: ReturnType<typeof localFiles>,
 	ensureFolder: (path: string) => Promise<string>,
 	check: () => void,
-	verifyTarget?: () => Promise<RemoteNode[]>,
+	markdown?: import('./markdown').MarkdownBases,
 ) {
 	async function fetchFile(remote: RemoteFileEntry) {
 		check();
@@ -45,52 +44,71 @@ export function transfers(
 	async function download({ remote, isConfig, configResolution }: Extract<SyncAction, { kind: 'download' }>) {
 		if (state.pendingMerge && !remote.md5) throw new Error('Missing Drive checksum. Retry downloads later.');
 		const { content, hash, mtime } = await fetchFile(remote);
-		if (verifyTarget) await verifyTarget();
 		if (configResolution) await drive.requireUnchanged(state.remoteNodes[remote.id]!);
 		const stat = await local.writeLocalBinary(remote.path, content, mtime, isConfig);
 		rememberFile(state, remote.path, remote, { ...stat, md5: hash });
+		if (!isConfig) markdown?.remember(remote.path, hash, content);
 	}
 
 	async function upload(
 		file: LocalFileEntry, id?: string,
-		{ verifyRoot, verifyCopy }: { verifyRoot?: boolean; verifyCopy?: (siblings?: RemoteNode[]) => Promise<void> } = {},
+		{ optimistic, verifyCopy }: {
+			optimistic?: { deviceName: string; onRescued: (copyPath: string) => void };
+			verifyCopy?: () => Promise<void>;
+		} = {},
 	) {
 		const { path, isConfig, mtime } = file;
 		const parent = id ? '' : await ensureFolder(parentPathOf(path));
-		const siblings = await verifyTarget?.();
-		if (id && !verifyTarget) {
-			const expected = state.remoteNodes[id];
+		const expected = id ? state.remoteNodes[id] : undefined;
+		const useOptimistic = Boolean(
+			id && optimistic && !isConfig && expected && parseVersion(expected.version) !== null,
+		);
+		if (id) {
 			if (!expected) throw new Error('Missing Drive metadata.');
-			if (verifyRoot) {
-				await Promise.all([requireRoot(drive, state.rootFolderId), drive.requireUnchanged(expected)]);
-			} else await drive.requireUnchanged(expected);
-			if (isConfig) await local.verify(path);
+			if (!useOptimistic) {
+				await drive.requireUnchanged(expected);
+				if (isConfig) await local.verify(path);
+			}
 		}
-		if (verifyCopy) await verifyCopy(siblings);
+		if (verifyCopy) await verifyCopy();
 		const content = await local.readLocalBinary(path, isConfig);
 		if (md5(content) !== file.md5) throw new Error('Local content changed: ' + path);
 		check();
 		const mime = inferMimeType(path);
+		const expectedRemoteMtime = expected?.modifiedTime ? Date.parse(expected.modifiedTime) : NaN;
+		// 保持远端修改时间单调递增，避免时钟偏差导致新修订在 revisions.list 中排在旧基线之前。
+		const uploadMtime = Number.isFinite(expectedRemoteMtime)
+			? Math.max(mtime, expectedRemoteMtime + 1)
+			: mtime;
 		const node = id
-			? await drive.updateFile(id, content, mime, mtime)
+			? await drive.updateFile(id, content, mime, uploadMtime)
 			: await drive.uploadFile(baseNameOf(path), parent, content, mime, mtime);
+		if (id && node.trashed) throw new Error('Drive item trashed during sync: ' + path);
+		if (useOptimistic && optimistic && expected && needsRevisionCheck(expected.version, node.version)) {
+			const rescuedPath = await rescueConcurrentRevision({
+				drive,
+				state,
+				local,
+				ensureFolder,
+				remember: (copyPath, copyNode, stat) => rememberFile(state, copyPath, copyNode, stat),
+				file,
+				expected,
+				updated: node,
+				deviceName: optimistic.deviceName,
+				check,
+			});
+			if (rescuedPath) optimistic.onRescued(rescuedPath);
+		}
 		rememberFile(state, path, node, file);
+		if (!isConfig) markdown?.remember(path, file.md5, content);
 		state.remoteNodes[node.id] = node;
 	}
 
-	async function verifyDestination(parent: string, path: string) {
-		verifyCopyDestination(await (verifyTarget ? verifyTarget() : drive.listChildren(parent)), path);
-	}
-
-	async function create(path: string, content: ArrayBuffer, stat: { mtime: number; size: number }, hash: string) {
-		const parent = await ensureFolder(parentPathOf(path));
-		await verifyDestination(parent, path);
+	async function copyRemote(sourceId: string, path: string, parentId?: string) {
+		const parent = parentId || await ensureFolder(parentPathOf(path));
 		check();
-		const node = await drive.uploadFile(baseNameOf(path), parent, content, inferMimeType(path), stat.mtime);
-		rememberFile(state, path, node, { ...stat, md5: hash });
-		state.remoteNodes[node.id] = node;
-		return node;
+		return drive.copyFile(sourceId, baseNameOf(path), parent);
 	}
 
-	return { download, upload, fetchFile, create, verifyDestination };
+	return { download, upload, fetchFile, copyRemote };
 }

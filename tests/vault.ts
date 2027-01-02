@@ -134,6 +134,13 @@ export function createInMemoryEnv(initialFiles: Record<string, string>, initialF
 			files.set(p, { content: data, mtime });
 			return makeTFile(p, mtime, data.byteLength);
 		}),
+		process: vi.fn(async (file: TFile, change: (source: string) => string) => {
+			const next = change(await adapter.read(file.path));
+			await adapter.write(file.path, next);
+			file.stat.mtime = files.get(file.path)!.mtime;
+			file.stat.size = files.get(file.path)!.content.byteLength;
+			return next;
+		}),
 		modifyBinary: vi.fn(async (file: TFile, data: ArrayBuffer, opts?: { mtime?: number }) => {
 			const mtime = opts?.mtime ?? Date.now();
 			files.set(file.path, { content: data, mtime });

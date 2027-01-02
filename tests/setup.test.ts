@@ -451,6 +451,43 @@ it('keeps the edit delay inactive until enabled and preserves independent trigge
 	expect(values.get('Sync on startup')).toBe(true);
 	expect(values.get('Sync on window focus')).toBe(false);
 	expect(values.get('Background poll interval (minutes)')).toBe('5');
+	expect(values.get('Adaptive polling')).toBe(true);
+	expect(disabled.get('Adaptive polling')).toBe(false);
+});
+
+it('supports 3 to 600 second edit delays, defaults adaptive polling on legacy data, and preserves fixed-interval opt-out', async () => {
+	const saved: Record<string, unknown> = {
+		settingsVersion: 2,
+		autoSync: true,
+		autoSyncDelaySec: 3,
+		pollIntervalMin: 0,
+	};
+	vi.mocked(plugin.loadData).mockImplementation(async () => structuredClone(saved));
+	vi.mocked(plugin.saveData).mockImplementation(async data => { Object.assign(saved, data); });
+	const reload = async () => {
+		plugin.onunload();
+		await plugin.onload();
+		openSettings();
+		await buttons.get('Automatic triggers')!();
+	};
+	await reload();
+	expect(plugin.settings.autoSyncDelaySec).toBe(3);
+	expect(plugin.settings.adaptivePolling).toBe(true);
+	expect(disabled.get('Adaptive polling')).toBe(true);
+	await fields.get('Auto sync delay (seconds)')!('600');
+	expect(plugin.settings.autoSyncDelaySec).toBe(600);
+	await fields.get('Auto sync delay (seconds)')!('2');
+	expect(plugin.settings.autoSyncDelaySec).toBe(600);
+	await fields.get('Auto sync delay (seconds)')!('601');
+	expect(plugin.settings.autoSyncDelaySec).toBe(600);
+	await fields.get('Background poll interval (minutes)')!('5');
+	expect(disabled.get('Adaptive polling')).toBe(false);
+	await fields.get('Adaptive polling')!(false);
+	await reload();
+	expect(plugin.settings.adaptivePolling).toBe(false);
+	expect(values.get('Adaptive polling')).toBe(false);
+	expect(disabled.get('Adaptive polling')).toBe(false);
+	expect(values.get('Auto sync delay (seconds)')).toBe('600');
 });
 
 it.each([

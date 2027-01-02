@@ -1,7 +1,7 @@
 import type { App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
 import type { SyncStore } from '../state/sync-store';
-import type { PluginSettings, SyncProgress, SyncState } from '../types';
+import type { LocalSnapshot, PluginSettings, RemoteSnapshot, SyncPlan, SyncProgress, SyncState } from '../types';
 import { ancestorDirsOf, isConfigPath, syncFilter } from '../utils/path';
 import { foldDirectoryMove } from './directory-moves';
 import { reserveCopies } from './effects';
@@ -10,6 +10,7 @@ import { buildSyncPlan } from './planner';
 import { changedFiles } from './incremental';
 import { fetchRemote, remoteTree, requireRoot, syncTarget } from './remote';
 import { prepareFile } from './single-file';
+import type { SelfWriteLedger } from './self-writes';
 import { scanLocalVault } from './scanner';
 
 export interface SyncContext {
@@ -24,7 +25,10 @@ export interface SyncContext {
 	onlyFile?: string;
 	signal?: AbortSignal;
 	forceFullScan?: boolean;
+	folderRename?: { from: string; to: string };
 	dirtyPaths?: ReadonlySet<string> | null;
+	canShortCircuitIdle?: boolean;
+	selfWrites?: SelfWriteLedger;
 	reviewChanges?: () => ReadonlySet<string> | null;
 	onProgress?: (progress: SyncProgress) => void;
 }
@@ -73,6 +77,52 @@ export async function prepareSync(options: SyncContext, state: SyncState, copyDa
 		filter,
 	);
 	check();
+	if (
+		options.canShortCircuitIdle &&
+		!options.forceFullScan &&
+		!initial &&
+		!state.pendingMerge &&
+		!resumePath &&
+		!settings.syncConfigDir &&
+		!settings.automaticPause &&
+		!previous &&
+		!state.configConflicts?.length &&
+		!options.folderRename &&
+		!reviewed &&
+		options.dirtyPaths &&
+		options.dirtyPaths.size === 0 &&
+		!checkpoint.dirty &&
+		!checkpoint.trashed?.size
+	) {
+		const snapshot: LocalSnapshot = {
+			files: Object.create(null) as LocalSnapshot['files'],
+			folders: Object.create(null) as LocalSnapshot['folders'],
+		};
+		const remoteSnapshot: RemoteSnapshot = {
+			files: Object.create(null) as RemoteSnapshot['files'],
+			folders: Object.create(null) as RemoteSnapshot['folders'],
+		};
+		const plan: SyncPlan = {
+			actions: [],
+			deletePreview: { local: [], remote: [] },
+			summary: {
+				uploads: 0, downloads: 0, moves: 0, localDeletes: 0, remoteDeletes: 0,
+				conflicts: 0, folderCreates: 0, emptyDirRemovals: 0, skipped: 0,
+			},
+		};
+		return {
+			state,
+			snapshot,
+			checkpoint,
+			plan,
+			targetFile: undefined,
+			receivePlan: undefined,
+			remote: { snapshot: remoteSnapshot, protectedFolders: new Set<string>() },
+			initial: false,
+			returning: [] as string[],
+			resumePath: undefined,
+		};
+	}
 	onProgress?.({ phase: 'scanning', completed: 0, total: 1, detail: 'Scanning local vault' });
 	const dirtyPaths = reviewed ? options.reviewChanges?.() ?? null : options.dirtyPaths;
 	const unresolved = syncConfigDir ? state.configConflicts : undefined;
@@ -93,17 +143,18 @@ export async function prepareSync(options: SyncContext, state: SyncState, copyDa
 		}
 	}
 	if (resumePath) delete cached[resumePath];
-	const { snapshot, hashedCount, reusedCount } = await scanLocalVault(
-		vault,
-		cached,
-		filter,
-		settings.syncConfigDir,
-		dirtyPaths ?? undefined,
+	// 改名事件只用于推测路径。仅整棵子树折叠为一次改名时才采纳，执行前仍逐文件校验。
+	const hint = cached === state.base && !initial && !state.pendingMerge && !reviewed && !previous && !resumePath
+		? options.folderRename : undefined;
+	const scan = await scanLocalVault(
+		vault, cached, filter, settings.syncConfigDir, dirtyPaths ?? undefined,
+		hint?.from && hint.to && cached[hint.from]?.type === 'folder' && !cached[hint.to] ? hint : undefined,
 	);
-	store.log('info', 'Local scan: ' + reusedCount + ' cached, ' + hashedCount + ' hashed.');
+	const { snapshot, provisional } = scan;
+	let { hashedCount, reusedCount } = scan;
 	check();
 	const subset =
-		!resumePath && !checkpoint.dirty && !settings.syncConfigDir ? changedFiles(state, snapshot) : undefined;
+		!provisional && !resumePath && !checkpoint.dirty && !settings.syncConfigDir ? changedFiles(state, snapshot) : undefined;
 	const remote = subset
 		? { snapshot: subset.remote, protectedFolders: new Set<string>() }
 		: remoteTree(state, filter);
@@ -134,15 +185,29 @@ export async function prepareSync(options: SyncContext, state: SyncState, copyDa
 		if (localView.files[path]?.isConfig && remote.snapshot.files[path]) delete base[path];
 	}
 	for (const dir of protectedFolders) remote.protectedFolders.add(dir);
-	const plan = buildSyncPlan(localView, base, remote.snapshot, {
-		configDir, deviceName: settings.deviceName, copyDate,
-		protectedFolders: remote.protectedFolders,
-	});
-	if (!subset) foldDirectoryMove(plan, state, snapshot, remote.snapshot, remote.protectedFolders);
+	const makePlan = (view: typeof snapshot) => {
+		const next = buildSyncPlan(view, base, remote.snapshot, {
+			configDir, deviceName: settings.deviceName, copyDate,
+			protectedFolders: remote.protectedFolders,
+		});
+		if (!subset) foldDirectoryMove(next, state, view, remote.snapshot, remote.protectedFolders);
+		return next;
+	};
+	let plan = makePlan(localView);
+	const first = plan.actions[0];
+	if (provisional && (plan.actions.length !== 1 || first?.kind !== 'renameFolder' || !first.onDrive ||
+		first.fromPath !== hint?.from || first.toPath !== hint.to || returning.size)) {
+		await scan.verifyProvisional();
+		hashedCount += provisional;
+		reusedCount -= provisional;
+		check();
+		plan = makePlan(snapshot);
+	}
+	store.log('info', 'Local scan: ' + reusedCount + ' cached, ' + hashedCount + ' hashed.');
 	await reserveCopies(plan, vault, state, remote.snapshot);
 	const receivePlan = (initial || state.pendingMerge) && state.rootFolderId
 		? await receiveOnly(plan, vault, copyDate, state, snapshot) : undefined;
-	return { state, snapshot, checkpoint, plan, targetFile: undefined, receivePlan, remote, initial, returning: [...returning], resumePath };
+	return { state, snapshot, checkpoint, plan, receivePlan, remote, initial, returning: [...returning], resumePath };
 }
 
 export type Prepared = Awaited<ReturnType<typeof prepareSync>>;

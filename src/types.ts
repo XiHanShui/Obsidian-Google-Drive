@@ -19,9 +19,12 @@ export interface PluginSettings {
 	autoSyncDelaySec: number;
 	/** 定时双向同步间隔（分钟），0 表示禁用 */
 	pollIntervalMin: number;
+	/** 定时同步时启用按活跃度自适应轮询（活跃期 25 秒，空闲指数退避至定时同步间隔） */
+	adaptivePolling: boolean;
 	/** 是否同步 .obsidian 安全白名单配置（默认关闭） */
 	syncConfigDir: boolean;
 	syncNotes: boolean;
+	autoMergeMarkdown: boolean;
 	syncAttachments: boolean;
 	configGroups: ConfigGroup[];
 	pausedPaths: string[];
@@ -32,6 +35,8 @@ export interface PluginSettings {
 	massDeleteThreshold: number;
 	/** 设备标签（用于冲突文件名标识） */
 	deviceName: string;
+	/** 启用冷启动压缩快照加速新设备初始化（默认关闭） */
+	enableBootstrapSnapshot: boolean;
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -45,14 +50,17 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	autoSync: false,
 	autoSyncDelaySec: 15,
 	pollIntervalMin: 0,
+	adaptivePolling: true,
 	syncConfigDir: false,
 	syncNotes: true,
+	autoMergeMarkdown: false,
 	syncAttachments: true,
 	configGroups: ['bookmarks', 'hotkeys', 'appearance', 'themes', 'snippets', 'preferences'],
 	pausedPaths: [],
 	ignorePatterns: '',
 	massDeleteThreshold: 20,
 	deviceName: '',
+	enableBootstrapSnapshot: false,
 };
 
 export interface AccessTokenState {
@@ -78,6 +86,7 @@ export interface BaseEntry {
 
 export interface RemoteNode {
 	version?: string;
+	headRevisionId?: string;
 	id: string;
 	name: string;
 	parentId: string;
@@ -96,6 +105,13 @@ export interface SyncTarget {
 	folderName: string;
 }
 
+export interface BootstrapSnapshotMeta {
+	fileId: string;
+	createdAt: number;
+	changesCount: number;
+	changesPageToken: string;
+}
+
 export interface SyncState {
 	configConflicts?: string[];
 	selection?: Pick<PluginSettings, 'syncNotes' | 'syncAttachments' | 'syncConfigDir' | 'configGroups' | 'ignorePatterns' | 'pausedPaths'>;
@@ -103,6 +119,7 @@ export interface SyncState {
 	pendingMerge?: boolean;
 	receiptPaths?: string[];
 	recoveryCopies?: Record<string, { path: string; md5: string; modifiedTime: string; copyId?: string }>;
+	bootstrapSnapshot?: BootstrapSnapshotMeta;
 	revision?: string;
 	version: 1;
 	rootFolderId: string;
@@ -224,11 +241,16 @@ export interface SyncResult {
 	folderRemovals: number;
 	folderCreates: number;
 	conflicts: string[];
+	merged?: string[];
+	revisionRescueFailures?: string[];
 	errors: string[];
 	durationMs: number;
 }
 
 export interface SyncLogEntry {
+	action?: SyncAction['kind'] | 'merged' | 'restore' | 'revisionRescue';
+	path?: string;
+	from?: string;
 	timestamp: number;
 	level: 'info' | 'warn' | 'error';
 	message: string;

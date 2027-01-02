@@ -20,6 +20,7 @@ const CONFIG_ROOT_WHITELIST = new Set([
 ]);
 
 export const RECOVERY_DIR = 'GDrive recovery';
+export const BOOTSTRAP_SNAPSHOT_NAME = '.gdrive-sync-bootstrap.v1.gz';
 
 export function syncFilter(configDir: string, pluginId: string, settings: PluginSettings) {
 	return createPathFilter({
@@ -41,6 +42,7 @@ const ALWAYS_IGNORED_SEGMENTS = new Set([
 	'.DS_Store',
 	'Thumbs.db',
 	'desktop.ini',
+	BOOTSTRAP_SNAPSHOT_NAME,
 ]);
 
 export function normalizeVaultPath(rawPath: string): string {
@@ -180,6 +182,10 @@ export function buildConflictPath(
 
 export function recoveryPath(originalPath: string, date = new Date()) {
 	return RECOVERY_DIR + '/' + copyPath(baseNameOf(originalPath), 'Drive', '', date);
+}
+
+export function beforeMergePath(path: string) {
+	return RECOVERY_DIR + '/' + copyPath(baseNameOf(path), 'before merge', '', new Date());
 }
 
 export function numberedRecoveryPath(preferred: string, number: number) {

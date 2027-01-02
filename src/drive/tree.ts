@@ -5,6 +5,7 @@ export const DRIVE_FOLDER_MIME = 'application/vnd.google-apps.folder';
 
 export interface DriveApiFile {
 	version?: string;
+	headRevisionId?: string;
 	id: string;
 	name: string;
 	parents?: string[];
@@ -25,6 +26,9 @@ export function sameRemote(expected: RemoteNode, actual: RemoteNode) {
 	return (
 		actual.id === expected.id &&
 		(expected.version === undefined || expected.version === actual.version) &&
+		(expected.headRevisionId === undefined ||
+			actual.headRevisionId === undefined ||
+			expected.headRevisionId === actual.headRevisionId) &&
 		actual.name === expected.name &&
 		actual.parentId === expected.parentId &&
 		actual.type === expected.type &&
@@ -35,7 +39,7 @@ export function sameRemote(expected: RemoteNode, actual: RemoteNode) {
 }
 
 export function toRemoteNode(file: DriveApiFile): RemoteNode {
-	return {
+	const node: RemoteNode = {
 		id: file.id,
 		version: file.version,
 		name: file.name,
@@ -46,6 +50,8 @@ export function toRemoteNode(file: DriveApiFile): RemoteNode {
 		size: file.size ? Number(file.size) : 0,
 		trashed: Boolean(file.trashed),
 	};
+	if (file.headRevisionId !== undefined) node.headRevisionId = file.headRevisionId;
+	return node;
 }
 
 /**

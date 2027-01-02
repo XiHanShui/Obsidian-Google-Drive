@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { createInMemoryEnv } from './vault';
 import { GoogleDriveClient } from '../src/drive/client';
+import { DRIVE_FOLDER_MIME, type DriveApiFile, type DriveChangeItem } from '../src/drive/tree';
 import { SyncStore } from '../src/state/sync-store';
 import { runSync, type SyncExecutorOptions } from '../src/sync/executor';
 import { checkHealth } from '../src/sync/health';
@@ -23,6 +24,19 @@ function node(name: string, text: string): RemoteNode {
 	};
 }
 
+function apiFile(item: RemoteNode): DriveApiFile {
+	return {
+		id: item.id, name: item.name, parents: [item.parentId],
+		mimeType: item.type === 'folder' ? DRIVE_FOLDER_MIME : 'text/markdown',
+		md5Checksum: item.md5 || undefined, modifiedTime: item.modifiedTime,
+		size: String(item.size), trashed: item.trashed, version: item.version,
+	};
+}
+
+function cloudChanges(cloud: Record<string, string>): DriveChangeItem[] {
+	return Object.entries(cloud).map(([n, v]) => ({ fileId: n, file: apiFile(node(n, v)) }));
+}
+
 function setup(local: Record<string, string> = {}, cloud: Record<string, string> = {}) {
 	const env = createInMemoryEnv(local, []);
 	const store = new SyncStore(env.adapter as never, '.obsidian', 'test');
@@ -36,12 +50,13 @@ function setup(local: Record<string, string> = {}, cloud: Record<string, string>
 		verifyFolderExists: vi.fn(async () => true),
 		getStartPageToken: vi.fn(async () => 'old'),
 		checkCursor: vi.fn(async () => undefined),
-		listChanges: vi.fn(async () => ({ changes: [], newStartPageToken: 'new' })),
+		listChanges: vi.fn(async (): Promise<{ changes: DriveChangeItem[]; newStartPageToken: string }> => ({ changes: [], newStartPageToken: 'new' })),
 		listChildren: vi.fn(async (_parent?: string) => Object.entries(cloud).map(([n, v]) => node(n, v))),
 		listSubtree: vi.fn(async () => Object.fromEntries(Object.entries(cloud).map(([n, v]) => [n, node(n, v)]))),
 		downloadFile: vi.fn(async (id: string) => bytes(cloud[id]!)),
 		requireUnchanged: vi.fn(async (_expected: RemoteNode): Promise<void> => {}),
 		uploadFile: vi.fn(async (name: string, _parent: string, data: ArrayBuffer) => write(name, data)),
+		copyFile: vi.fn(async (id: string, name: string, _parent: string) => write(name, bytes(cloud[id]!))),
 		updateFile: vi.fn(async (id: string, data: ArrayBuffer) => write(id, data)),
 		trashFile: vi.fn(),
 	};
@@ -301,39 +316,51 @@ it('reports completed transfers when the last conflict write fails and retries o
 		return 'sync';
 	} });
 	expect(retry).toMatchObject({ status: 'ok', uploads: 1, downloads: 0 });
-	expect(drive.uploadFile).toHaveBeenCalledOnce();
+	expect(drive.copyFile).toHaveBeenCalledOnce();
+	expect(drive.uploadFile).not.toHaveBeenCalled();
+	expect(drive.listChildren).not.toHaveBeenCalled();
 	expect(drive.downloadFile).toHaveBeenCalledOnce();
 	expect(cloud['a.md']).toBe('mine');
 });
 
-it.each(['local', 'Drive'])('keeps the Drive original when the %s conflict copy changes during upload', async side => {
-	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
-	const upload = drive.uploadFile.getMockImplementation()!;
-	drive.uploadFile.mockImplementationOnce(async (name, parent, content) => {
-		const uploaded = await upload(name, parent, content);
-		if (side === 'local') await adapter.write(name, 'edited');
-		else cloud[name] = 'edited';
-		return uploaded;
+it.each(['local', 'Drive'])('keeps the Drive original when the %s conflict copy changes during copy creation', async side => {
+	const { run, app, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	let localWritten!: () => void;
+	const wroteLocal = new Promise<void>(resolve => { localWritten = resolve; });
+	const createBinary = app.vault.createBinary.getMockImplementation()!;
+	app.vault.createBinary.mockImplementationOnce(async (...args) => {
+		const created = await createBinary(...args);
+		localWritten();
+		return created;
 	});
-	drive.requireUnchanged.mockImplementation(async expected => {
-		if (md5String(cloud[expected.name]!) !== expected.md5) throw new Error('Drive file changed');
+	const copyFile = drive.copyFile.getMockImplementation()!;
+	drive.copyFile.mockImplementationOnce(async (id, name, parent) => {
+		const created = await copyFile(id, name, parent);
+		if (side === 'local') {
+			await wroteLocal;
+			await adapter.write(name, 'edited');
+			return created;
+		}
+		cloud[name] = 'edited';
+		return { ...created, md5: md5String('edited') };
 	});
 	const result = await run();
 	const copy = result.conflicts[0]!;
-	expect(result).toMatchObject({ status: 'partial', uploads: 1, downloads: 1, errors: ['a.md'] });
+	expect(result).toMatchObject({ status: 'partial', uploads: side === 'local' ? 1 : 0, downloads: 1, errors: ['a.md'] });
 	expect(await adapter.read(copy)).toBe(side === 'local' ? 'edited' : 'theirs');
 	expect(await adapter.read('a.md')).toBe('mine');
 	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: side === 'Drive' ? 'edited' : 'theirs' });
 });
 
-it('retains a verified local conflict copy across a failed first upload without duplicating it', async () => {
+it('retains a verified local conflict copy across a failed first copy without duplicating it', async () => {
 	const { run, drive, cloud, adapter } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
-	drive.uploadFile.mockRejectedValueOnce(new Error('Offline'));
+	drive.copyFile.mockRejectedValueOnce(new Error('Offline'));
 	const partial = await run();
 	expect(partial).toMatchObject({ status: 'partial', uploads: 0, downloads: 1 });
 	const path = partial.conflicts[0]!;
 	expect(await adapter.read(path)).toBe('theirs');
 	expect(await run()).toMatchObject({ status: 'ok', uploads: 2, downloads: 0 });
+	expect(drive.uploadFile).not.toHaveBeenCalled();
 	expect(cloud).toEqual({ 'a.md': 'mine', [path]: 'theirs' });
 });
 
@@ -350,7 +377,9 @@ it('syncs a note independently and leaves the unreadable attachment pending for 
 	expect(await run({ onlyFile: 'a.md' })).toMatchObject({ status: 'ok', uploads: 1 });
 	expect(cloud).toEqual({ 'a.md': 'local', 'b.bin': 'b' });
 	expect((await store.load()).lastSyncAt).toBe(saved.lastSyncAt);
-	expect(drive.listChanges).not.toHaveBeenCalled();
+	expect((await store.load()).changesPageToken).toBe(saved.changesPageToken);
+	expect(drive.listChanges).toHaveBeenCalledOnce();
+	expect(drive.listChildren).not.toHaveBeenCalled();
 	read.mockReset();
 	expect(await run()).toMatchObject({ uploads: 1 });
 	expect(cloud['b.bin']).toBe('pending');
@@ -366,27 +395,28 @@ it('uploads an untracked note but sends a possible local rename to vault review'
 	expect(cloud).toEqual({ 'old.md': 'original', 'new.md': 'new note' });
 });
 
-it('does not replace a note if Drive changes revision during the download', async () => {
+it('does not replace a note if the downloaded body fails checksum verification', async () => {
 	const { run, drive, cloud, adapter } = setup({ 'a.md': 'base' });
 	await run();
 	cloud['a.md'] = 'from Drive';
-	let version = '1';
-	drive.listChildren.mockImplementation(async () => [{ ...node('a.md', cloud['a.md']!), version }]);
-	drive.downloadFile.mockImplementation(async () => {
-		version = '2';
-		return bytes('from Drive');
-	});
+	drive.listChanges.mockResolvedValue({ changes: cloudChanges(cloud), newStartPageToken: 'new' });
+	drive.downloadFile.mockResolvedValueOnce(bytes('corrupted'));
 	expect(await run({ onlyFile: 'a.md' })).toMatchObject({ status: 'partial', downloads: 0 });
 	expect(await adapter.read('a.md')).toBe('base');
+	expect(drive.listChildren).not.toHaveBeenCalled();
 });
 
-it('rechecks the destination before creating a new file when a duplicate arrives', async () => {
+it('detects a newly arrived remote file via incremental changes before creating a duplicate', async () => {
 	const { run, drive, adapter, cloud } = setup();
 	await run();
 	await adapter.write('draft.md', 'local draft');
-	drive.listChildren.mockResolvedValueOnce([]).mockResolvedValue([node('draft.md', 'remote draft')]);
-	expect(await run({ onlyFile: 'draft.md' })).toMatchObject({ status: 'partial', uploads: 0 });
-	expect(cloud).toEqual({});
+	cloud['draft.md'] = 'remote draft';
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
+	const result = await run({ onlyFile: 'draft.md' });
+	expect(result).toMatchObject({ status: 'ok', uploads: 2, downloads: 1 });
+	expect(cloud['draft.md']).toBe('local draft');
+	expect(cloud[result.conflicts[0]!]).toBe('remote draft');
+	expect(await adapter.read(result.conflicts[0]!)).toBe('remote draft');
 });
 
 it('keeps both edits and never overwrites an unindexed Drive conflict copy', async () => {
@@ -394,6 +424,7 @@ it('keeps both edits and never overwrites an unindexed Drive conflict copy', asy
 	await run();
 	await adapter.write('a.md', 'local');
 	cloud['a.md'] = 'remote';
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
 	const time = new Date('2026-05-01T01:02:03Z');
 	vi.useFakeTimers({ now: time });
 	try {
@@ -421,13 +452,22 @@ it('blocks a missing checksum, lost access, duplicate target and paused or exclu
 	await adapter.write('a.md', 'mine');
 	const onlyFile = 'a.md';
 	const original = node(onlyFile, 'base');
-	drive.listChildren.mockResolvedValueOnce([{ ...original, md5: '' }]);
+	drive.listChanges.mockResolvedValueOnce({
+		changes: [{ fileId: original.id, file: apiFile({ ...original, md5: '' }) }],
+		newStartPageToken: 'new',
+	});
 	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
-	drive.listChildren.mockResolvedValueOnce([]);
+	drive.listChanges.mockResolvedValueOnce({
+		changes: [{ fileId: original.id, removed: true }],
+		newStartPageToken: 'new',
+	});
 	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
-	drive.listChildren.mockResolvedValueOnce([original, { ...original, id: 'other' }]);
+	drive.listChanges.mockResolvedValueOnce({
+		changes: [{ fileId: 'other', file: apiFile({ ...original, id: 'other' }) }],
+		newStartPageToken: 'new',
+	});
 	await expect(run({ onlyFile })).rejects.toThrow(/ambiguous/i);
-	drive.requireUnchanged.mockRejectedValueOnce(new Error('access denied'));
+	drive.listChanges.mockRejectedValueOnce(new Error('access denied'));
 	await expect(run({ onlyFile })).rejects.toThrow(/access denied/i);
 	options.settings.pausedPaths = [onlyFile];
 	await expect(run({ onlyFile })).rejects.toThrow(/paused/i);
@@ -443,7 +483,10 @@ it('requires fresh approval for a changed Drive revision with unchanged metadata
 	await run();
 	await adapter.write('a.md', 'edit');
 	let version = '1';
-	drive.listChildren.mockImplementation(async () => [{ ...node('a.md', 'base'), version }]);
+	drive.listChanges.mockImplementation(async () => ({
+		changes: [{ fileId: 'a.md', file: apiFile({ ...node('a.md', 'base'), version }) }],
+		newStartPageToken: 'new',
+	}));
 	expect(await run({ onlyFile: 'a.md', preview: true, review: async ({ changed }) => {
 		version = '2';
 		return changed ? false : 'sync';
@@ -461,12 +504,19 @@ it('downloads only the selected nested note and stops for a folder move or local
 	await run();
 	const change = { ...node('a.md', 'edit'), parentId: dir.id };
 	let current = change;
-	drive.listChildren.mockImplementation(async parent => parent === 'root' ? [dir] : [current]);
+	drive.listChanges.mockImplementation(async () => ({
+		changes: [{ fileId: current.id, file: apiFile(current) }],
+		newStartPageToken: 'new',
+	}));
 	drive.downloadFile.mockResolvedValueOnce(bytes('edit'));
 	expect(await run({ onlyFile })).toMatchObject({ status: 'ok', downloads: 1 });
+	expect(drive.listChildren).not.toHaveBeenCalled();
 	expect(await adapter.read(onlyFile)).toBe('edit');
 	const original = await store.load();
-	drive.listChildren.mockResolvedValueOnce([{ ...dir, name: 'moved' }]);
+	drive.listChanges.mockResolvedValueOnce({
+		changes: [{ fileId: dir.id, file: apiFile({ ...dir, name: 'moved' }) }],
+		newStartPageToken: 'new',
+	});
 	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
 	expect(await store.load()).toEqual(original);
 	current = a;
@@ -493,7 +543,8 @@ it.each(['copy', 'original'])('reuses the same conflict copy after a failed %s u
 	const onlyFile = 'a.md';
 	await adapter.write(onlyFile, 'mine');
 	cloud[onlyFile] = 'remote';
-	if (failure === 'copy') drive.uploadFile.mockRejectedValueOnce(new Error('offline'));
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
+	if (failure === 'copy') drive.copyFile.mockRejectedValueOnce(new Error('offline'));
 	else drive.updateFile.mockRejectedValueOnce(new Error('offline'));
 	const first = await run({ onlyFile });
 	expect(first.status).toBe('partial');
@@ -648,11 +699,21 @@ it('protects completed files when a parallel download is still in flight at unlo
 	expect(await adapter.read('slow')).toBe('later');
 });
 
-it('rechecks both sides after an interrupted conflict upload without creating another copy', async () => {
-	const { run, drive, cloud, adapter, store } = setup({ 'a.md': 'my edit' }, { 'a.md': 'Drive edit' });
+it('rechecks both sides after an interrupted conflict copy without creating another copy', async () => {
+	const { run, app, drive, cloud, adapter, store } = setup({ 'a.md': 'my edit' }, { 'a.md': 'Drive edit' });
 	const stop = new AbortController();
-	drive.uploadFile.mockImplementationOnce(async (name, _parent, content) => {
-		cloud[name] = new TextDecoder().decode(content);
+	let localWritten!: () => void;
+	const wroteLocal = new Promise<void>(resolve => { localWritten = resolve; });
+	const createBinary = app.vault.createBinary.getMockImplementation()!;
+	app.vault.createBinary.mockImplementationOnce(async (...args) => {
+		const created = await createBinary(...args);
+		localWritten();
+		return created;
+	});
+	const copyFile = drive.copyFile.getMockImplementation()!;
+	drive.copyFile.mockImplementationOnce(async (id, name, parent) => {
+		await copyFile(id, name, parent);
+		await wroteLocal;
 		stop.abort(new Error('unloaded'));
 		throw new Error('Lost response');
 	});
@@ -666,16 +727,17 @@ it('rechecks both sides after an interrupted conflict upload without creating an
 	expect(await retry()).toMatchObject({ status: 'partial', uploads: 0, downloads: 0 });
 	expect(await retry()).toMatchObject({ status: 'ok', uploads: 1, downloads: 0 });
 	expect(await retry()).toMatchObject({ status: 'ok', uploads: 0, downloads: 0 });
-	expect(drive.uploadFile).toHaveBeenCalledOnce();
+	expect(drive.copyFile).toHaveBeenCalledOnce();
+	expect(drive.uploadFile).not.toHaveBeenCalled();
 	expect(drive.downloadFile).toHaveBeenCalledOnce();
 	expect(cloud).toEqual({ 'a.md': 'my edit', [copy]: 'Drive edit' });
 });
 
 it('keeps a verified conflict copy when a retry pauses before updating the original', async () => {
 	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
-	const upload = drive.uploadFile.getMockImplementation()!;
-	drive.uploadFile.mockImplementationOnce(async (name, parent, content) => {
-		await upload(name, parent, content);
+	const copyFile = drive.copyFile.getMockImplementation()!;
+	drive.copyFile.mockImplementationOnce(async (id, name, parent) => {
+		await copyFile(id, name, parent);
 		throw new Error('Lost response');
 	});
 	const first = await run();
@@ -829,8 +891,9 @@ it.each([
 	await run();
 	await adapter.write(onlyFile, 'mine');
 	cloud[onlyFile] = 'theirs';
-	drive.uploadFile.mockImplementationOnce(async (name, _parent, content) => {
-		cloud[name] = new TextDecoder().decode(content);
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
+	drive.copyFile.mockImplementationOnce(async (id, name) => {
+		cloud[name] = cloud[id]!;
 		throw new Error('response lost');
 	});
 	const restart = (mode: string) => run({
@@ -857,20 +920,41 @@ it.each([
 	await run();
 	await adapter.write(onlyFile, 'mine');
 	cloud[onlyFile] = 'theirs';
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
 	drive.updateFile.mockRejectedValueOnce(new Error('offline'));
 	const first = await run({ forceFullScan: true });
 	expect(first.status).toBe('partial');
 	const copy = first.conflicts[0]!;
-	drive.requireUnchanged.mockImplementation(async item => {
-		if (item.id !== copy) return;
-		if (change === 'edited') cloud[copy] = 'edited';
-		const siblings = change === 'edited' ? [node(copy, 'edited')]
-			: [node(copy, 'theirs'), { ...node(copy, 'other'), id: 'duplicate' }];
-		drive.listChildren.mockResolvedValue([node(onlyFile, 'theirs'), ...siblings]);
-	});
+	if (change === 'edited') {
+		cloud[copy] = 'edited';
+	} else {
+		drive.listChanges.mockResolvedValue({
+			changes: [
+				...cloudChanges(cloud),
+				{ fileId: 'duplicate', file: apiFile({ ...node(copy, 'other'), id: 'duplicate' }) },
+			],
+			newStartPageToken: 'new',
+		});
+	}
 	const store = new SyncStore(adapter as never, '.obsidian', 'test');
-	expect(await run({ onlyFile: scope === 'file' ? onlyFile : undefined, store }))
-		.toMatchObject({ status: 'partial', uploads: 0, downloads: 0 });
+	if (change === 'ambiguous' || scope === 'file') {
+		await expect(run({ onlyFile: scope === 'file' ? onlyFile : undefined, store })).rejects.toThrow(/duplicate|changed/i);
+	} else {
+		// Vault sync sees the edited copy as modified rather than reusing it as the verified conflict copy.
+		const retried = await run({
+			store,
+			preview: true,
+			review: async ({ plan }) => {
+				const conflict = plan.actions.find(
+					(a): a is Extract<typeof a, { kind: 'conflict' }> => a.kind === 'conflict' && a.path === onlyFile,
+				);
+				expect(conflict?.copyId).toBeUndefined();
+				expect(conflict?.copyPath).not.toBe(copy);
+				return false;
+			},
+		});
+		expect(retried.status).toBe('cancelled');
+	}
 	expect(cloud).toEqual({ [onlyFile]: 'theirs', [copy]: change === 'edited' ? 'edited' : 'theirs' });
 	expect(await adapter.read(onlyFile)).toBe('mine');
 });
@@ -905,12 +989,22 @@ it('limits failure receipts to three affected paths and three copies while prese
 	expect(summary.length).toBeLessThanOrEqual(1200);
 });
 
-it.each(['original', 'copy'])('preserves a late local %s edit during Drive verification of a conflict update', async edit => {
-	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
-	drive.requireUnchanged.mockImplementation(async item => {
-		if (item.id !== 'a.md') return;
-		const copy = Object.keys(cloud).find(name => name !== 'a.md');
-		if (copy) await adapter.write(edit === 'copy' ? copy : 'a.md', 'edited');
+it.each(['original', 'copy'])('preserves a late local %s edit during conflict update', async edit => {
+	const { run, app, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	let localWritten!: () => void;
+	const wroteLocal = new Promise<void>(resolve => { localWritten = resolve; });
+	const createBinary = app.vault.createBinary.getMockImplementation()!;
+	app.vault.createBinary.mockImplementationOnce(async (...args) => {
+		const created = await createBinary(...args);
+		localWritten();
+		return created;
+	});
+	const copyFile = drive.copyFile.getMockImplementation()!;
+	drive.copyFile.mockImplementationOnce(async (id, name, parent) => {
+		const created = await copyFile(id, name, parent);
+		await wroteLocal;
+		await adapter.write(edit === 'copy' ? name : 'a.md', 'edited');
+		return created;
 	});
 	const result = await run();
 	const copy = result.conflicts[0]!;
@@ -937,48 +1031,57 @@ it('requires fresh approval if a saved conflict copy has a different Drive revis
 	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: 'theirs' });
 });
 
-it('does not upload over a Drive destination occupied while creating the local copy', async () => {
-	const { run, app, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
-	const create = app.vault.createBinary.getMockImplementation()!;
-	app.vault.createBinary.mockImplementationOnce(async (...args) => {
-		const file = await create(...args);
-		cloud[file.path] = 'other';
-		return file;
+it('does not overwrite the Drive original when server-side copy returns an unverified checksum', async () => {
+	const { run, drive, adapter, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+	const copyFile = drive.copyFile.getMockImplementation()!;
+	drive.copyFile.mockImplementationOnce(async (id, name, parent) => {
+		const created = await copyFile(id, name, parent);
+		return { ...created, md5: '' };
 	});
 	const result = await run();
 	const copy = result.conflicts[0]!;
 	expect(result).toMatchObject({ status: 'partial', uploads: 0 });
-	expect(cloud).toEqual({ 'a.md': 'theirs', [copy]: 'other' });
+	expect(cloud['a.md']).toBe('theirs');
 	expect(await adapter.read(copy)).toBe('theirs');
 	expect(await adapter.read('a.md')).toBe('mine');
 });
 
-it('leaves a recovery copy excluded when it changes during the destination check', async () => {
-	const { run, adapter, drive, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
+it('leaves a recovery copy excluded when it changes right before moving it into place', async () => {
+	const { run, app, adapter, drive, cloud } = setup({ 'a.md': 'mine' }, { 'a.md': 'theirs' });
 	const copy = (await run({ review: async () => 'receive' })).conflicts[0]!;
-	drive.listChildren.mockImplementationOnce(async () => {
-		await adapter.write(copy, 'edited');
-		return [node('a.md', 'theirs')];
+	const readBinary = app.vault.readBinary.getMockImplementation()!;
+	let reads = 0;
+	app.vault.readBinary.mockImplementation(async file => {
+		const data = await readBinary(file);
+		// 前两次分别为预览前/确认后的扫描阶段，第 3 次是执行阶段 moveRecovery 前的 local.verify('a.md')。
+		if (file.path === 'a.md' && ++reads === 3) {
+			await adapter.write(copy, 'edited');
+		}
+		return data;
 	});
 	expect(await run()).toMatchObject({ status: 'partial', moves: 0, uploads: 0 });
+	expect(drive.copyFile).not.toHaveBeenCalled();
 	expect(await adapter.read(copy)).toBe('edited');
 	expect(await adapter.read('a.md')).toBe('mine');
 	expect(cloud).toEqual({ 'a.md': 'theirs' });
 });
 
-it.each(['vault', 'file'])('stops %s sync when a new conflict copy becomes ambiguous after upload', async scope => {
+it.each(['vault', 'file'])('stops %s sync without updating the original when server-side copy fails verification', async scope => {
 	const onlyFile = 'a.md';
 	const { run, adapter, drive, cloud } = setup({ [onlyFile]: 'base' });
 	await run();
 	await adapter.write(onlyFile, 'mine');
 	cloud[onlyFile] = 'theirs';
-	drive.requireUnchanged.mockImplementation(async item => {
-		if (item.id !== onlyFile)
-			drive.listChildren.mockResolvedValue([node(onlyFile, 'theirs'), item, { ...item, id: 'duplicate' }]);
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
+	const copyFile = drive.copyFile.getMockImplementation()!;
+	drive.copyFile.mockImplementationOnce(async (id, name, parent) => {
+		const created = await copyFile(id, name, parent);
+		return { ...created, md5: md5String('mismatch') };
 	});
 	const result = await run(scope === 'file' ? { onlyFile } : { forceFullScan: true });
-	expect(result).toMatchObject({ status: 'partial', uploads: 1 });
-	expect(cloud).toEqual({ [onlyFile]: 'theirs', [result.conflicts[0]!]: 'theirs' });
+	expect(result).toMatchObject({ status: 'partial', uploads: 0 });
+	expect(drive.listChildren).not.toHaveBeenCalled();
+	expect(cloud[onlyFile]).toBe('theirs');
 	expect(await adapter.read(onlyFile)).toBe('mine');
 });
 
@@ -988,7 +1091,11 @@ it.each(['file', 'vault'])('does not reuse a copy of an earlier Drive revision o
 	let version = '1';
 	drive.listSubtree.mockImplementation(async () => Object.fromEntries(Object.entries(cloud).map(([id, content]) =>
 		[id, { ...node(id, content), version: id === onlyFile ? version : '1' }])));
-	drive.listChildren.mockImplementation(async () => Object.values(await drive.listSubtree()));
+	const update = drive.updateFile.getMockImplementation()!;
+	drive.updateFile.mockImplementation(async (id, data) => ({
+		...await update(id, data),
+		version: String(Number(version) + 1),
+	}));
 	drive.updateFile.mockRejectedValueOnce(new Error('offline'));
 	const initial = await run();
 	expect(initial.status).toBe('partial');
@@ -1017,3 +1124,46 @@ it.each(['before', 'after'])('reuses a received conflict copy after unload %s it
 	expect(await adapter.exists(received.conflicts[0]!)).toBe(false);
 	expect(Object.values(cloud).sort()).toEqual(['mine', 'theirs']);
 });
+
+it.each(['merge', 'preview', 'disabled', 'overlap', 'edit during backup', 'cold start'])(
+	'preserves both originals on a Markdown conflict · %s', async mode => {
+		const base = 'top\nunchanged\nbottom';
+		const mine = 'local\nunchanged\nbottom';
+		const theirs = mode === 'overlap' ? 'other\nunchanged\nbottom' : 'top\nunchanged\nremote';
+		const { run, drive, adapter, cloud, files, app, store } = setup({ 'a.md': base });
+		const settings = { ...DEFAULT_SETTINGS, autoMergeMarkdown: mode !== 'disabled' };
+		await run({ settings });
+		await adapter.write('a.md', mine);
+		cloud['a.md'] = theirs;
+		drive.listChanges.mockResolvedValue({ changes: [{
+			fileId: 'a.md', file: { id: 'a.md', name: 'a.md', parents: ['root'], mimeType: 'text/markdown',
+				md5Checksum: md5String(theirs), size: String(theirs.length), modifiedTime: node('a.md', theirs).modifiedTime },
+		}] as never[], newStartPageToken: 'new' });
+		if (mode === 'edit during backup') {
+			const create = app.vault.createBinary.getMockImplementation()!;
+			app.vault.createBinary.mockImplementation(async (...args) => {
+				if (args[0].startsWith(RECOVERY_DIR + '/')) await adapter.write('a.md', 'late');
+				return create(...args);
+			});
+		}
+		if (mode === 'cold start') store.markdown.clear();
+		const result = await run({ settings, preview: mode === 'preview' });
+		const copy = result.conflicts[0]!;
+		expect(await adapter.read(copy)).toBe(theirs);
+		expect(cloud[copy]).toBe(theirs);
+		const backup = [...files.keys()].find(name => name.startsWith(RECOVERY_DIR + '/'));
+		if (mode === 'merge' || mode === 'edit during backup') expect(await adapter.read(backup!)).toBe(mine);
+		else expect(backup).toBeUndefined();
+		if (mode === 'edit during backup') {
+			expect(result.status).toBe('partial');
+			expect(await adapter.read('a.md')).toBe('late');
+			expect(cloud['a.md']).toBe(theirs);
+			return;
+		}
+		const expected = mode === 'merge' ? 'local\nunchanged\nremote' : mine;
+		expect(result.merged).toEqual(mode === 'merge' ? ['a.md'] : undefined);
+		expect(await adapter.read('a.md')).toBe(expected);
+		expect(cloud['a.md']).toBe(expected);
+		expect((await store.load()).base['a.md']?.md5).toBe(md5String(expected));
+	},
+);

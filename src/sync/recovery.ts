@@ -1,18 +1,23 @@
 import type { App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
+import { remoteFileAt } from '../drive/tree';
 import type { RemoteFileEntry } from '../types';
 import { md5 } from '../utils/md5';
-import { RECOVERY_DIR, recoveryPath, numberedRecoveryPath, syncFilter } from '../utils/path';
+import { writeRecoveryCopy } from './recovery-copy';
+export { writeRecoveryCopy } from './recovery-copy';
+import { syncFilter } from '../utils/path';
 import type { SyncContext } from './prepare';
-import { lookupTargetFile } from './target-file';
+import { resolveRemoteTarget } from './remote';
 
 export async function cloudFile(options: SyncContext, path: string) {
-	const { app, store, settings, pluginId } = options;
-	const filter = syncFilter(app.vault.configDir, pluginId, { ...settings, pausedPaths: [] });
-	if (!filter(path, 'file')) throw new Error('This file is excluded from sync.');
-	const { file } = await lookupTargetFile(options, await store.load(), path);
-	if (!file) throw new Error('Drive file missing. Preview vault sync.');
-	return file;
+	const { app, drive, store, settings, pluginId, signal } = options;
+	if (!syncFilter(app.vault.configDir, pluginId, { ...settings, pausedPaths: [] })(path, 'file'))
+		throw new Error('This file is excluded from sync.');
+	const { node } = await resolveRemoteTarget(options, await store.load(), path);
+	if (!node) throw new Error('Drive file missing. Preview vault sync.');
+	const verified = (await drive.requireUnchanged(node)) ?? node;
+	signal?.throwIfAborted();
+	return { ...remoteFileAt(verified, path), version: verified.version };
 }
 
 async function readCopy(drive: GoogleDriveClient, remote: RemoteFileEntry) {
@@ -37,25 +42,21 @@ export async function saveRecoveryCopy(
 	return writeRecoveryCopy(app, remote.path, await readCopy(drive, remote), check, approvedPath);
 }
 
-export async function writeRecoveryCopy(
-	app: App, source: string, data: ArrayBuffer, check: () => void, approvedPath?: string,
-) {
-	const { vault } = app;
-	if (vault.configDir.toLowerCase() === RECOVERY_DIR.toLowerCase())
-		throw new Error('The recovery destination is the configuration directory.');
-	check();
-	if (!await vault.adapter.exists(RECOVERY_DIR)) {
-		check();
-		await vault.createFolder(RECOVERY_DIR);
-	}
-	const preferred = approvedPath ?? recoveryPath(source);
-	let path = preferred;
-	for (let n = 2; await vault.adapter.exists(path); n++) {
-		check();
-		if (approvedPath) throw new Error('Recovery destination changed. Preview again.');
-		path = numberedRecoveryPath(preferred, n);
-	}
-	check();
-	await vault.createBinary(path, data);
-	return path;
+type Revision = import('../drive/client').DriveRevision;
+
+export function canRestore(revision: Revision) {
+	const size = Number(revision.size);
+	return revision.keepForever === true && !!revision.md5Checksum && !!revision.id &&
+		!!revision.size && Number.isSafeInteger(size) && size >= 0 && size <= 10 * 1024 * 1024;
+}
+
+export async function readRevision(options: SyncContext, file: RemoteFileEntry, id: string, revision: Revision) {
+	if (id !== file.id || !canRestore(revision)) throw new Error('Revision unavailable.');
+	const data = await options.drive.downloadRevision(id, revision.id);
+	options.signal?.throwIfAborted();
+	if (data.byteLength !== Number(revision.size) || md5(data) !== revision.md5Checksum)
+		throw new Error('Revision checksum mismatch.');
+	const current = await cloudFile(options, file.path);
+	if (current.id !== id || current.parentId !== file.parentId) throw new Error('File changed.');
+	return data;
 }

@@ -6,7 +6,9 @@ import type { localFiles } from './local';
 import { applyReceiptChoice } from './receive-only';
 import { requireRoot, ROOT_ERROR, SyncCheckError } from './remote';
 
-export type Tool = { kind: 'health'; mode: 'quick' | 'deep' } | { kind: 'view' | 'recover' | 'open'; path: string };
+export type Tool = { kind: 'history'; path: string; id?: string; token?: string } |
+	{ kind: 'restore'; path: string; id: string; revision: import('../drive/client').DriveRevision } |
+	{ kind: 'health'; mode: 'quick' | 'deep' } | { kind: 'view' | 'recover' | 'open'; path: string };
 export type Decision = { config: ConfigChoices } | 'receive' | 'sync' | 'create' | false;
 export interface ReviewData {
 	compareConfig: (path: string) => ReturnType<typeof compareConfig>;
@@ -32,6 +34,7 @@ export interface SyncExecutorOptions extends Omit<SyncContext, 'accountId'> {
 	preview?: boolean;
 	review?: (data: ReviewData) => Promise<Decision>;
 	onCommitted?: (base: SyncState['base']) => Promise<void> | undefined;
+	onBootstrapSnapshotDue?: (hadVaultChanges: boolean) => void;
 }
 
 async function reviewChoice(
@@ -99,7 +102,7 @@ function reviewEffects(data: Prepared, decision: Exclude<Decision, false>) {
 		}
 	}
 	const signature = JSON.stringify([
-		typeof decision === 'object' ? 'sync' : decision, versions.sort(), data.targetFile?.nodes,
+		typeof decision === 'object' ? 'sync' : decision, versions.sort(),
 		state.rootFolderId, state.revision, state.target, state.pendingMerge, data.checkpoint.folderName,
 		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
 		plan.summary.skipped,
@@ -108,7 +111,7 @@ function reviewEffects(data: Prepared, decision: Exclude<Decision, false>) {
 }
 
 async function recheckAccount(auth: SyncExecutorOptions['auth'], accountId: string) {
-	if (await auth.getAccountId(true) !== accountId)
+	if (await auth.getAccountId() !== accountId)
 		throw new Error('Google account changed. Preview again.');
 }
 
@@ -117,7 +120,7 @@ export async function approvedTool(
 ) {
 	const accountId = await auth.getAccountId(true);
 	context.signal?.throwIfAborted();
-	if (context.settings.automaticPause && tool.kind === 'recover') {
+	if (context.settings.automaticPause && (tool.kind === 'recover' || tool.kind === 'restore')) {
 		if (!await confirmRecovery(tool.path)) return;
 		context.signal?.throwIfAborted();
 		await recheckAccount(auth, accountId);
@@ -187,19 +190,21 @@ export async function approvedSync(request: SyncExecutorOptions) {
 	const { auth, drive, review, signal } = request;
 	const saved = request.loaded ?? await request.store.load();
 	if (saved.pendingMerge && !request.allowInitial) return 'paused' as const;
-	const fresh = !!request.onlyFile || !!request.resumeAutomatic;
-	const accountId = await auth.getAccountId(fresh);
+	const accountId = await auth.getAccountId();
 	signal?.throwIfAborted();
-	const options = { ...request, accountId };
+	const options = {
+		...request, accountId,
+		folderRename: request.preview || request.resumeAutomatic || request.settings.automaticPause ? undefined : request.folderRename,
+		canShortCircuitIdle: request.preview || request.resumeAutomatic || request.settings.automaticPause ? false : request.canShortCircuitIdle,
+	};
 	const copyDate = new Date();
 	let current = await prepareSync(options, saved, copyDate);
 	if (options.pauseRequested?.()) return;
 	if (request.resumeAutomatic) await verifyReviewRoot(drive, current);
 	if (!requiresReview(current, request)) {
-		// 空闲增量只查游标。直接执行的写入也要验证当前账号。
-		if (!fresh && hasChanges(current.plan)) await recheckAccount(auth, accountId);
+		if (hasChanges(current.plan)) await recheckAccount(auth, accountId);
 		if (options.pauseRequested?.()) return;
-		return current;
+		return { ...current, direct: true };
 	}
 	if (!review) return;
 	await verifyReviewRoot(drive, current);
@@ -218,6 +223,7 @@ export async function approvedSync(request: SyncExecutorOptions) {
 		current = await prepareSync(options, latest, copyDate, before.paths);
 		if (reviewedRoot && !current.state.rootFolderId) throw new SyncCheckError(ROOT_ERROR);
 		await verifyReviewRoot(drive, current);
+		await recheckAccount(auth, accountId);
 		signal?.throwIfAborted();
 		if (options.pauseRequested?.()) return;
 		const after = reviewEffects(current, decision);

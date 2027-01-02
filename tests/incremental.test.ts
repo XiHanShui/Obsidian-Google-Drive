@@ -64,3 +64,21 @@ it('falls back to the full tree for a replacement, remote divergence, or reparen
 	delete local.files['1.md'];
 	expect(changedFiles(state, local)).toBeUndefined();
 });
+
+it('keeps the changedFiles fast path active when a root bootstrap snapshot node is present in remoteNodes', () => {
+	const { state, local } = fixture();
+	state.remoteNodes['snap-id'] = {
+		id: 'snap-id',
+		type: 'file',
+		md5: 'snap-md5',
+		size: 512,
+		name: '.gdrive-sync-bootstrap.v1.gz',
+		parentId: 'root',
+		modifiedTime: 'time',
+		trashed: false,
+	};
+	local.files['25.md']!.md5 = 'updated';
+	const subset = changedFiles(state, local);
+	expect(subset).toBeDefined();
+	expect(Object.keys(subset!.base)).toEqual(['25.md']);
+});

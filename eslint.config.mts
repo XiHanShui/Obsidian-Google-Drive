@@ -21,7 +21,7 @@ export default defineConfig(
 			},
 			parserOptions: {
 				projectService: {
-					allowDefaultProject: ['eslint.config.mts', 'manifest.json', 'vitest.config.ts'],
+					allowDefaultProject: ['eslint.config.mts', 'manifest.json', 'vitest.config.ts', 'tests/settings-dom.mjs'],
 				},
 				tsconfigRootDir: import.meta.dirname,
 				extraFileExtensions: ['.json'],
@@ -30,7 +30,7 @@ export default defineConfig(
 	},
 	...obsidianmd.configs.recommended,
 	{
-		files: ['tests/**/*.ts'],
+		files: ['tests/**/*.ts', 'tests/settings-dom.mjs'],
 		rules: {
 			'@typescript-eslint/unbound-method': 'off',
 			'obsidianmd/no-global-this': 'off',

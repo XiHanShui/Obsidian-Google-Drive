@@ -588,11 +588,14 @@ it.each([true, false])('renames an intact nested directory once, onDrive = %s', 
 	expect(next).toMatchObject({ status: 'ok', moves: 0, deletes: 0, downloads: 0, uploads: 0 });
 });
 
-it('refuses to move a changed remote subtree, keeping the previous checkpoint', async () => {
+it('renames a Drive folder directly without listing its Drive subtree and fails closed on unexpected Drive rename results', async () => {
 	const { drive, move, store, run } = renameFixture(true);
-	drive.listSubtree = async () => ({ extra: node('extra', 'x', 'dir') });
+	const listSubtree = vi.fn(async () => ({ extra: node('extra', 'x', 'dir') }));
+	drive.listSubtree = listSubtree;
+	move.mockResolvedValueOnce({ ...folder, name: 'new', parentId: 'moved-elsewhere' });
 	expect((await run()).status).toBe('partial');
-	expect(move).not.toHaveBeenCalled();
+	expect(listSubtree).not.toHaveBeenCalled();
+	expect(move).toHaveBeenCalledTimes(1);
 	expect(drive.trashFile).not.toHaveBeenCalled();
 	expect((await store.load()).changesPageToken).toBe('token');
 });
@@ -607,30 +610,31 @@ it('keeps the local folder when an empty Drive subfolder appears after a matchin
 	expect(await env.adapter.read('box/nested/b.md')).toBe('second');
 });
 
-it('protects a Drive child added while verifying the local directory after review', async () => {
+it('blocks a Drive folder rename when an untracked local file appears during local directory verification', async () => {
 	const { run, move, env, drive } = renameFixture(true);
+	const listSubtree = vi.fn(drive.listSubtree);
+	drive.listSubtree = listSubtree;
 	const list = env.adapter.list.getMockImplementation()!;
-	const children = await drive.listSubtree() as Record<string, RemoteNode>;
-	drive.listSubtree = async () => ({ ...children });
 	env.adapter.list.mockImplementation(async path => {
-		if (path === 'new') children.late = node('late', 'unreviewed.md', 'dir', 'unreviewed');
+		if (path === 'new') env.files.set('new/untracked.md', { content: bytes('late'), mtime: 2000 });
 		return list(path);
 	});
 	expect(await run({}, { preview: true })).toMatchObject({ status: 'partial', moves: 0 });
+	expect(listSubtree).not.toHaveBeenCalled();
 	expect(move).not.toHaveBeenCalled();
 });
 
-it('keeps the Drive folder when a local child changes during the final subtree check', async () => {
-	const { env, drive, move, run } = renameFixture(true);
-	const listSubtree = drive.listSubtree;
-	drive.listSubtree = async () => {
-		env.files.set('new/nested/b.md', { content: bytes('edited'), mtime: 1000 });
-		return listSubtree();
-	};
+it('keeps the Drive folder when a local child stat changes during directory verification', async () => {
+	const { env, move, run } = renameFixture(true);
+	const list = env.adapter.list.getMockImplementation()!;
+	env.adapter.list.mockImplementation(async path => {
+		if (path === 'new') env.files.set('new/nested/b.md', { content: bytes('edited-longer'), mtime: 2000 });
+		return list(path);
+	});
 	const result = await run({}, { preview: true });
 	expect(result.status).toBe('partial');
 	expect(move).not.toHaveBeenCalled();
-	expect(await env.adapter.read('new/nested/b.md')).toBe('edited');
+	expect(await env.adapter.read('new/nested/b.md')).toBe('edited-longer');
 });
 
 it('does not relocate a hidden local child when receiving a folder rename', async () => {
@@ -642,19 +646,14 @@ it('does not relocate a hidden local child when receiving a folder rename', asyn
 	expect(env.files.has('box/private.md')).toBe(true);
 });
 
-it('detects a same-size edit even with a preserved timestamp and waits for both checks before uploading', async () => {
-	const { drive, run } = fixture({ 'a.md': 'new' });
-	let resolve!: (ok: boolean) => void;
-	const pending = new Promise<boolean>((done) => {
-		resolve = done;
-	});
-	drive.verifyFolderExists.mockImplementation(() => pending);
-	const result = run({}, { dirtyPaths: new Set(['a.md']) });
-	await vi.waitFor(() => expect(drive.requireUnchanged).toHaveBeenCalled());
-	expect(drive.verifyFolderExists).toHaveBeenCalled();
-	expect(drive.updateFile).not.toHaveBeenCalled();
-	resolve(true);
-	expect((await result).uploads).toBe(1);
+it('detects a same-size edit even with a preserved timestamp and uploads optimistically without pre-write GETs', async () => {
+	const { drive, run } = fixture({ 'a.md': 'new' }, [], [['a.md', { ...note, version: '1' }]]);
+	drive.updateFile.mockResolvedValue({ ...node('f', 'a.md', 'root', 'new'), version: '2' });
+	const result = await run({}, { dirtyPaths: new Set(['a.md']) });
+	expect(result.uploads).toBe(1);
+	expect(drive.updateFile).toHaveBeenCalledTimes(1);
+	expect(drive.requireUnchanged).not.toHaveBeenCalled();
+	expect(drive.verifyFolderExists).not.toHaveBeenCalled();
 });
 
 it('loads legacy snapshots and preserves diverged metadata when writing compact checkpoints', async () => {
@@ -719,11 +718,13 @@ it('does not mistake two unpaired empty folders for a proven rename', async () =
 	expect(drive.trashFile).not.toHaveBeenCalled();
 });
 
-it('fails closed if a single update cannot verify the root', async () => {
+it('fails closed if the bound root disappears in changes before a single update', async () => {
 	const { run, drive, store } = fixture({ 'a.md': 'new' });
-	drive.verifyFolderExists.mockResolvedValue(false);
-	const result = await run({}, { dirtyPaths: new Set(['a.md']) });
-	expect(result.status).toBe('partial');
+	drive.listChanges.mockResolvedValue({
+		newStartPageToken: 'next',
+		changes: [{ fileId: 'root', removed: true }],
+	});
+	await expect(run({}, { dirtyPaths: new Set(['a.md']) })).rejects.toThrow(/folder unavailable/);
 	expect(drive.updateFile).not.toHaveBeenCalled();
 	expect((await store.load()).changesPageToken).toBe('token');
 });
@@ -774,11 +775,14 @@ it('reduces a 183-file, ten-folder rename to one write with no delete or upload'
 		files['new/' + parent + '/' + name] = 'note' + i;
 		descendants[child.id] = child;
 	}
-	const { drive, run, store } = fixture(files, folders, entries);
-	drive.listSubtree = async () => descendants;
+	const { drive, run, store, env } = fixture(files, folders, entries);
+	const listSubtree = vi.fn(async () => descendants);
+	drive.listSubtree = listSubtree;
 	const move = vi.fn(async () => ({ ...folder, name: 'new' }));
 	drive.moveOrRename = move;
-	const result = await run({ massDeleteThreshold: 1 });
+	const result = await run({ massDeleteThreshold: 1 }, { folderRename: { from: 'box', to: 'new' } });
+	expect(env.app.vault.readBinary).toHaveBeenCalledTimes(0);
+	expect(listSubtree).not.toHaveBeenCalled();
 	expect(result).toMatchObject({ status: 'ok', moves: 1, movedItems: 193, uploads: 0, downloads: 0, deletes: 0 });
 	expect(move).toHaveBeenCalledExactlyOnceWith('dir', { name: 'new' });
 	expect(drive.trashFile).not.toHaveBeenCalled();
@@ -896,4 +900,34 @@ it.each(['moved', 'inaccessible'])('protects the %s child of a trashed Drive fol
 	await expect(run({}, { forceFullScan: true, review })).rejects.toThrow(/403|unavailable/);
 	expect(review).not.toHaveBeenCalled();
 	expect(await env.adapter.read('box/x.md')).toBe('old');
+});
+
+it('rejects a tracked same-size same-time edit before applying an event-hinted directory rename', async () => {
+	const { env, run, move } = renameFixture(true);
+	env.files.get('new/a.md')!.content = bytes('other');
+	const result = await run({}, {
+		folderRename: { from: 'box', to: 'new' },
+		dirtyPaths: new Set(['new/a.md']),
+		review: async ({ plan }) => {
+			expect(plan.actions.some(a => a.kind === 'renameFolder')).toBe(false);
+			expect(plan.actions.some(a => a.kind === 'uploadCreate' && a.path === 'new/a.md')).toBe(true);
+			return false;
+		},
+	});
+	expect(result.status).toBe('cancelled');
+	expect(move).not.toHaveBeenCalled();
+	expect(await env.adapter.read('new/a.md')).toBe('other');
+});
+
+it('discards a stale folder rename hint before showing any deletion or upload', async () => {
+	const { run, env, move } = renameFixture(true);
+	env.files.get('new/a.md')!.content = bytes('other');
+	await env.adapter.write('extra.md', 'new');
+	const result = await run({}, { folderRename: { from: 'box', to: 'new' }, review: async ({ plan }) => {
+		expect(plan.actions.some(a => a.kind === 'renameFolder')).toBe(false);
+		expect(plan.actions.some(a => a.kind === 'uploadCreate' && a.path === 'new/a.md')).toBe(true);
+		return false;
+	} });
+	expect(result.status).toBe('cancelled');
+	expect(move).not.toHaveBeenCalled();
 });
