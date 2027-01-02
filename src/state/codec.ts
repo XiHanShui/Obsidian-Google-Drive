@@ -167,7 +167,11 @@ export function encodeSnapshot(state: SyncState): string {
 				? [node.id, pIdx, node.name, flags, node.size, node.md5, node.modifiedTime, base!.localMtime]
 				: [node.id, pIdx, node.name, flags, node.size, node.md5, node.modifiedTime];
 		}
-		if (node.version !== undefined) tuple.push(node.version);
+		if (node.headRevisionId !== undefined) {
+			tuple.push(node.version ?? null, node.headRevisionId);
+		} else if (node.version !== undefined) {
+			tuple.push(node.version);
+		}
 		n.push(tuple);
 	}
 
@@ -308,6 +312,28 @@ function decodeV3(disk: DiskStateV3, receipt?: string): { state: SyncState; vers
 		let modifiedTime: string;
 		let localMtime: number | undefined;
 		let version: string | undefined;
+		let headRevisionId: string | undefined;
+
+		const readTrailingRevisionMeta = (baseLen: number) => {
+			const extra = tuple.length - baseLen;
+			if (extra === 0) return;
+			if (extra === 1) {
+				if (typeof tuple[baseLen] !== 'string') throw new Error('Missing or invalid sync metadata.');
+				version = tuple[baseLen];
+				return;
+			}
+			if (extra === 2) {
+				const rawVer = tuple[baseLen];
+				const rawHead = tuple[baseLen + 1];
+				if ((rawVer !== null && typeof rawVer !== 'string') || typeof rawHead !== 'string') {
+					throw new Error('Missing or invalid sync metadata.');
+				}
+				if (rawVer !== null) version = rawVer;
+				headRevisionId = rawHead;
+				return;
+			}
+			throw new Error('Missing or invalid sync metadata.');
+		};
 
 		if (isFolder && !extendedFolder) {
 			const mt = tuple[4];
@@ -316,24 +342,16 @@ function decodeV3(disk: DiskStateV3, receipt?: string): { state: SyncState; vers
 			md5 = '';
 			modifiedTime = mt;
 			if (isConverged) {
-				if (tuple.length !== 6 && tuple.length !== 7) throw new Error('Missing or invalid sync metadata.');
 				const lm = tuple[5];
 				if (typeof lm !== 'number' || !Number.isFinite(lm)) throw new Error('Missing or invalid sync metadata.');
 				localMtime = lm;
-				if (tuple.length === 7) {
-					if (typeof tuple[6] !== 'string') throw new Error('Missing or invalid sync metadata.');
-					version = tuple[6];
-				}
+				readTrailingRevisionMeta(6);
 			} else {
-				if (tuple.length !== 5 && tuple.length !== 6) throw new Error('Missing or invalid sync metadata.');
-				if (tuple.length === 6) {
-					if (typeof tuple[5] !== 'string') throw new Error('Missing or invalid sync metadata.');
-					version = tuple[5];
-				}
+				readTrailingRevisionMeta(5);
 			}
 		} else {
-			const minLen = isConverged ? 8 : 7;
-			if (tuple.length !== minLen && tuple.length !== minLen + 1) {
+			const baseLen = isConverged ? 8 : 7;
+			if (tuple.length < baseLen) {
 				throw new Error('Missing or invalid sync metadata.');
 			}
 			const sz = tuple[4];
@@ -349,14 +367,8 @@ function decodeV3(disk: DiskStateV3, receipt?: string): { state: SyncState; vers
 				const lm = tuple[7];
 				if (typeof lm !== 'number' || !Number.isFinite(lm)) throw new Error('Missing or invalid sync metadata.');
 				localMtime = lm;
-				if (tuple.length === 9) {
-					if (typeof tuple[8] !== 'string') throw new Error('Missing or invalid sync metadata.');
-					version = tuple[8];
-				}
-			} else if (tuple.length === 8) {
-				if (typeof tuple[7] !== 'string') throw new Error('Missing or invalid sync metadata.');
-				version = tuple[7];
 			}
+			readTrailingRevisionMeta(baseLen);
 		}
 
 		const node: RemoteNode = {
@@ -370,6 +382,7 @@ function decodeV3(disk: DiskStateV3, receipt?: string): { state: SyncState; vers
 			trashed,
 		};
 		if (version !== undefined) node.version = version;
+		if (headRevisionId !== undefined) node.headRevisionId = headRevisionId;
 		defineProp(remoteNodes, id, node);
 		if (isConverged) converged.push([id, localMtime!]);
 	}

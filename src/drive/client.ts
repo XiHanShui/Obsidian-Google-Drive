@@ -8,7 +8,7 @@ import { DRIVE_FOLDER_MIME, sameRemote, toRemoteNode, type DriveApiFile, type Dr
 export { DRIVE_FOLDER_MIME, sameRemote, toRemoteNode, type DriveApiFile, type DriveChangeItem };
 
 const DRIVE_API_BASE = 'https://www.googleapis.com/';
-const FILE_FIELDS = 'id,name,parents,mimeType,md5Checksum,modifiedTime,size,trashed,version';
+const FILE_FIELDS = 'id,name,parents,mimeType,md5Checksum,modifiedTime,size,trashed,version,headRevisionId';
 const MULTIPART_LIMIT_BYTES = 5 * 1024 * 1024;
 const MAX_RETRIES = 4;
 const PARENT_QUERY_BATCH_SIZE = 20;
@@ -594,9 +594,9 @@ export class GoogleDriveClient {
 		if (result.id !== fileId || !result.trashed) throw new Error('Drive did not confirm moving the item to trash.');
 	}
 
-	async listRevisions(fileId: string, pageToken?: string) {
+	async listRevisions(fileId: string, pageToken?: string, pageSize = 20) {
 		const query = new URLSearchParams({
-			pageSize: '20', fields: 'nextPageToken,revisions(id,modifiedTime,md5Checksum,size,keepForever)',
+			pageSize: String(pageSize), fields: 'nextPageToken,revisions(id,modifiedTime,md5Checksum,size,keepForever)',
 		});
 		if (pageToken) query.set('pageToken', pageToken);
 		const response = await this.request('GET', 'drive/v3/files/' + encodeURIComponent(fileId) + '/revisions?' + query.toString());

@@ -743,6 +743,41 @@ describe('SyncStore append-only WAL, crash recovery, and auto-compaction', () =>
 		const restarted = new SyncStore(adapter as never, '.obsidian', PLUGIN_ID);
 		expect((await restarted.load()).changesPageToken).toBe('token-4');
 	});
+
+	it('preserves headRevisionId across compact v3 snapshots and WAL commits while keeping 1-file WAL under 300 bytes', async () => {
+		const { adapter } = createInMemoryEnv({}, []);
+		const store = new SyncStore(adapter as never, '.obsidian', PLUGIN_ID);
+		const state = sampleState(3);
+		state.remoteNodes['id-0']!.headRevisionId = '0BwwA4oUTeiV1TGRPeTVjaWRDY1E';
+		delete state.remoteNodes['id-1']!.version;
+		state.remoteNodes['id-1']!.headRevisionId = '0BwwA4oUTeiV1OnlyHeadRevId';
+		// Unconverged node with headRevisionId
+		state.remoteNodes['id-2']!.md5 = md5String('remote-diff');
+		state.remoteNodes['id-2']!.headRevisionId = '0BwwA4oUTeiV1DivergedRevId';
+
+		await store.save(state);
+		const reloadedSnapshot = await new SyncStore(adapter as never, '.obsidian', PLUGIN_ID).load();
+		expect(reloadedSnapshot).toEqual(state);
+
+		// Commit a 1-file WAL update that updates headRevisionId and version
+		const walPath = store.getStateFilePath().replace('local-state.json', 'local-state.wal');
+		const next = await store.load();
+		const newHash = md5String('edited');
+		next.remoteNodes['id-0']!.md5 = newHash;
+		next.remoteNodes['id-0']!.size = 6;
+		next.remoteNodes['id-0']!.version = '2';
+		next.remoteNodes['id-0']!.headRevisionId = '0BwwA4oUTeiV1NextRevisionId';
+		next.base['0.md']!.md5 = newHash;
+		next.base['0.md']!.localSize = 6;
+		next.changesPageToken = 'token-2';
+		await store.commit(next);
+
+		const walBytes = new TextEncoder().encode(await adapter.read(walPath)).byteLength;
+		expect(walBytes).toBeLessThan(300);
+
+		const reloadedWal = await new SyncStore(adapter as never, '.obsidian', PLUGIN_ID).load();
+		expect(reloadedWal).toEqual(next);
+	});
 });
 
 

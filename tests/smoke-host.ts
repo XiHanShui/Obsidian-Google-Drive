@@ -121,6 +121,13 @@ function host(files: Record<string, string> = {}) {
 		folderName: 'Renamed library', created: [] as string[], generateIdsCounts: [] as number[],
 		extraTokens: new Set<string>(), rotateRefreshToken: '',
 		emptyFolder: false, onDownload: () => {}, inaccessible: false,
+		onPatch: undefined as ((id: string, base: DriveApiFile, content: string, uploaded: DriveApiFile) => DriveApiFile | void) | undefined,
+		revisions: new Map<string, {
+			pages: { revisions: { id: string; modifiedTime: string; md5Checksum?: string; size?: string; keepForever?: boolean }[]; nextPageToken?: string }[];
+			media: Map<string, string>;
+			failList?: boolean;
+			failDownload?: Set<string>;
+		}>(),
 	};
 	const tree = {
 		media: new Map<string, string>(), interrupt: '',
@@ -353,6 +360,23 @@ function host(files: Record<string, string> = {}) {
 				}
 			}
 			if (method === 'GET') {
+				const revListMatch = /^\/drive\/v3\/files\/([^/]+)\/revisions$/.exec(pathname);
+				if (revListMatch && drive.revisions.has(revListMatch[1]!)) {
+					const fixture = drive.revisions.get(revListMatch[1]!)!;
+					if (fixture.failList) return { status: 403, text: 'Revisions denied token=fixture' };
+					const pageToken = searchParams.get('pageToken');
+					const idx = pageToken ? Number(pageToken) : 0;
+					return ok(fixture.pages[idx] ?? { revisions: [] });
+				}
+				const revMediaMatch = /^\/drive\/v3\/files\/([^/]+)\/revisions\/([^/]+)$/.exec(pathname);
+				if (revMediaMatch && searchParams.get('alt') === 'media' && drive.revisions.has(revMediaMatch[1]!)) {
+					const fixture = drive.revisions.get(revMediaMatch[1]!)!;
+					const revId = revMediaMatch[2]!;
+					if (fixture.failDownload?.has(revId)) return { status: 403, text: 'Revision download denied token=fixture' };
+					const bodyText = fixture.media.get(revId);
+					if (bodyText === undefined) return { status: 404, text: 'Revision not found' };
+					return media(bodyText);
+				}
 				switch (pathname) {
 					case '/drive/v3/about': return ok({ user: account });
 					case '/drive/v3/files/generateIds': {
@@ -420,8 +444,11 @@ function host(files: Record<string, string> = {}) {
 				const base = uploadTarget ?? remote;
 				const name = metadata.name ?? base.name;
 				writes.set(name, content);
-				const uploaded = { ...base, id: metadata.id ?? base.id, name, size: String(content.length),
+				let uploaded: DriveApiFile = { ...base, id: metadata.id ?? base.id, name, size: String(content.length),
 					md5Checksum: createHash('md5').update(content).digest('hex') };
+				if (method === 'PATCH' && drive.onPatch) {
+					uploaded = drive.onPatch(uploaded.id, base, content, uploaded) ?? uploaded;
+				}
 				if (uploadTarget && uploadTarget !== remote) Object.assign(uploadTarget, uploaded);
 				if (method === 'POST') {
 					if (metadata.id === 'copy') uploadedCopy = uploaded;

@@ -12,6 +12,7 @@ import { requireRoot } from './remote';
 import { rememberFile, transfers } from './transfers';
 import { saveRecoveryCopy } from './recovery';
 import { restoreInterruptedMoves, syncConflict } from './conflict-copies';
+import { RevisionRescueError } from './revisions-rescue';
 
 export async function runSync(options: SyncExecutorOptions): Promise<SyncResult> {
 	const started = Date.now();
@@ -70,9 +71,13 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 
 	const deletes = deletionApproval(prepared, drive);
 	check();
-	const parallelCheck =
-		!checkpoint.verified && actions.length === 1 && actions[0]?.kind === 'uploadUpdate';
-	if ((!checkpoint.verified && !parallelCheck) || deletes) await requireRoot(drive, state.rootFolderId);
+	// 刚通过 listChanges 核实云端无变更的常规文件更新可直接走乐观 PATCH，无需重复校验根目录。
+	const optimisticUpdatesOnly =
+		!checkpoint.verified &&
+		!deletes &&
+		!prepared.targetFile &&
+		actions.every((a) => a.kind === 'uploadUpdate' && !a.local.isConfig && !a.configResolution);
+	if ((!checkpoint.verified && !optimisticUpdatesOnly) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
 	const commit = await prepareLocalWrites(state, actions, store, check, result.errors);
 	const folderCreated = () => { result.folderCreates++; };
@@ -97,10 +102,15 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				action: act.kind === 'conflict' && result.merged?.includes(path) ? 'merged' : act.kind,
 			});
 			pending.delete(path);
-		} catch {
+		} catch (error) {
 			// Drive 和磁盘异常可能包含响应正文或凭据。只传递计划中的相对路径。
 			result.errors.push(path);
-			store.log('error', '', { path, action: act.kind });
+			if (error instanceof RevisionRescueError) {
+				(result.revisionRescueFailures ??= []).push(path);
+				store.log('error', '', { path, action: 'revisionRescue' });
+			} else {
+				store.log('error', '', { path, action: act.kind });
+			}
 		}
 		if (!signal?.aborted)
 			onProgress?.({ phase: 'executing', completed: ++completed, total, detail: path });
@@ -208,10 +218,25 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		4,
 		(act) =>
 			attempt(act, async () => {
+				const optimistic =
+					act.kind === 'uploadUpdate' &&
+					!act.local.isConfig &&
+					!act.configResolution &&
+					!prepared.targetFile
+						? {
+							deviceName: options.settings.deviceName,
+							onRescued: (copyPath: string) => {
+								result.conflicts.push(copyPath);
+								result.downloads++;
+								result.uploads++;
+								store.log('info', '', { path: copyPath, action: 'conflict' });
+							},
+						}
+						: undefined;
 				await transfer.upload(
 					act.local,
 					act.kind === 'uploadUpdate' ? act.fileId : undefined,
-					{ verifyRoot: parallelCheck },
+					{ optimistic },
 				);
 				result.uploads++;
 			}),
