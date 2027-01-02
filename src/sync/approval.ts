@@ -101,7 +101,7 @@ function reviewEffects(data: Prepared, decision: Exclude<Decision, false>) {
 		}
 	}
 	const signature = JSON.stringify([
-		typeof decision === 'object' ? 'sync' : decision, versions.sort(), data.targetFile?.nodes,
+		typeof decision === 'object' ? 'sync' : decision, versions.sort(),
 		state.rootFolderId, state.revision, state.target, state.pendingMerge, data.checkpoint.folderName,
 		plan.actions.map(a => JSON.stringify(a)).sort(), plan.deletePreview,
 		plan.summary.skipped,

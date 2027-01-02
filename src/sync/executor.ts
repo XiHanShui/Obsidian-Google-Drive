@@ -78,7 +78,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const optimisticUpdatesOnly =
 		!checkpoint.verified &&
 		!deletes &&
-		!prepared.targetFile &&
 		actions.every((a) => a.kind === 'uploadUpdate' && !a.local.isConfig && !a.configResolution);
 	if ((!checkpoint.verified && !optimisticUpdatesOnly) || deletes) await requireRoot(drive, state.rootFolderId);
 	check();
@@ -88,7 +87,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	const folders = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
 	const ensureRemote = folders.ensure;
 	const markdown = options.settings.autoMergeMarkdown ? store.markdown : undefined;
-	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget, markdown);
+	const transfer = transfers(state, drive, local, ensureRemote, check, markdown);
 	const byKind = <K extends SyncAction['kind']>(kind: K) =>
 		actions.filter((a): a is Extract<SyncAction, { kind: K }> => a.kind === kind);
 	let completed = unresolved.length;
@@ -127,8 +126,6 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			result.movedItems += 1 + act.descendants.length;
 		});
 	}
-	const sibling = prepared.targetFile?.sibling;
-	if (sibling) rememberFile(state, sibling.path, sibling.remote, sibling.local);
 	for (const act of byKind('converge')) {
 		rememberFile(state, act.path, act.remote, act.local);
 		completed++;
@@ -360,8 +357,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				const optimistic =
 					act.kind === 'uploadUpdate' &&
 					!act.local.isConfig &&
-					!act.configResolution &&
-					!prepared.targetFile
+					!act.configResolution
 						? {
 							deviceName: options.settings.deviceName,
 							onRescued: (copyPath: string) => {

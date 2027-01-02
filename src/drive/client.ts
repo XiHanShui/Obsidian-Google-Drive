@@ -247,10 +247,11 @@ export class GoogleDriveClient {
 		return toRemoteNode(file);
 	}
 
-	async requireUnchanged(node: RemoteNode): Promise<void> {
+	async requireUnchanged(node: RemoteNode): Promise<RemoteNode> {
 		const actual = await this.getNode(node.id);
 		if (!sameRemote(node, actual))
 			throw new Error('Drive item changed during sync: ' + node.name);
+		return actual;
 	}
 
 	private async request(

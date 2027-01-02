@@ -1,6 +1,7 @@
 import { expect, it, vi } from 'vitest';
 import { createInMemoryEnv } from './vault';
 import { GoogleDriveClient } from '../src/drive/client';
+import { DRIVE_FOLDER_MIME, type DriveApiFile, type DriveChangeItem } from '../src/drive/tree';
 import { SyncStore } from '../src/state/sync-store';
 import { runSync, type SyncExecutorOptions } from '../src/sync/executor';
 import { checkHealth } from '../src/sync/health';
@@ -23,6 +24,19 @@ function node(name: string, text: string): RemoteNode {
 	};
 }
 
+function apiFile(item: RemoteNode): DriveApiFile {
+	return {
+		id: item.id, name: item.name, parents: [item.parentId],
+		mimeType: item.type === 'folder' ? DRIVE_FOLDER_MIME : 'text/markdown',
+		md5Checksum: item.md5 || undefined, modifiedTime: item.modifiedTime,
+		size: String(item.size), trashed: item.trashed, version: item.version,
+	};
+}
+
+function cloudChanges(cloud: Record<string, string>): DriveChangeItem[] {
+	return Object.entries(cloud).map(([n, v]) => ({ fileId: n, file: apiFile(node(n, v)) }));
+}
+
 function setup(local: Record<string, string> = {}, cloud: Record<string, string> = {}) {
 	const env = createInMemoryEnv(local, []);
 	const store = new SyncStore(env.adapter as never, '.obsidian', 'test');
@@ -36,7 +50,7 @@ function setup(local: Record<string, string> = {}, cloud: Record<string, string>
 		verifyFolderExists: vi.fn(async () => true),
 		getStartPageToken: vi.fn(async () => 'old'),
 		checkCursor: vi.fn(async () => undefined),
-		listChanges: vi.fn(async () => ({ changes: [], newStartPageToken: 'new' })),
+		listChanges: vi.fn(async (): Promise<{ changes: DriveChangeItem[]; newStartPageToken: string }> => ({ changes: [], newStartPageToken: 'new' })),
 		listChildren: vi.fn(async (_parent?: string) => Object.entries(cloud).map(([n, v]) => node(n, v))),
 		listSubtree: vi.fn(async () => Object.fromEntries(Object.entries(cloud).map(([n, v]) => [n, node(n, v)]))),
 		downloadFile: vi.fn(async (id: string) => bytes(cloud[id]!)),
@@ -350,7 +364,9 @@ it('syncs a note independently and leaves the unreadable attachment pending for 
 	expect(await run({ onlyFile: 'a.md' })).toMatchObject({ status: 'ok', uploads: 1 });
 	expect(cloud).toEqual({ 'a.md': 'local', 'b.bin': 'b' });
 	expect((await store.load()).lastSyncAt).toBe(saved.lastSyncAt);
-	expect(drive.listChanges).not.toHaveBeenCalled();
+	expect((await store.load()).changesPageToken).toBe(saved.changesPageToken);
+	expect(drive.listChanges).toHaveBeenCalledOnce();
+	expect(drive.listChildren).not.toHaveBeenCalled();
 	read.mockReset();
 	expect(await run()).toMatchObject({ uploads: 1 });
 	expect(cloud['b.bin']).toBe('pending');
@@ -366,27 +382,28 @@ it('uploads an untracked note but sends a possible local rename to vault review'
 	expect(cloud).toEqual({ 'old.md': 'original', 'new.md': 'new note' });
 });
 
-it('does not replace a note if Drive changes revision during the download', async () => {
+it('does not replace a note if the downloaded body fails checksum verification', async () => {
 	const { run, drive, cloud, adapter } = setup({ 'a.md': 'base' });
 	await run();
 	cloud['a.md'] = 'from Drive';
-	let version = '1';
-	drive.listChildren.mockImplementation(async () => [{ ...node('a.md', cloud['a.md']!), version }]);
-	drive.downloadFile.mockImplementation(async () => {
-		version = '2';
-		return bytes('from Drive');
-	});
+	drive.listChanges.mockResolvedValue({ changes: cloudChanges(cloud), newStartPageToken: 'new' });
+	drive.downloadFile.mockResolvedValueOnce(bytes('corrupted'));
 	expect(await run({ onlyFile: 'a.md' })).toMatchObject({ status: 'partial', downloads: 0 });
 	expect(await adapter.read('a.md')).toBe('base');
+	expect(drive.listChildren).not.toHaveBeenCalled();
 });
 
-it('rechecks the destination before creating a new file when a duplicate arrives', async () => {
+it('detects a newly arrived remote file via incremental changes before creating a duplicate', async () => {
 	const { run, drive, adapter, cloud } = setup();
 	await run();
 	await adapter.write('draft.md', 'local draft');
-	drive.listChildren.mockResolvedValueOnce([]).mockResolvedValue([node('draft.md', 'remote draft')]);
-	expect(await run({ onlyFile: 'draft.md' })).toMatchObject({ status: 'partial', uploads: 0 });
-	expect(cloud).toEqual({});
+	cloud['draft.md'] = 'remote draft';
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
+	const result = await run({ onlyFile: 'draft.md' });
+	expect(result).toMatchObject({ status: 'ok', uploads: 2, downloads: 1 });
+	expect(cloud['draft.md']).toBe('local draft');
+	expect(cloud[result.conflicts[0]!]).toBe('remote draft');
+	expect(await adapter.read(result.conflicts[0]!)).toBe('remote draft');
 });
 
 it('keeps both edits and never overwrites an unindexed Drive conflict copy', async () => {
@@ -394,6 +411,7 @@ it('keeps both edits and never overwrites an unindexed Drive conflict copy', asy
 	await run();
 	await adapter.write('a.md', 'local');
 	cloud['a.md'] = 'remote';
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
 	const time = new Date('2026-05-01T01:02:03Z');
 	vi.useFakeTimers({ now: time });
 	try {
@@ -421,13 +439,22 @@ it('blocks a missing checksum, lost access, duplicate target and paused or exclu
 	await adapter.write('a.md', 'mine');
 	const onlyFile = 'a.md';
 	const original = node(onlyFile, 'base');
-	drive.listChildren.mockResolvedValueOnce([{ ...original, md5: '' }]);
+	drive.listChanges.mockResolvedValueOnce({
+		changes: [{ fileId: original.id, file: apiFile({ ...original, md5: '' }) }],
+		newStartPageToken: 'new',
+	});
 	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
-	drive.listChildren.mockResolvedValueOnce([]);
+	drive.listChanges.mockResolvedValueOnce({
+		changes: [{ fileId: original.id, removed: true }],
+		newStartPageToken: 'new',
+	});
 	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
-	drive.listChildren.mockResolvedValueOnce([original, { ...original, id: 'other' }]);
+	drive.listChanges.mockResolvedValueOnce({
+		changes: [{ fileId: 'other', file: apiFile({ ...original, id: 'other' }) }],
+		newStartPageToken: 'new',
+	});
 	await expect(run({ onlyFile })).rejects.toThrow(/ambiguous/i);
-	drive.requireUnchanged.mockRejectedValueOnce(new Error('access denied'));
+	drive.listChanges.mockRejectedValueOnce(new Error('access denied'));
 	await expect(run({ onlyFile })).rejects.toThrow(/access denied/i);
 	options.settings.pausedPaths = [onlyFile];
 	await expect(run({ onlyFile })).rejects.toThrow(/paused/i);
@@ -443,7 +470,10 @@ it('requires fresh approval for a changed Drive revision with unchanged metadata
 	await run();
 	await adapter.write('a.md', 'edit');
 	let version = '1';
-	drive.listChildren.mockImplementation(async () => [{ ...node('a.md', 'base'), version }]);
+	drive.listChanges.mockImplementation(async () => ({
+		changes: [{ fileId: 'a.md', file: apiFile({ ...node('a.md', 'base'), version }) }],
+		newStartPageToken: 'new',
+	}));
 	expect(await run({ onlyFile: 'a.md', preview: true, review: async ({ changed }) => {
 		version = '2';
 		return changed ? false : 'sync';
@@ -461,12 +491,19 @@ it('downloads only the selected nested note and stops for a folder move or local
 	await run();
 	const change = { ...node('a.md', 'edit'), parentId: dir.id };
 	let current = change;
-	drive.listChildren.mockImplementation(async parent => parent === 'root' ? [dir] : [current]);
+	drive.listChanges.mockImplementation(async () => ({
+		changes: [{ fileId: current.id, file: apiFile(current) }],
+		newStartPageToken: 'new',
+	}));
 	drive.downloadFile.mockResolvedValueOnce(bytes('edit'));
 	expect(await run({ onlyFile })).toMatchObject({ status: 'ok', downloads: 1 });
+	expect(drive.listChildren).not.toHaveBeenCalled();
 	expect(await adapter.read(onlyFile)).toBe('edit');
 	const original = await store.load();
-	drive.listChildren.mockResolvedValueOnce([{ ...dir, name: 'moved' }]);
+	drive.listChanges.mockResolvedValueOnce({
+		changes: [{ fileId: dir.id, file: apiFile({ ...dir, name: 'moved' }) }],
+		newStartPageToken: 'new',
+	});
 	await expect(run({ onlyFile })).rejects.toThrow(/preview/i);
 	expect(await store.load()).toEqual(original);
 	current = a;
@@ -493,6 +530,7 @@ it.each(['copy', 'original'])('reuses the same conflict copy after a failed %s u
 	const onlyFile = 'a.md';
 	await adapter.write(onlyFile, 'mine');
 	cloud[onlyFile] = 'remote';
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
 	if (failure === 'copy') drive.uploadFile.mockRejectedValueOnce(new Error('offline'));
 	else drive.updateFile.mockRejectedValueOnce(new Error('offline'));
 	const first = await run({ onlyFile });
@@ -829,6 +867,7 @@ it.each([
 	await run();
 	await adapter.write(onlyFile, 'mine');
 	cloud[onlyFile] = 'theirs';
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
 	drive.uploadFile.mockImplementationOnce(async (name, _parent, content) => {
 		cloud[name] = new TextDecoder().decode(content);
 		throw new Error('response lost');
@@ -857,12 +896,13 @@ it.each([
 	await run();
 	await adapter.write(onlyFile, 'mine');
 	cloud[onlyFile] = 'theirs';
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
 	drive.updateFile.mockRejectedValueOnce(new Error('offline'));
 	const first = await run({ forceFullScan: true });
 	expect(first.status).toBe('partial');
 	const copy = first.conflicts[0]!;
 	drive.requireUnchanged.mockImplementation(async item => {
-		if (item.id !== (scope === 'file' ? copy : onlyFile)) return;
+		if (item.id !== onlyFile) return;
 		if (change === 'edited') cloud[copy] = 'edited';
 		const siblings = change === 'edited' ? [node(copy, 'edited')]
 			: [node(copy, 'theirs'), { ...node(copy, 'other'), id: 'duplicate' }];
@@ -972,6 +1012,7 @@ it.each(['vault', 'file'])('stops %s sync when a new conflict copy becomes ambig
 	await run();
 	await adapter.write(onlyFile, 'mine');
 	cloud[onlyFile] = 'theirs';
+	drive.listChanges.mockImplementation(async () => ({ changes: cloudChanges(cloud), newStartPageToken: 'new' }));
 	const upload = drive.uploadFile.getMockImplementation()!;
 	drive.uploadFile.mockImplementation(async (...args) => {
 		const item = await upload(...args);
