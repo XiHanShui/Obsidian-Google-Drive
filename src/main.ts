@@ -3,6 +3,7 @@ import { readSettings } from './state/settings';
 import { runWorkflow, type SyncRequest } from './ui/sync-workflow';
 import { Notice, Platform, Plugin } from 'obsidian';
 import { GoogleAuthManager } from './drive/auth';
+import { DriveIdPool } from './drive/client';
 import { SyncStore } from './state/sync-store';
 import { DEFAULT_SETTINGS, type PluginSettings, type SyncResult } from './types';
 import type { ExportedCredentials } from './drive/credentials';
@@ -18,6 +19,7 @@ import { SyncScheduler } from './sync/scheduler';
 export default class GDriveVaultSyncPlugin extends Plugin {
 	settings: PluginSettings = { ...DEFAULT_SETTINGS };
 	auth!: GoogleAuthManager;
+	idPool = new DriveIdPool();
 	store!: SyncStore;
 
 	private lifetime = new AbortController();
@@ -63,11 +65,13 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		this.store = new SyncStore(this.app.vault.adapter, this.app.vault.configDir, this.manifest.id);
 		await this.store.loadFailure();
 		if (this.disposed) return;
+		this.idPool = new DriveIdPool();
 		this.auth = new GoogleAuthManager(
 			() => this.settings,
 			async (refreshToken) => {
 				await this.persistSettings(() => ({ refreshToken }));
 			},
+			() => this.idPool.clear(),
 		);
 		this.register(() => this.auth.dispose());
 

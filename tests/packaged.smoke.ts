@@ -152,7 +152,7 @@ it('shows the two-way conflict transfers and uses the exact copy name approved i
 	await vi.advanceTimersByTimeAsync(3000);
 	const before = driveIO.length;
 	await select('Confirm merge');
-	expect(driveIO.length - before).toBe(14);
+	expect(driveIO.length - before).toBe(13);
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(1);
 	expect([...writes]).toEqual([[copy, 'abc'], ['note.md', 'mine']]);
 	expect(await adapter.read('note.md')).toBe('mine');
@@ -256,26 +256,35 @@ it('keeps the English sync notice on older hosts without the language API', asyn
 });
 
 it('stops a one-click ribbon upload if the cached Google account changed after startup', async () => {
-	const { load, adapter, select, drive, uploads, account, messages } = upgrade(true);
+	const { load, adapter, select, drive, uploads, account, messages, importCredentials } = upgrade(true);
 	drive.allowUpload = true;
 	const stop = await load();
 	const cursor = await adapter.read(cursorPath);
 	const before = await adapter.read(statePath);
 	await adapter.write('note.md', 'private edit');
 	account.permissionId = 'another-account';
+	await importCredentials({
+		clientId: 'demo',
+		clientSecret: 'sample',
+		refreshToken: 'fixture-another',
+		remoteFolderName: 'Demo',
+	});
 	await select('Sync vault with Google Drive');
 	expect(uploads).toEqual([]);
-	expect(messages.at(-1)).toMatch(/account changed/i);
+	expect(messages.at(-1)).toMatch(/check your account and folder/i);
 	expect(await adapter.read(statePath)).toBe(before);
 	expect(await adapter.read(cursorPath)).toBe(cursor);
 	stop();
 });
 
 it('invalidates approval if the signed-in account changed during preview', async () => {
-	const { load, select, adapter, messages, requests, account } = host();
+	const { load, select, adapter, messages, requests, account, drive } = host();
 	const stop = await load();
 	await select('preview-sync');
 	await select('Merge both sides');
+	// Access token expires during review and rotates to a different account on confirmation
+	await vi.advanceTimersByTimeAsync(3_600_000);
+	drive.rotateRefreshToken = 'fixture-rotated';
 	account.permissionId = 'different';
 	await select('Confirm merge');
 	expect(requests.filter(p => p.endsWith('?alt=media'))).toHaveLength(0);
@@ -1437,7 +1446,7 @@ it.each(['file', 'vault'])('keeps one copy across reloads and repeated original 
 });
 
 it('syncs a selected note past unrelated Drive duplicates without consuming the next edit or a stale account', async () => {
-	const { load, settings, select, panel, tree, messages, adapter, cursors, drive, writes, account, listeners } = upgrade(true);
+	const { load, settings, select, panel, tree, messages, adapter, cursors, drive, writes, account, listeners, importCredentials } = upgrade(true);
 	settings.syncOnStartup = false;
 	drive.allowUpload = true;
 	tree.items.push(note, { ...note, id: 'a', name: 'duplicate.md' }, { ...note, id: 'b', name: 'duplicate.md' });
@@ -1456,6 +1465,12 @@ it('syncs a selected note past unrelated Drive duplicates without consuming the 
 	expect(writes.get('pending.md')).toBe('other edit');
 	await adapter.write('note.md', 'must stay local');
 	account.permissionId = 'other';
+	await importCredentials({
+		clientId: 'demo',
+		clientSecret: 'sample',
+		refreshToken: 'fixture-other',
+		remoteFolderName: 'Demo',
+	});
 	await panel();
 	await select('Sync this file with Drive');
 	expect(writes.get('note.md')).toBe('edited');
@@ -1599,14 +1614,14 @@ it('reuses 337 tracked notes and verifies all bodies when confirmation spans a t
 	expect({ idle, preview, confirm }).toEqual({
 		idle: { reads: 0, requests: 1, sent: 0, received: 41 },
 		preview: { reads: 0, requests: 2, sent: 0, received: 129 },
-		confirm: { reads: 0, requests: 3, sent: 0, received: 164 },
+		confirm: { reads: 0, requests: 2, sent: 0, received: 129 },
 	});
 	expect(messages.at(-1)).toMatch(/up to date/i);
 	stop();
 	const unload = await load();
 	await select('preview-sync');
 	const afterReload = await measure('Sync now');
-	expect(afterReload).toEqual({ reads: 337, requests: 3, sent: 0, received: 164 });
+	expect(afterReload).toEqual({ reads: 337, requests: 2, sent: 0, received: 129 });
 	unload();
 });
 
@@ -2279,17 +2294,16 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	expect(idle.stateReadBytes).toBeGreaterThan(70000);
 	expect(idle.stateWriteBytes).toBeGreaterThan(280);
 
-	// 2. Single edited note (337 notes): 5 Drive calls + full ~70 KB state rewrite + 2 body reads
+	// 2. Single edited note (337 notes): 4 Drive calls (0 /about after #36) + full ~70 KB state rewrite + 2 body reads
 	expect(singleEdit).toMatchObject({
-		driveRequests: 5,
-		driveReceived: 508,
+		driveRequests: 4,
+		driveReceived: 473,
 		stateReads: 1,
 		stateWrites: 1,
 		bodyReads: 2,
 		vaultScans: 1,
 		requests: [
 			'/drive/v3/changes',
-			'/drive/v3/about',
 			'/drive/v3/files/folder',
 			'/drive/v3/files/id0',
 			'/upload/drive/v3/files/id0',
@@ -2299,18 +2313,17 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	expect(singleEdit.stateReadBytes).toBeGreaterThan(70000);
 	expect(singleEdit.stateWriteBytes).toBeGreaterThan(70000);
 
-	// 3. Folder rename (183 notes): 8 Drive calls (2x subtree list = 63 KB) + 183 body reads
+	// 3. Folder rename (183 notes): 7 Drive calls (0 /about after #36, 2x subtree list = 63 KB) + 183 body reads
 	expect(folderRename).toMatchObject({
-		driveRequests: 8,
+		driveRequests: 7,
 		driveSent: 21,
-		driveReceived: 63467,
+		driveReceived: 63432,
 		stateReads: 1,
 		stateWrites: 1,
 		bodyReads: 183,
 		vaultScans: 1,
 		requests: [
 			'/drive/v3/changes',
-			'/drive/v3/about',
 			'/drive/v3/files/folder',
 			'/drive/v3/files',
 			'/drive/v3/files/box',
@@ -2322,10 +2335,10 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	expect(folderRename.stateReadBytes).toBeGreaterThan(38000);
 	expect(folderRename.stateWriteBytes).toBeGreaterThan(39000);
 
-	// 4. Single-file sync at depth 3: 20 Drive calls (2x ancestor walk + per-node GETs)
+	// 4. Single-file sync at depth 3: 19 Drive calls (0 /about after #36; 2x ancestor walk + per-node GETs)
 	expect(singleFile).toMatchObject({
-		driveRequests: 20,
-		driveReceived: 2347,
+		driveRequests: 19,
+		driveReceived: 2312,
 		stateReads: 2,
 		stateWrites: 1,
 		bodyReads: 2,
@@ -2335,9 +2348,9 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	expect(singleFile.stateReadBytes).toBeGreaterThan(2100);
 	expect(singleFile.stateWriteBytes).toBeGreaterThan(1050);
 
-	// 5. Two-way conflict on 1 synced file: 12 Drive calls (2x /about, 3x listChildren, download + re-upload)
+	// 5. Two-way conflict on 1 synced file: 11 Drive calls (1x initial /about, 0 per-write /about after #36)
 	expect(twoWayConflict).toMatchObject({
-		driveRequests: 12,
+		driveRequests: 11,
 		stateReads: 2,
 		stateWrites: 2,
 		bodyReads: 4,
@@ -2346,7 +2359,6 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 			'/token',
 			'/drive/v3/about',
 			'/drive/v3/changes',
-			'/drive/v3/about',
 			'/drive/v3/files/folder',
 			'/drive/v3/files/note?alt=media',
 			'/drive/v3/files',
@@ -2362,4 +2374,74 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	expect(twoWayConflict.driveReceived).toBeGreaterThan(1800);
 	expect(twoWayConflict.stateReadBytes).toBeGreaterThan(490);
 	expect(twoWayConflict.stateWriteBytes).toBeGreaterThan(1950);
+});
+
+it('reuses cached accountId and plugin-scoped count=1000 ID pool across syncs, and clears both on credential change', async () => {
+	const { load, select, adapter, drive, requests, importCredentials, account, writes } = upgrade(true);
+	drive.allowUpload = true;
+	const stop = await load();
+
+	// Initial startup sync verified /about once; subsequent routine writes make 0 /about calls
+	// and creating 3 new notes across 3 separate sync runs fetches generateIds(count=1000) once.
+	requests.length = 0;
+	drive.generateIdsCounts.length = 0;
+
+	await adapter.write('first.md', 'one');
+	await select('sync-now');
+	expect(writes.get('first.md')).toBe('one');
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual([]);
+	expect(drive.generateIdsCounts).toEqual([1000]);
+
+	requests.length = 0;
+	await adapter.write('second.md', 'two');
+	await select('sync-now');
+	expect(writes.get('second.md')).toBe('two');
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual([]);
+	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual([]);
+	expect(drive.generateIdsCounts).toEqual([1000]);
+
+	requests.length = 0;
+	await adapter.write('third.md', 'three');
+	await select('sync-now');
+	expect(writes.get('third.md')).toBe('three');
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual([]);
+	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual([]);
+	expect(drive.generateIdsCounts).toEqual([1000]);
+
+	// Preview + confirm with unchanged credentials makes 0 /about requests
+	requests.length = 0;
+	await select('preview-sync');
+	await select('Sync now');
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual([]);
+
+	// Importing new credentials (same account, new refresh token) invalidates both cached accountId and ID pool
+	await importCredentials({
+		clientId: 'demo',
+		clientSecret: 'sample',
+		refreshToken: 'fixture-rotated',
+		remoteFolderName: 'Demo',
+	});
+	requests.length = 0;
+	await adapter.write('fourth.md', 'four');
+	await select('sync-now');
+	expect(writes.get('fourth.md')).toBe('four');
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual(['/drive/v3/about']);
+	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual(['/drive/v3/files/generateIds']);
+	expect(drive.generateIdsCounts).toEqual([1000, 1000]);
+
+	// Importing credentials for a different Google account stops writes safely before uploading
+	account.permissionId = 'other-account';
+	await importCredentials({
+		clientId: 'demo',
+		clientSecret: 'sample',
+		refreshToken: 'fixture-other',
+		remoteFolderName: 'Demo',
+	});
+	requests.length = 0;
+	await adapter.write('fifth.md', 'five');
+	await select('sync-now');
+	expect(writes.has('fifth.md')).toBe(false);
+	expect(requests.filter(p => p === '/drive/v3/about')).toEqual(['/drive/v3/about']);
+	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual([]);
+	stop();
 });

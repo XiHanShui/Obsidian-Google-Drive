@@ -12,6 +12,7 @@ const FILE_FIELDS = 'id,name,parents,mimeType,md5Checksum,modifiedTime,size,tras
 const MULTIPART_LIMIT_BYTES = 5 * 1024 * 1024;
 const MAX_RETRIES = 4;
 const PARENT_QUERY_BATCH_SIZE = 20;
+const GENERATE_IDS_BATCH_SIZE = 1000;
 
 export class DriveApiError extends Error {
 	readonly status: number;
@@ -77,29 +78,82 @@ export interface DriveRevision {
 	keepForever?: boolean;
 }
 
+export class DriveIdPool {
+	private ids: string[] = [];
+	private fingerprint = '';
+	private generation = 0;
+	private fetching?: { generation: number; promise: Promise<void> };
+
+	clear(): void {
+		this.generation++;
+		this.ids.length = 0;
+		this.fingerprint = '';
+		this.fetching = undefined;
+	}
+
+	take(fingerprint: string): string | undefined {
+		if (this.fingerprint !== fingerprint) {
+			if (this.ids.length || this.fingerprint) this.clear();
+			return undefined;
+		}
+		return this.ids.pop();
+	}
+
+	async next(fingerprint: string, refill: (count: number) => Promise<string[]>): Promise<string> {
+		if (this.fingerprint !== fingerprint) {
+			this.clear();
+			this.fingerprint = fingerprint;
+		}
+		while (!this.ids.length) {
+			if (this.fingerprint !== fingerprint) {
+				this.clear();
+				this.fingerprint = fingerprint;
+			}
+			const generation = this.generation;
+			if (!this.fetching || this.fetching.generation !== generation) {
+				const promise = refill(GENERATE_IDS_BATCH_SIZE)
+					.then((ids) => {
+						if (!ids?.length) throw new Error('No Drive file IDs available.');
+						if (this.generation === generation && this.fingerprint === fingerprint) {
+							this.ids.push(...ids);
+						}
+					})
+					.finally(() => {
+						if (this.fetching?.generation === generation) this.fetching = undefined;
+					});
+				this.fetching = { generation, promise };
+			}
+			await this.fetching.promise;
+			if (this.generation !== generation || this.fingerprint !== fingerprint) {
+				throw new Error('Google authorization cancelled.');
+			}
+		}
+		return this.ids.pop() as string;
+	}
+}
+
 export class GoogleDriveClient {
 	constructor(
 		private readonly auth: GoogleAuthManager,
 		private readonly signal?: AbortSignal,
+		private readonly idPool = new DriveIdPool(),
 	) {}
 
-	private ids: string[] = [];
-	private fetchingIds?: Promise<void>;
-
 	private async nextId(): Promise<string> {
-		while (!this.ids.length) {
-			this.fetchingIds ??= this.request('GET', 'drive/v3/files/generateIds?count=32&space=drive')
-				.then((response) => {
-					const { ids } = response.json as { ids: string[] };
-					if (!ids?.length) throw new Error('No Drive file IDs available.');
-					this.ids.push(...ids);
-				})
-				.finally(() => {
-					this.fetchingIds = undefined;
-				});
-			await this.fetchingIds;
-		}
-		return this.ids.pop() as string;
+		this.signal?.throwIfAborted();
+		const cached = this.idPool.take(this.auth.getCredentialFingerprint?.() ?? '');
+		if (cached) return cached;
+		await this.auth.getAccessToken(false);
+		this.signal?.throwIfAborted();
+		const fingerprint = this.auth.getCredentialFingerprint?.() ?? '';
+		return this.idPool.next(fingerprint, async (count) => {
+			const response = await this.request(
+				'GET',
+				`drive/v3/files/generateIds?count=${count}&space=drive`,
+			);
+			const { ids } = response.json as { ids?: string[] };
+			return ids ?? [];
+		});
 	}
 
 	async getNode(id: string): Promise<RemoteNode> {

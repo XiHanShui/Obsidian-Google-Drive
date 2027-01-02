@@ -10,7 +10,12 @@ vi.mock('obsidian', () => ({
 }));
 
 import { GoogleAuthManager } from '../src/drive/auth';
-import { buildMultipartRelatedBody, DRIVE_FOLDER_MIME, GoogleDriveClient } from '../src/drive/client';
+import {
+	buildMultipartRelatedBody,
+	DRIVE_FOLDER_MIME,
+	DriveIdPool,
+	GoogleDriveClient,
+} from '../src/drive/client';
 import { DEFAULT_SETTINGS } from '../src/types';
 
 const makeResponse = (
@@ -223,4 +228,176 @@ it('stops a full sync when Drive reports an incomplete search', async () => {
 		.mockReset()
 		.mockResolvedValueOnce(makeResponse(200, { incompleteSearch: true, files: [] }));
 	await expect(client.listSubtree('root')).rejects.toThrow(/Incomplete Drive/);
+});
+
+describe('Account identity caching & Drive ID pool (#36)', () => {
+	beforeEach(() => {
+		mocks.requestUrl.mockReset();
+	});
+
+	it('caches accountId for unchanged clientId + refreshToken and invalidates on clientId or refreshToken change', async () => {
+		const settings = {
+			...DEFAULT_SETTINGS,
+			clientId: 'cid-1',
+			clientSecret: 'csec-1',
+			refreshToken: 'rtok-1',
+		};
+		const invalidated = vi.fn();
+		const auth = new GoogleAuthManager(
+			() => settings,
+			async (refreshToken) => {
+				settings.refreshToken = refreshToken;
+			},
+			invalidated,
+		);
+
+		mocks.requestUrl
+			.mockResolvedValueOnce(makeResponse(200, { access_token: 'tok-1', expires_in: 3600 }))
+			.mockResolvedValueOnce(makeResponse(200, { user: { permissionId: 'acct-1' } }))
+			.mockResolvedValueOnce(makeResponse(200, { access_token: 'tok-2', expires_in: 3600 }))
+			.mockResolvedValueOnce(makeResponse(200, { user: { permissionId: 'acct-2' } }))
+			.mockResolvedValueOnce(makeResponse(200, { access_token: 'tok-3', expires_in: 3600 }))
+			.mockResolvedValueOnce(makeResponse(200, { user: { permissionId: 'acct-3' } }));
+
+		// Initial lookup fetches token + /about
+		expect(await auth.getAccountId()).toBe('acct-1');
+		// Second lookup with same credentials makes zero network calls
+		expect(await auth.getAccountId()).toBe('acct-1');
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(2);
+		expect(invalidated).not.toHaveBeenCalled();
+
+		// Changing refreshToken invalidates both accessToken and accountId immediately
+		settings.refreshToken = 'rtok-2';
+		expect(await auth.getAccountId()).toBe('acct-2');
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(4);
+		expect(invalidated).toHaveBeenCalledTimes(1);
+
+		// Changing clientId invalidates both accessToken and accountId immediately
+		settings.clientId = 'cid-2';
+		expect(await auth.getAccountId()).toBe('acct-3');
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(6);
+		expect(invalidated).toHaveBeenCalledTimes(2);
+	});
+
+	it('invalidates cached accountId when OAuth token refresh rotates refresh_token', async () => {
+		const settings = {
+			...DEFAULT_SETTINGS,
+			clientId: 'cid-1',
+			clientSecret: 'csec-1',
+			refreshToken: 'rtok-1',
+		};
+		const invalidated = vi.fn();
+		const auth = new GoogleAuthManager(
+			() => settings,
+			async (refreshToken) => {
+				settings.refreshToken = refreshToken;
+			},
+			invalidated,
+		);
+
+		mocks.requestUrl
+			.mockResolvedValueOnce(makeResponse(200, { access_token: 'tok-1', expires_in: 3600 }))
+			.mockResolvedValueOnce(makeResponse(200, { user: { permissionId: 'acct-1' } }))
+			.mockResolvedValueOnce(
+				makeResponse(200, { access_token: 'tok-2', expires_in: 3600, refresh_token: 'rtok-rotated' }),
+			)
+			.mockResolvedValueOnce(makeResponse(200, { user: { permissionId: 'acct-rotated' } }));
+
+		expect(await auth.getAccountId()).toBe('acct-1');
+		expect(await auth.getAccessToken(true)).toBe('tok-2');
+		expect(settings.refreshToken).toBe('rtok-rotated');
+		expect(invalidated).toHaveBeenCalledTimes(1);
+
+		// Next getAccountId() must re-verify /about because refreshToken rotated (reusing tok-2)
+		expect(await auth.getAccountId()).toBe('acct-rotated');
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(4);
+		// Subsequent call with the rotated token hits cache (0 network calls)
+		expect(await auth.getAccountId()).toBe('acct-rotated');
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(4);
+	});
+
+	it('clears cached accountId and triggers invalidation callback on clearCachedAccessToken()', async () => {
+		const settings = {
+			...DEFAULT_SETTINGS,
+			clientId: 'cid-1',
+			clientSecret: 'csec-1',
+			refreshToken: 'rtok-1',
+		};
+		const invalidated = vi.fn();
+		const auth = new GoogleAuthManager(() => settings, async () => undefined, invalidated);
+
+		mocks.requestUrl
+			.mockResolvedValueOnce(makeResponse(200, { access_token: 'tok-1', expires_in: 3600 }))
+			.mockResolvedValueOnce(makeResponse(200, { user: { permissionId: 'acct-1' } }))
+			.mockResolvedValueOnce(makeResponse(200, { access_token: 'tok-2', expires_in: 3600 }))
+			.mockResolvedValueOnce(makeResponse(200, { user: { permissionId: 'acct-1' } }));
+
+		expect(await auth.getAccountId()).toBe('acct-1');
+		auth.clearCachedAccessToken();
+		expect(invalidated).toHaveBeenCalledTimes(1);
+		expect(await auth.getAccountId()).toBe('acct-1');
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(4);
+	});
+
+	it('reuses a shared DriveIdPool across clients with count=1000 and clears it on credential change or reset', async () => {
+		const settings = {
+			...DEFAULT_SETTINGS,
+			clientId: 'cid-1',
+			clientSecret: 'csec-1',
+			refreshToken: 'rtok-1',
+		};
+		const pool = new DriveIdPool();
+		const auth = new GoogleAuthManager(
+			() => settings,
+			async (refreshToken) => {
+				settings.refreshToken = refreshToken;
+			},
+			() => pool.clear(),
+		);
+
+		mocks.requestUrl
+			.mockResolvedValueOnce(makeResponse(200, { access_token: 'tok-1', expires_in: 3600 }))
+			.mockResolvedValueOnce(makeResponse(200, { ids: ['a-1', 'a-2', 'a-3', 'a-4'] }))
+			.mockResolvedValueOnce(
+				makeResponse(200, { id: 'a-4', name: 'f1', parents: ['root'], mimeType: DRIVE_FOLDER_MIME }),
+			)
+			.mockResolvedValueOnce(
+				makeResponse(200, { id: 'a-3', name: 'f2', parents: ['root'], mimeType: DRIVE_FOLDER_MIME }),
+			)
+			.mockResolvedValueOnce(
+				makeResponse(200, { id: 'a-2', name: 'f3', parents: ['root'], mimeType: DRIVE_FOLDER_MIME }),
+			)
+			.mockResolvedValueOnce(makeResponse(200, { access_token: 'tok-2', expires_in: 3600 }))
+			.mockResolvedValueOnce(makeResponse(200, { ids: ['b-1', 'b-2'] }))
+			.mockResolvedValueOnce(
+				makeResponse(200, { id: 'b-2', name: 'f4', parents: ['root'], mimeType: DRIVE_FOLDER_MIME }),
+			)
+			.mockResolvedValueOnce(makeResponse(200, { access_token: 'tok-3', expires_in: 3600 }))
+			.mockResolvedValueOnce(makeResponse(200, { ids: ['c-1'] }))
+			.mockResolvedValueOnce(
+				makeResponse(200, { id: 'c-1', name: 'f5', parents: ['root'], mimeType: DRIVE_FOLDER_MIME }),
+			);
+
+		// 3 separate transient clients sharing the plugin-scoped pool
+		expect((await new GoogleDriveClient(auth, undefined, pool).createFolder('f1', 'root')).id).toBe('a-4');
+		expect((await new GoogleDriveClient(auth, undefined, pool).createFolder('f2', 'root')).id).toBe('a-3');
+		expect((await new GoogleDriveClient(auth, undefined, pool).createFolder('f3', 'root')).id).toBe('a-2');
+
+		const genUrls = () =>
+			mocks.requestUrl.mock.calls
+				.map(([req]) => (req as { url: string }).url)
+				.filter((url) => url.includes('generateIds'));
+
+		expect(genUrls()).toEqual(['https://www.googleapis.com/drive/v3/files/generateIds?count=1000&space=drive']);
+
+		// Switching refreshToken discards remaining 'a-1' without reusing it across accounts
+		settings.refreshToken = 'rtok-2';
+		expect((await new GoogleDriveClient(auth, undefined, pool).createFolder('f4', 'root')).id).toBe('b-2');
+		expect(genUrls()).toHaveLength(2);
+
+		// Explicit clearCachedAccessToken() discards remaining 'b-1' immediately
+		auth.clearCachedAccessToken();
+		expect((await new GoogleDriveClient(auth, undefined, pool).createFolder('f5', 'root')).id).toBe('c-1');
+		expect(genUrls()).toHaveLength(3);
+	});
 });

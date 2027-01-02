@@ -72,7 +72,7 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 		}
 		const context = {
 			auth: plugin.auth, signal, app: plugin.app, pluginId: plugin.manifest.id,
-			drive: new GoogleDriveClient(plugin.auth, signal),
+			drive: new GoogleDriveClient(plugin.auth, signal, plugin.idPool),
 			store: plugin.store, settings: { ...plugin.settings },
 		};
 		if (resumePath)

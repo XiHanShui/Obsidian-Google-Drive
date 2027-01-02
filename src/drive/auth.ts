@@ -96,6 +96,8 @@ async function authRequest<T>(params: RequestUrlParam): Promise<T> {
 export class GoogleAuthManager {
 	private accessToken: AccessTokenState = { token: '', expiresAt: 0 };
 	private accountId = '';
+	private accountFingerprint = '';
+	private tokenFingerprint = '';
 	private cancelLogin?: () => void;
 	private generation = 0;
 	private disposed = false;
@@ -104,7 +106,34 @@ export class GoogleAuthManager {
 	constructor(
 		private readonly getSettings: () => PluginSettings,
 		private readonly onRefreshTokenUpdated: (refreshToken: string) => Promise<void>,
+		private readonly onCredentialsInvalidated?: () => void,
 	) {}
+
+	private readCredentialFingerprint(): string {
+		const s = this.getSettings();
+		return `${s.clientId.trim()}\0${s.refreshToken.trim()}`;
+	}
+
+	getCredentialFingerprint(): string {
+		return this.syncCredentials();
+	}
+
+	private syncCredentials(): string {
+		const fingerprint = this.readCredentialFingerprint();
+		const changed =
+			(this.accountFingerprint && this.accountFingerprint !== fingerprint) ||
+			(this.tokenFingerprint && this.tokenFingerprint !== fingerprint);
+		if (changed) {
+			this.generation++;
+			this.inFlightRefresh = null;
+			this.accountId = '';
+			this.accountFingerprint = '';
+			this.tokenFingerprint = '';
+			this.accessToken = { token: '', expiresAt: 0 };
+			this.onCredentialsInvalidated?.();
+		}
+		return fingerprint;
+	}
 
 	hasCredentials(): boolean {
 		const s = this.getSettings();
@@ -126,10 +155,12 @@ export class GoogleAuthManager {
 	}
 
 	async getAccountId(refresh = false): Promise<string> {
-		if (!refresh && this.accountId) return this.accountId;
+		const fingerprint = this.syncCredentials();
+		if (!refresh && this.accountId && this.accountFingerprint === fingerprint) return this.accountId;
 		const generation = this.generation;
 		const token = await this.getAccessToken();
 		this.check(generation);
+		const verifiedFingerprint = this.readCredentialFingerprint();
 		const response = await authRequest<{ user?: { permissionId?: string } }>({
 			url: 'https://www.googleapis.com/drive/v3/about?fields=user(permissionId)',
 			headers: { Authorization: 'Bearer ' + token },
@@ -137,7 +168,10 @@ export class GoogleAuthManager {
 		this.check(generation);
 		const id = response?.user?.permissionId;
 		if (!id) throw new Error('Unable to verify the Google account.');
-		this.accountId = id;
+		if (this.readCredentialFingerprint() === verifiedFingerprint) {
+			this.accountId = id;
+			this.accountFingerprint = verifiedFingerprint;
+		}
 		return id;
 	}
 
@@ -146,13 +180,18 @@ export class GoogleAuthManager {
 		this.generation++;
 		this.inFlightRefresh = null;
 		this.accountId = '';
+		this.accountFingerprint = '';
+		this.tokenFingerprint = '';
 		this.accessToken = { token: '', expiresAt: 0 };
+		this.onCredentialsInvalidated?.();
 	}
 
 	async getAccessToken(forceRefresh = false): Promise<string> {
+		const fingerprint = this.syncCredentials();
 		if (
 			!forceRefresh &&
 			this.accessToken.token &&
+			this.tokenFingerprint === fingerprint &&
 			this.accessToken.expiresAt - Date.now() > REFRESH_BUFFER_MS
 		) {
 			return this.accessToken.token;
@@ -198,14 +237,20 @@ export class GoogleAuthManager {
 			throw new AuthError('Google OAuth response missing access_token.', 500, false);
 		}
 
+		// 刷新令牌轮换后，立即清除旧账号缓存与预分配 ID 池，确保下次同步核验账号。
+		if (data.refresh_token && data.refresh_token !== refreshToken) {
+			this.accountId = '';
+			this.accountFingerprint = '';
+			await this.onRefreshTokenUpdated(data.refresh_token);
+			this.check(generation);
+			this.onCredentialsInvalidated?.();
+		}
+
 		this.accessToken = {
 			token: data.access_token,
 			expiresAt: Date.now() + (data.expires_in || 3600) * 1000,
 		};
-
-		if (data.refresh_token && data.refresh_token !== refreshToken) {
-			await this.onRefreshTokenUpdated(data.refresh_token);
-		}
+		this.tokenFingerprint = this.readCredentialFingerprint();
 
 		return this.accessToken.token;
 	}
@@ -249,11 +294,16 @@ export class GoogleAuthManager {
 			);
 		}
 
+		this.accountId = '';
+		this.accountFingerprint = '';
+		await this.onRefreshTokenUpdated(data.refresh_token);
+		this.check(generation);
 		this.accessToken = {
 			token: data.access_token,
 			expiresAt: Date.now() + (data.expires_in || 3600) * 1000,
 		};
-		await this.onRefreshTokenUpdated(data.refresh_token);
+		this.tokenFingerprint = this.readCredentialFingerprint();
+		this.onCredentialsInvalidated?.();
 
 		return {
 			refreshToken: data.refresh_token,

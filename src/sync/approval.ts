@@ -110,7 +110,7 @@ function reviewEffects(data: Prepared, decision: Exclude<Decision, false>) {
 }
 
 async function recheckAccount(auth: SyncExecutorOptions['auth'], accountId: string) {
-	if (await auth.getAccountId(true) !== accountId)
+	if (await auth.getAccountId() !== accountId)
 		throw new Error('Google account changed. Preview again.');
 }
 
@@ -189,8 +189,7 @@ export async function approvedSync(request: SyncExecutorOptions) {
 	const { auth, drive, review, signal } = request;
 	const saved = request.loaded ?? await request.store.load();
 	if (saved.pendingMerge && !request.allowInitial) return 'paused' as const;
-	const fresh = !!request.onlyFile || !!request.resumeAutomatic;
-	const accountId = await auth.getAccountId(fresh);
+	const accountId = await auth.getAccountId();
 	signal?.throwIfAborted();
 	const options = {
 		...request, accountId,
@@ -201,8 +200,7 @@ export async function approvedSync(request: SyncExecutorOptions) {
 	if (options.pauseRequested?.()) return;
 	if (request.resumeAutomatic) await verifyReviewRoot(drive, current);
 	if (!requiresReview(current, request)) {
-		// 空闲增量只查游标。直接执行的写入也要验证当前账号。
-		if (!fresh && hasChanges(current.plan)) await recheckAccount(auth, accountId);
+		if (hasChanges(current.plan)) await recheckAccount(auth, accountId);
 		if (options.pauseRequested?.()) return;
 		return { ...current, direct: true };
 	}
@@ -223,6 +221,7 @@ export async function approvedSync(request: SyncExecutorOptions) {
 		current = await prepareSync(options, latest, copyDate, before.paths);
 		if (reviewedRoot && !current.state.rootFolderId) throw new SyncCheckError(ROOT_ERROR);
 		await verifyReviewRoot(drive, current);
+		await recheckAccount(auth, accountId);
 		signal?.throwIfAborted();
 		if (options.pauseRequested?.()) return;
 		const after = reviewEffects(current, decision);

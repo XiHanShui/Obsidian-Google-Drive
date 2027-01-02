@@ -108,14 +108,18 @@ function host(files: Record<string, string> = {}) {
 		return data;
 	});
 	const details: Element[] = [];
+	const unownedButtons = new Set<string>();
+	let pasteInput!: Element;
 	const writes = new Map<string, string>();
 	let uploadedCopy: DriveApiFile | undefined;
+	const createdFolders = new Map<string, DriveApiFile>();
 	const remote = { ...note, version: '1' };
 	const account = { permissionId: 'account' };
 	const uploads: string[] = [];
 	const drive = {
 		revisionData: 'old', badListing: false, failedPath: '', moreChanges: false, failUpdate: false, allowUpload: false, failUpload: false, tagged: true, byName: [] as string[], empty: false,
-		folderName: 'Renamed library', created: [] as string[],
+		folderName: 'Renamed library', created: [] as string[], generateIdsCounts: [] as number[],
+		extraTokens: new Set<string>(), rotateRefreshToken: '',
 		emptyFolder: false, onDownload: () => {}, inaccessible: false,
 	};
 	const tree = {
@@ -140,22 +144,39 @@ function host(files: Record<string, string> = {}) {
 	Object.assign(app, { workspace: { on, getLeaf, onLayoutReady: (fn: () => void) => fn() } });
 
 	class Element extends EventTarget {
-		empty() { buttons.clear(); details.length = 0; }
+		readonly ownButtons = new Set<string>();
+		constructor(private readonly owner?: Element) {
+			super();
+		}
+		trackButton(label: string, handler: () => void) {
+			buttons.set(label, handler);
+			(this.owner ?? this).ownButtons.add(label);
+		}
+		empty() {
+			for (const label of this.ownButtons) buttons.delete(label);
+			this.ownButtons.clear();
+			details.length = 0;
+		}
 		open = false;
+		value = '';
+		files: unknown[] = [];
 		remove() {}
 		querySelector() { return null; }
+		querySelectorAll() { return []; }
 		toggleClass() {}
 		addClass() {}
 		setText(text: string) { messages.push(text); }
-		createEl(_tag: string, options?: { text?: string }) {
+		appendText(text: string) { messages.push(text); }
+		createEl(_tag: string, options?: { text?: string; cls?: string }) {
 			if (options?.text) messages.push(options.text);
-			const child = new Element();
+			const child = new Element(this.owner ?? this);
 			if (_tag === 'details') details.push(child);
-			if (_tag === 'button' && options?.text) buttons.set(options.text, () => child.dispatchEvent(new Event('click')));
+			if (_tag === 'input' && options?.cls === 'gdrive-transfer-input') pasteInput = child;
+			if (_tag === 'button' && options?.text) this.trackButton(options.text, () => child.dispatchEvent(new Event('click')));
 			return child;
 		}
 		createDiv(options?: { text?: string }) {
-			const child = new Element();
+			const child = new Element(this.owner ?? this);
 			if (options?.text) child.setText(options.text);
 			return child;
 		}
@@ -214,10 +235,17 @@ function host(files: Record<string, string> = {}) {
 			setTitle(title: string) { messages.push(title); }
 			onOpen() {}
 			onClose() {}
-			open() { buttons.clear(); details.length = 0; dismiss = () => this.close(); this.onOpen(); }
-			close() { buttons.clear(); this.onClose(); }
+			open() {
+				for (const label of unownedButtons) buttons.delete(label);
+				unownedButtons.clear();
+				this.contentEl.empty();
+				dismiss = () => this.close();
+				this.onOpen();
+			}
+			close() { this.contentEl.empty(); this.onClose(); }
 		},
 		Setting: class {
+			constructor(private readonly container?: Element) {}
 			// 真机 Setting.then 会回传自身。测试中拦截 Promise 的同化调用，避免卡死进程。
 			then(cb: (setting: this) => void, reject?: (error: Error) => void) {
 				if (reject) {
@@ -227,9 +255,11 @@ function host(files: Record<string, string> = {}) {
 				return this;
 			}
 			nameEl = new Element();
-			inputEl = {};
+			inputEl = { type: '', autocomplete: '', setAttribute() {} };
 			addText(render: (input: this) => void) { render(this); return this; }
 			addTextArea(render: (input: this) => void) { render(this); return this; }
+			addDropdown(render: (dropdown: this) => void) { render(this); return this; }
+			addOption() { return this; }
 			setName(text: string) { messages.push(text); return this; }
 			setPlaceholder() { return this; }
 			descEl = new Element();
@@ -238,13 +268,21 @@ function host(files: Record<string, string> = {}) {
 			addToggle(render: (toggle: this) => void) { render(this); return this; }
 			value = false;
 			setValue(value: boolean) { this.value = value; return this; }
-			onChange(fn: (value: boolean) => void) { buttons.set('Toggle', () => fn(!this.value)); return this; }
+			onChange(fn: (value: boolean) => void) {
+				if (this.container) this.container.trackButton('Toggle', () => fn(!this.value));
+				else { buttons.set('Toggle', () => fn(!this.value)); unownedButtons.add('Toggle'); }
+				return this;
+			}
 			addButton(render: (button: this) => void) { render(this); return this; }
 			setButtonText(label: string) { this.label = label; return this; }
 			setDisabled() { return this; }
 			setCta() { return this; }
 			setClass() { return this; }
-			onClick(fn: () => void) { buttons.set(this.label, fn); return this; }
+			onClick(fn: () => void) {
+				if (this.container) this.container.trackButton(this.label, fn);
+				else { buttons.set(this.label, fn); unownedButtons.add(this.label); }
+				return this;
+			}
 		},
 		async requestUrl({ url, method = 'GET', body }: RequestUrlParam) {
 			const { pathname, searchParams } = new URL(url);
@@ -262,12 +300,27 @@ function host(files: Record<string, string> = {}) {
 			};
 			if (pathname === '/token' && method === 'POST' && typeof body === 'string') {
 				const params = new URLSearchParams(body);
-				if (params.get('client_id') === 'demo' && params.get('client_secret') === 'sample' &&
-					params.get('refresh_token') === 'fixture') return ok({ access_token: 'sample', expires_in: 3600 });
+				const cid = params.get('client_id');
+				const csec = params.get('client_secret');
+				const rtok = params.get('refresh_token');
+				if (cid && csec && rtok && (
+					(cid === 'demo' && csec === 'sample' && rtok === 'fixture') ||
+					drive.extraTokens.has(`${cid}\0${csec}\0${rtok}`)
+				)) {
+					const rotated = drive.rotateRefreshToken;
+					drive.rotateRefreshToken = '';
+					if (rotated) drive.extraTokens.add(`${cid}\0${csec}\0${rotated}`);
+					return ok({
+						access_token: 'sample',
+						expires_in: 3600,
+						...(rotated ? { refresh_token: rotated } : {}),
+					});
+				}
 			}
 			if (method === 'POST' && pathname === '/drive/v3/files' && typeof body === 'string') {
 				const { name, id } = JSON.parse(body) as { name: string; id: string };
 				drive.created.push(name);
+				createdFolders.set(id, { id, name, mimeType: 'application/vnd.google-apps.folder' });
 				return ok({ id });
 			}
 			if (pathname === drive.failedPath)
@@ -302,7 +355,16 @@ function host(files: Record<string, string> = {}) {
 			if (method === 'GET') {
 				switch (pathname) {
 					case '/drive/v3/about': return ok({ user: account });
-					case '/drive/v3/files/generateIds': return ok({ ids: ['copy'] });
+					case '/drive/v3/files/generateIds': {
+						const count = Number(searchParams.get('count') ?? 1);
+						drive.generateIdsCounts.push(count);
+						const size = Math.max(1, Math.min(count, 1000));
+						const batch = drive.generateIdsCounts.length;
+						const ids = Array.from({ length: size }, (_, i) =>
+							i === size - 1 && batch === 1 ? 'copy' : `gen-${batch}-${i}`,
+						);
+						return ok({ ids });
+					}
 					case '/drive/v3/files':
 						if (drive.badListing) return { status: 200, get json() { throw new SyntaxError('Invalid response token=fixture'); } };
 						if (searchParams.get('q')?.includes('appProperties')) return ok({ files: drive.tagged ? [{ id: 'folder' }] : [] });
@@ -316,7 +378,7 @@ function host(files: Record<string, string> = {}) {
 						if (remote.parents[0] === 'folder' || searchParams.get('q')?.includes("'config' in parents"))
 							return ok({ files: uploadedCopy ? [remote, uploadedCopy] : [remote] });
 						return ok({ files: [{ id: 'config', name: '.obsidian', mimeType: 'application/vnd.google-apps.folder', parents: ['folder'] }] });
-					case '/drive/v3/files/copy': return ok(uploadedCopy ?? { id: 'copy', name: 'Demo', mimeType: 'application/vnd.google-apps.folder' });
+					case '/drive/v3/files/copy': return ok(uploadedCopy ?? createdFolders.get('copy') ?? { id: 'copy', name: 'Demo', mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/folder': return ok({ id: 'folder', name: drive.folderName, mimeType: 'application/vnd.google-apps.folder' });
 					case '/drive/v3/files/note/revisions':
 						return ok(searchParams.get('pageToken') === 'second' ? {
@@ -337,6 +399,11 @@ function host(files: Record<string, string> = {}) {
 						if (drive.moreChanges && searchParams.get('pageToken') === 'current') return ok({ nextPageToken: 'second-page' });
 						if (!searchParams.get('fields')?.includes('changes(')) return ok({ newStartPageToken: 'next' });
 						return ok({ changes: tree.changes, newStartPageToken: 'next' });
+					default: {
+						const folderId = pathname.startsWith('/drive/v3/files/') ? pathname.slice('/drive/v3/files/'.length) : '';
+						const created = createdFolders.get(folderId);
+						if (created) return ok(created);
+					}
 				}
 			}
 			const uploadTarget = method === 'PATCH' && pathname.startsWith('/upload/drive/v3/files/')
@@ -356,8 +423,8 @@ function host(files: Record<string, string> = {}) {
 				const uploaded = { ...base, id: metadata.id ?? base.id, name, size: String(content.length),
 					md5Checksum: createHash('md5').update(content).digest('hex') };
 				if (uploadTarget && uploadTarget !== remote) Object.assign(uploadTarget, uploaded);
-				if (metadata.id === 'copy') {
-					uploadedCopy = uploaded;
+				if (method === 'POST') {
+					if (metadata.id === 'copy') uploadedCopy = uploaded;
 					if (tree.items.length) tree.items.push(uploaded);
 				}
 				return ok(uploaded);
@@ -440,7 +507,28 @@ function host(files: Record<string, string> = {}) {
 		await flush();
 		return [...buttons.keys()];
 	}
-	return { requireApiVersion: obsidian.requireApiVersion, getLanguage, saveData, buttons, platform: obsidian.Platform, overview, progress, active, driveIO, stateIO, bodyReads, vault: app.vault, load, select, panel, opened, setting, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	async function importCredentials(creds: {
+		clientId: string;
+		clientSecret: string;
+		refreshToken: string;
+		oauthScope?: 'drive.file' | 'drive';
+		remoteFolderName?: string;
+	}) {
+		drive.extraTokens.add(`${creds.clientId}\0${creds.clientSecret}\0${creds.refreshToken}`);
+		await setting('Account and folder', 'Connection');
+		await setting('Import or export credentials', 'Import JSON');
+		pasteInput.value = JSON.stringify({
+			oauthScope: 'drive.file',
+			remoteFolderName: settings.remoteFolderName,
+			...creds,
+		});
+		await select('Import');
+		await select('Verify account');
+		await select('Save connection');
+		await select('Later');
+		await setting('Connection', 'Back to overview');
+	}
+	return { requireApiVersion: obsidian.requireApiVersion, getLanguage, saveData, buttons, platform: obsidian.Platform, overview, progress, active, driveIO, stateIO, bodyReads, vault: app.vault, load, select, panel, opened, setting, importCredentials, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 export { host, statePath, cursorPath, note };
