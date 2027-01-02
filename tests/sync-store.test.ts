@@ -778,6 +778,46 @@ describe('SyncStore append-only WAL, crash recovery, and auto-compaction', () =>
 		const reloadedWal = await new SyncStore(adapter as never, '.obsidian', PLUGIN_ID).load();
 		expect(reloadedWal).toEqual(next);
 	});
+
+	it('persists bootstrapSnapshot metadata across v3 snapshots and WAL records', async () => {
+		const { adapter } = createInMemoryEnv({}, []);
+		const store = new SyncStore(adapter as never, '.obsidian', PLUGIN_ID);
+		const state = sampleState(2);
+		state.bootstrapSnapshot = {
+			fileId: 'snap-1',
+			createdAt: 1_700_000_000_000,
+			changesCount: 3,
+			changesPageToken: 'token-1',
+		};
+
+		await store.save(state);
+		const loaded = await new SyncStore(adapter as never, '.obsidian', PLUGIN_ID).load();
+		expect(loaded.bootstrapSnapshot).toEqual(state.bootstrapSnapshot);
+
+		// Update bootstrapSnapshot via WAL commit
+		const walPath = store.getStateFilePath().replace('local-state.json', 'local-state.wal');
+		const next = await store.load();
+		next.bootstrapSnapshot = {
+			fileId: 'snap-1',
+			createdAt: 1_700_000_000_000,
+			changesCount: 12,
+			changesPageToken: 'token-2',
+		};
+		next.changesPageToken = 'token-2';
+		await store.commit(next);
+		expect(await adapter.exists(walPath)).toBe(true);
+
+		const replayed = await new SyncStore(adapter as never, '.obsidian', PLUGIN_ID).load();
+		expect(replayed.bootstrapSnapshot).toEqual(next.bootstrapSnapshot);
+
+		// Clear bootstrapSnapshot via WAL commit
+		const cleared = await store.load();
+		delete cleared.bootstrapSnapshot;
+		cleared.changesPageToken = 'token-3';
+		await store.commit(cleared);
+		const replayedClear = await new SyncStore(adapter as never, '.obsidian', PLUGIN_ID).load();
+		expect(replayedClear.bootstrapSnapshot).toBeUndefined();
+	});
 });
 
 

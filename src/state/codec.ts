@@ -1,4 +1,4 @@
-import type { BaseEntry, RemoteNode, SyncState } from '../types';
+import type { BaseEntry, BootstrapSnapshotMeta, RemoteNode, SyncState } from '../types';
 import { replayReceipt } from '../sync/receive-only';
 
 const FLAG_FOLDER = 1;
@@ -24,6 +24,7 @@ interface DiskStateV3 {
 	pendingMerge?: boolean;
 	receiptPaths?: string[];
 	recoveryCopies?: SyncState['recoveryCopies'];
+	bootstrapSnapshot?: BootstrapSnapshotMeta;
 	configConflicts?: string[];
 	p: string[];
 	n: DiskNodeV3[];
@@ -75,6 +76,7 @@ export function cloneSyncState(state: SyncState): SyncState {
 		}
 		copy.recoveryCopies = copies;
 	}
+	if (state.bootstrapSnapshot) copy.bootstrapSnapshot = { ...state.bootstrapSnapshot };
 	return copy;
 }
 
@@ -196,6 +198,7 @@ export function encodeSnapshot(state: SyncState): string {
 	if (state.pendingMerge !== undefined) disk.pendingMerge = state.pendingMerge;
 	if (state.receiptPaths !== undefined) disk.receiptPaths = state.receiptPaths;
 	if (state.recoveryCopies !== undefined) disk.recoveryCopies = state.recoveryCopies;
+	if (state.bootstrapSnapshot !== undefined) disk.bootstrapSnapshot = state.bootstrapSnapshot;
 	if (state.configConflicts !== undefined) disk.configConflicts = state.configConflicts;
 	if (extraBase) disk.base = extraBase;
 	return JSON.stringify(disk);
@@ -434,6 +437,25 @@ function decodeV3(disk: DiskStateV3, receipt?: string): { state: SyncState; vers
 	if (disk.pendingMerge !== undefined) state.pendingMerge = disk.pendingMerge;
 	if (disk.receiptPaths !== undefined) state.receiptPaths = disk.receiptPaths;
 	if (disk.recoveryCopies !== undefined) state.recoveryCopies = disk.recoveryCopies;
+	if (disk.bootstrapSnapshot !== undefined) {
+		const bs = disk.bootstrapSnapshot;
+		if (
+			!bs ||
+			typeof bs !== 'object' ||
+			Array.isArray(bs) ||
+			typeof bs.fileId !== 'string' ||
+			!bs.fileId ||
+			typeof bs.createdAt !== 'number' ||
+			!Number.isFinite(bs.createdAt) ||
+			typeof bs.changesCount !== 'number' ||
+			!Number.isInteger(bs.changesCount) ||
+			bs.changesCount < 0 ||
+			typeof bs.changesPageToken !== 'string'
+		) {
+			throw new Error('Missing or invalid sync metadata.');
+		}
+		state.bootstrapSnapshot = { ...bs };
+	}
 	if (disk.configConflicts !== undefined) state.configConflicts = disk.configConflicts;
 
 	if (receipt) {

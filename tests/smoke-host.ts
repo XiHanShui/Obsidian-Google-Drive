@@ -1,6 +1,7 @@
 import { createHash } from 'node:crypto';
 import { Buffer } from 'node:buffer';
 import { readFileSync } from 'node:fs';
+import { setImmediate as realSetImmediate } from 'node:timers';
 import { runInNewContext } from 'node:vm';
 import { expect, vi } from 'vitest';
 import { TFile, TFolder, type App, type PluginManifest, type RequestUrlParam } from 'obsidian';
@@ -139,13 +140,14 @@ function host(files: Record<string, string> = {}) {
 	let batchSeq = 0;
 	const resumableSessions = new Map<string, { id: string; name: string; parents: string[]; size: number; chunks: Uint8Array[] }>();
 	const tree = {
-		media: new Map<string, string>(), interrupt: '',
+		media: new Map<string, string>(), binaryMedia: new Map<string, Uint8Array>(), interrupt: '',
 		wait: undefined as Promise<void> | undefined, items: [] as DriveApiFile[], trash: [] as string[], changes: [] as DriveChangeItem[], deny: '',
 	};
 	const settings = {
 		settingsVersion: 2, syncConfigDir: false, clientId: 'demo', clientSecret: 'sample', refreshToken: 'fixture',
 		remoteFolderName: 'Demo', oauthScope: 'drive.file', ignorePatterns: 'private.md',
 		autoSync: true, autoSyncDelaySec: 12, pollIntervalMin: 3, adaptivePolling: false, syncOnFocus: true, syncOnStartup: true,
+		enableBootstrapSnapshot: false,
 	};
 	function on(name: string, fn: () => void) {
 		expect(listeners.has(name), name).toBe(false);
@@ -390,6 +392,12 @@ function host(files: Record<string, string> = {}) {
 					const item = tree.items.find(f => routePathname === '/drive/v3/files/' + f.id);
 					if (item && routeMethod === 'GET' && routeSearch.get('alt') === 'media') {
 						if (tree.interrupt === item.id) return { status: 403, text: 'Download denied' };
+						const bin = tree.binaryMedia.get(item.id) ?? tree.binaryMedia.get(item.name);
+						if (bin) {
+							const arrayBuffer = bin.slice().buffer;
+							io.received += arrayBuffer.byteLength;
+							return { status: 200, arrayBuffer };
+						}
 						return media(tree.media.get(item.name) ?? (item.id === 'second' ? 'def' : 'abc'));
 					}
 					if (item && routeMethod === 'GET') return ok(item);
@@ -529,22 +537,39 @@ function host(files: Record<string, string> = {}) {
 					? (routePathname === '/upload/drive/v3/files/note' ? remote : tree.items.find(f => routePathname === '/upload/drive/v3/files/' + f.id))
 					: undefined;
 				if (drive.allowUpload && ((routeMethod === 'POST' && routePathname === '/upload/drive/v3/files') || uploadTarget)) {
-					const parts = new TextDecoder().decode(routeBody as ArrayBuffer).split('\r\n\r\n');
-					const metadata = JSON.parse(parts[1]!.split('\r\n')[0]!) as { name?: string; id?: string; parents?: string[] };
-					const content = parts[2]!.split('\r\n--')[0]!;
+					const rawBuf = Buffer.from(routeBody as ArrayBuffer);
+					const sep = Buffer.from('\r\n\r\n');
+					const firstSep = rawBuf.indexOf(sep);
+					const secondSep = rawBuf.indexOf(sep, firstSep + 4);
+					const metaEnd = rawBuf.indexOf(Buffer.from('\r\n'), firstSep + 4);
+					const metadata = JSON.parse(rawBuf.subarray(firstSep + 4, metaEnd).toString('utf8')) as {
+						name?: string; id?: string; parents?: string[]; mimeType?: string; modifiedTime?: string;
+					};
+					const closingIdx = rawBuf.lastIndexOf(Buffer.from('\r\n--'));
+					const rawContent = rawBuf.subarray(secondSep + 4, closingIdx);
+					const content = rawContent.toString('utf8');
 					uploads.push(content);
 					if (tree.wait) await tree.wait;
 					if (drive.failUpdate && routeMethod === 'PATCH') return { status: 403, text: 'Bearer fixture raw response' };
 					if (drive.failUpload) return { status: 403, text: 'Insufficient permissions' };
 					const base = uploadTarget ?? remote;
 					const name = metadata.name ?? base.name;
+					const mimeType = metadata.mimeType ?? base.mimeType;
 					writes.set(name, content);
-					let uploaded: DriveApiFile = { ...base, id: metadata.id ?? base.id, name,
+					let uploaded: DriveApiFile = {
+						...base,
+						id: metadata.id ?? base.id,
+						name,
+						mimeType,
 						parents: metadata.parents ?? base.parents,
-						size: String(content.length),
-						md5Checksum: createHash('md5').update(content).digest('hex') };
+						size: String(rawContent.byteLength),
+						md5Checksum: createHash('md5').update(rawContent).digest('hex'),
+					};
 					if (routeMethod === 'PATCH' && drive.onPatch) {
 						uploaded = drive.onPatch(uploaded.id, base, content, uploaded) ?? uploaded;
+					}
+					if (mimeType === 'application/gzip' || name === '.gdrive-sync-bootstrap.v1.gz') {
+						tree.binaryMedia.set(uploaded.id, new Uint8Array(rawContent));
 					}
 					if (uploadTarget && uploadTarget !== remote) Object.assign(uploadTarget, uploaded);
 					if (routeMethod === 'POST') {
@@ -679,6 +704,45 @@ function host(files: Record<string, string> = {}) {
 			return { status: 400, json: {} };
 		},
 	};
+	let streamsInFlight = 0;
+	const trackStream = <T extends typeof CompressionStream | typeof DecompressionStream>(Ctor: T) =>
+		class extends (Ctor as unknown as { new (format: CompressionFormat): CompressionStream }) {
+			constructor(format: CompressionFormat) {
+				super(format);
+				streamsInFlight++;
+				let settled = false;
+				const finish = () => {
+					if (settled) return;
+					settled = true;
+					streamsInFlight--;
+				};
+				const readable = this.readable;
+				const origGetReader = readable.getReader.bind(readable);
+				Object.defineProperty(readable, 'getReader', {
+					configurable: true,
+					value: () => {
+						const reader = origGetReader();
+						const origRead = reader.read.bind(reader);
+						reader.read = async () => {
+							try {
+								const res = await origRead();
+								if (res.done) finish();
+								return res;
+							} catch (err) {
+								finish();
+								throw err;
+							}
+						};
+						const origCancel = reader.cancel.bind(reader);
+						reader.cancel = async (reason?: unknown) => {
+							finish();
+							return origCancel(reason);
+						};
+						return reader;
+					},
+				});
+			}
+		};
 	const doc = { visibilityState: 'visible' as 'visible' | 'hidden' };
 	const module = { exports: {} as typeof import('../src/main') };
 	// 只给生产包注入宿主 API，不提供网络、文件系统和插件内部模块。
@@ -689,8 +753,16 @@ function host(files: Record<string, string> = {}) {
 		},
 		window: { setInterval, clearInterval, setTimeout, clearTimeout },
 		Date, Error, document: doc, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController,
+		CompressionStream: trackStream(CompressionStream),
+		DecompressionStream: trackStream(DecompressionStream),
 	});
-	const flush = () => vi.advanceTimersByTimeAsync(0);
+	const flush = async () => {
+		await vi.advanceTimersByTimeAsync(0);
+		while (streamsInFlight > 0) {
+			await new Promise<void>(resolve => realSetImmediate(resolve));
+			await vi.advanceTimersByTimeAsync(0);
+		}
+	};
 	async function load() {
 		expect(manifest.id).toBe('gdrive-vault-sync-xhs');
 		const plugin = new module.exports.default(app as unknown as App, manifest);

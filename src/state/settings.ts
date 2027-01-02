@@ -33,6 +33,7 @@ export function readSettings(raw: unknown) {
 		if (typeof settings[key] !== 'string') settings[key] = '';
 	}
 	if (settings.oauthScope !== 'drive' && settings.oauthScope !== 'drive.file') settings.oauthScope = 'drive.file';
+	settings.enableBootstrapSnapshot = settings.enableBootstrapSnapshot === true;
 	for (const key of ['syncOnStartup', 'syncOnFocus', 'autoSync'] as const)
 		settings[key] = saved?.settingsVersion === 2 && settings[key] === true;
 	const { pollIntervalMin, autoSyncDelaySec, massDeleteThreshold, automaticPause } = settings;

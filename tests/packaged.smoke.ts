@@ -3639,3 +3639,270 @@ it('resolves two-way conflicts via server-side files.copy in <= 4 Drive requests
 	expect(mdFx.uploads).toEqual([mergedText]);
 	stopMd();
 });
+
+it('creates, uploads, and downloads zero bootstrap snapshots when enableBootstrapSnapshot is disabled by default (#45)', async () => {
+	const fx = host({ 'a.md': 'alpha', 'b.md': 'beta' });
+	fx.settings.syncOnStartup = false;
+	fx.settings.autoSync = false;
+	fx.settings.pollIntervalMin = 0;
+	fx.drive.allowUpload = true;
+	fx.tree.items.push(
+		{ ...note, id: 'fa', name: 'a.md', parents: ['folder'], size: '5', md5Checksum: createHash('md5').update('alpha').digest('hex'), version: '1' },
+		{ ...note, id: 'fb', name: 'b.md', parents: ['folder'], size: '4', md5Checksum: createHash('md5').update('beta').digest('hex'), version: '1' },
+	);
+	const stop = await fx.load();
+	await fx.select('sync-now');
+	await fx.select('Merge both sides');
+	await fx.select('Confirm merge');
+
+	expect(fx.tree.items.some(f => f.name === '.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+	expect(fx.writes.has('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+
+	// Even if another device placed a snapshot file on Drive, a device with default disabled never downloads it or syncs it locally
+	const snapBytes = new TextEncoder().encode('not-used');
+	const snapNode = {
+		id: 'snap-ignored', name: '.gdrive-sync-bootstrap.v1.gz', parents: ['folder'],
+		mimeType: 'application/gzip', modifiedTime: note.modifiedTime,
+		size: String(snapBytes.byteLength), md5Checksum: createHash('md5').update(snapBytes).digest('hex'), version: '1',
+	};
+	const devB = host();
+	devB.settings.syncOnStartup = false;
+	devB.settings.autoSync = false;
+	devB.settings.pollIntervalMin = 0;
+	devB.tree.items.push(...fx.tree.items, snapNode);
+	devB.tree.media.set('a.md', 'alpha');
+	devB.tree.media.set('b.md', 'beta');
+	devB.tree.binaryMedia.set(snapNode.id, snapBytes);
+	const stopB = await devB.load();
+	await devB.select('sync-now');
+	await devB.select('Receive only');
+	await devB.select('Confirm downloads');
+
+	expect(devB.requests).not.toContain(`/drive/v3/files/${snapNode.id}?alt=media`);
+	expect(await devB.adapter.exists('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+	expect(await devB.adapter.read('a.md')).toBe('alpha');
+	expect(await devB.adapter.read('b.md')).toBe('beta');
+	stopB();
+	stop();
+});
+
+it('accelerates 319-file new-device cold start with 1 snapshot download + 1 incremental file download while preserving local drafts (#45)', async () => {
+	// Device A: 318 plain files across subfolders, opt-in bootstrap snapshot enabled
+	const devA = host();
+	devA.settings.syncOnStartup = false;
+	devA.settings.autoSync = false;
+	devA.settings.pollIntervalMin = 0;
+	devA.settings.enableBootstrapSnapshot = true;
+	devA.drive.allowUpload = true;
+
+	const folderNodes: { id: string; name: string }[] = [];
+	for (let d = 0; d < 6; d++) {
+		const name = `dir${d}`;
+		folderNodes.push({ id: `d-${d}`, name });
+		devA.folders.add(name);
+		devA.tree.items.push({
+			id: `d-${d}`, name, parents: ['folder'],
+			mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime,
+		});
+	}
+
+	const expectedFiles = new Map<string, string>();
+	for (let i = 0; i < 318; i++) {
+		const folder = folderNodes[i % folderNodes.length]!;
+		const fileName = `note-${i}.md`;
+		const relPath = `${folder.name}/${fileName}`;
+		const content = `# Note ${i}\nShared markdown body for bootstrap snapshot verification #${i}.\n`;
+		expectedFiles.set(relPath, content);
+		await devA.adapter.write(relPath, content);
+		devA.tree.items.push({
+			...note,
+			id: `f-${i}`,
+			name: fileName,
+			parents: [folder.id],
+			size: String(new TextEncoder().encode(content).byteLength),
+			md5Checksum: createHash('md5').update(content).digest('hex'),
+			version: '1',
+		});
+	}
+
+	const stopA = await devA.load();
+	await devA.select('sync-now');
+	await devA.select('Merge both sides');
+	await devA.select('Confirm merge');
+
+	// Device A published the hidden compressed snapshot archive in Drive root while keeping all 318 plain files
+	const snapItem = devA.tree.items.find(item => item.name === '.gdrive-sync-bootstrap.v1.gz');
+	expect(snapItem).toBeDefined();
+	expect(snapItem!.parents).toEqual(['folder']);
+	const snapPayload = devA.tree.binaryMedia.get(snapItem!.id);
+	expect(snapPayload).toBeDefined();
+	expect(snapPayload!.byteLength).toBeGreaterThan(0);
+	expect(await devA.adapter.exists('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+
+	// Cooldown prevents re-uploading snapshot on a 1-file edit within 24h
+	devA.requests.length = 0;
+	await devA.adapter.write('dir0/note-0.md', expectedFiles.get('dir0/note-0.md')!);
+	await devA.select('sync-now');
+	expect(devA.requests.filter(r => r.startsWith('/upload/drive/v3/files'))).toEqual([]);
+
+	// Manual Maintenance trigger updates the snapshot on demand (verify EN & ZH buttons work)
+	devA.requests.length = 0;
+	await devA.setting('Troubleshooting', 'Maintenance');
+	await devA.setting('Bootstrap snapshot', 'Update bootstrap snapshot');
+	expect(devA.requests).toContain(`/upload/drive/v3/files/${snapItem!.id}`);
+	devA.getLanguage.mockReturnValue('zh');
+	devA.requests.length = 0;
+	await devA.setting('冷启动快照', '更新冷启动快照');
+	expect(devA.requests).toContain(`/upload/drive/v3/files/${snapItem!.id}`);
+	devA.getLanguage.mockReturnValue('en');
+
+	// Snapshot publish failure is non-fatal and never fails the user's sync
+	devA.requests.length = 0;
+	await devA.adapter.write('dir0/note-1.md', 'edited-while-snap-fails');
+	devA.drive.onRequest = async (req) => {
+		if (req.method === 'PATCH' && req.pathname === `/upload/drive/v3/files/${snapItem!.id}`) {
+			return { status: 500, text: 'temporary snapshot failure' };
+		}
+		return undefined;
+	};
+	await vi.advanceTimersByTimeAsync(24 * 60 * 60 * 1000 + 1000);
+	await devA.select('sync-now');
+	expect(devA.writes.get('note-1.md')).toBe('edited-while-snap-fails');
+	expect(devA.messages.at(-1)).not.toMatch(/failed/i);
+	devA.drive.onRequest = undefined;
+	// Restore note-1.md content in local vault & Drive and refresh snapshot cleanly for Device B
+	await devA.adapter.write('dir0/note-1.md', expectedFiles.get('dir0/note-1.md')!);
+	await devA.select('sync-now');
+	await devA.setting('Bootstrap snapshot', 'Update bootstrap snapshot');
+
+	// Add a 319th newer Drive file AFTER the snapshot was generated
+	const newerContent = 'created on Drive after bootstrap snapshot';
+	const newerFile = {
+		...note,
+		id: 'f-newer',
+		name: 'newer-after-snap.md',
+		parents: ['folder'],
+		size: String(new TextEncoder().encode(newerContent).byteLength),
+		md5Checksum: createHash('md5').update(newerContent).digest('hex'),
+		version: '1',
+	};
+	expectedFiles.set('newer-after-snap.md', newerContent);
+
+	// Device B: fresh device with pre-existing local draft + a conflicting local draft at dir0/note-0.md
+	const devB = host({
+		'local-draft.md': 'unsynced local draft',
+		'dir0/note-0.md': 'local conflicting draft',
+	});
+	devB.folders.add('dir0');
+	devB.settings.syncOnStartup = false;
+	devB.settings.autoSync = false;
+	devB.settings.pollIntervalMin = 0;
+	devB.settings.enableBootstrapSnapshot = true;
+	devB.tree.items.push(
+		...devA.tree.items.map(item => ({ ...item })),
+		newerFile,
+	);
+	devB.tree.binaryMedia.set(snapItem!.id, devA.tree.binaryMedia.get(snapItem!.id)!);
+	devB.tree.media.set('newer-after-snap.md', newerContent);
+	devB.tree.media.set('note-0.md', expectedFiles.get('dir0/note-0.md')!);
+
+	const stopB = await devB.load();
+	await devB.select('sync-now');
+	await devB.select('Receive only');
+	devB.requests.length = 0;
+	await devB.select('Confirm downloads');
+
+	// Media downloads during cold start: ONLY 1 snapshot download + 1 newer file + 1 conflict recovery copy (NOT 319!)
+	const mediaDownloads = devB.requests.filter(r => r.endsWith('?alt=media'));
+	expect(mediaDownloads).toHaveLength(3);
+	expect(mediaDownloads).toContain(`/drive/v3/files/${snapItem!.id}?alt=media`);
+	expect(mediaDownloads).toContain('/drive/v3/files/f-newer?alt=media');
+	expect(mediaDownloads).toContain('/drive/v3/files/f-0?alt=media');
+
+	// Verify all 317 non-conflicting snapshot files + 1 newer file were materialized with exact contents
+	for (const [path, expected] of expectedFiles) {
+		if (path === 'dir0/note-0.md') continue;
+		expect(await devB.adapter.read(path), path).toBe(expected);
+	}
+	// Pre-existing local drafts were preserved untouched, recovery copy saved, and hidden snapshot never entered local vault
+	expect(await devB.adapter.read('local-draft.md')).toBe('unsynced local draft');
+	expect(await devB.adapter.read('dir0/note-0.md')).toBe('local conflicting draft');
+	expect(await devB.adapter.exists('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+	const recoveryEntries = await devB.adapter.list('GDrive recovery');
+	expect(recoveryEntries.files).toHaveLength(1);
+	expect(await devB.adapter.read(recoveryEntries.files[0]!)).toBe(expectedFiles.get('dir0/note-0.md'));
+
+	// Device C: fresh device with ONLY a non-conflicting local draft -> literally 1 snapshot download + 1 newer file download (2 GETs total!)
+	const devC = host({ 'local-draft.md': 'keep my draft' });
+	devC.settings.syncOnStartup = false;
+	devC.settings.autoSync = false;
+	devC.settings.pollIntervalMin = 0;
+	devC.settings.enableBootstrapSnapshot = true;
+	devC.tree.items.push(
+		...devA.tree.items.map(item => ({ ...item })),
+		newerFile,
+	);
+	devC.tree.binaryMedia.set(snapItem!.id, devA.tree.binaryMedia.get(snapItem!.id)!);
+	devC.tree.media.set('newer-after-snap.md', newerContent);
+	const stopC = await devC.load();
+	await devC.select('sync-now');
+	await devC.select('Receive only');
+	devC.requests.length = 0;
+	await devC.select('Confirm downloads');
+
+	expect(devC.requests.filter(r => r.endsWith('?alt=media'))).toEqual([
+		`/drive/v3/files/${snapItem!.id}?alt=media`,
+		'/drive/v3/files/f-newer?alt=media',
+	]);
+	expect(await devC.adapter.read('local-draft.md')).toBe('keep my draft');
+	expect(await devC.adapter.read('dir0/note-0.md')).toBe(expectedFiles.get('dir0/note-0.md'));
+	expect(await devC.adapter.read('newer-after-snap.md')).toBe(newerContent);
+
+	stopC();
+	stopB();
+	stopA();
+});
+
+it('falls back transparently to normal per-file download when Drive bootstrap snapshot is corrupted (#45)', async () => {
+	const corruptedBytes = new Uint8Array([0x1f, 0x8b, 0x08, 0x00, 0xde, 0xad, 0xbe, 0xef]);
+	const badSnap = {
+		id: 'bad-snap',
+		name: '.gdrive-sync-bootstrap.v1.gz',
+		parents: ['folder'],
+		mimeType: 'application/gzip',
+		modifiedTime: note.modifiedTime,
+		size: String(corruptedBytes.byteLength),
+		md5Checksum: createHash('md5').update(corruptedBytes).digest('hex'),
+		version: '1',
+	};
+	const devB = host({ 'local-draft.md': 'keep me safe' });
+	devB.settings.syncOnStartup = false;
+	devB.settings.autoSync = false;
+	devB.settings.pollIntervalMin = 0;
+	devB.settings.enableBootstrapSnapshot = true;
+	devB.tree.items.push(
+		badSnap,
+		{ ...note, id: 'f1', name: 'one.md', parents: ['folder'], size: '5', md5Checksum: createHash('md5').update('first').digest('hex'), version: '1' },
+		{ ...note, id: 'f2', name: 'two.md', parents: ['folder'], size: '6', md5Checksum: createHash('md5').update('second').digest('hex'), version: '1' },
+	);
+	devB.tree.binaryMedia.set('bad-snap', corruptedBytes);
+	devB.tree.media.set('one.md', 'first');
+	devB.tree.media.set('two.md', 'second');
+
+	const stopB = await devB.load();
+	await devB.select('sync-now');
+	await devB.select('Receive only');
+	devB.requests.length = 0;
+	await devB.select('Confirm downloads');
+
+	// Attempted snapshot once, fell back cleanly to individual file downloads with zero data loss
+	const mediaDownloads = devB.requests.filter(r => r.endsWith('?alt=media'));
+	expect(mediaDownloads).toContain('/drive/v3/files/bad-snap?alt=media');
+	expect(mediaDownloads).toContain('/drive/v3/files/f1?alt=media');
+	expect(mediaDownloads).toContain('/drive/v3/files/f2?alt=media');
+	expect(await devB.adapter.read('one.md')).toBe('first');
+	expect(await devB.adapter.read('two.md')).toBe('second');
+	expect(await devB.adapter.read('local-draft.md')).toBe('keep me safe');
+	expect(await devB.adapter.exists('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
+	stopB();
+});
