@@ -1,6 +1,6 @@
 import type { Vault } from 'obsidian';
 import type { RemoteSnapshot, SyncAction, SyncPlan, SyncState } from '../types';
-import { conflictEffect, planConflictCopies, type SiblingSource } from './conflict-copies';
+import { conflictEffect, planConflictCopies } from './conflict-copies';
 export { conflictEffect, reserveRecoveryCopies } from './conflict-copies';
 
 export function affectedItems(plan: SyncPlan) {
@@ -52,9 +52,7 @@ export function summarize(actions: SyncAction[], deletions: SyncPlan['deletePrev
 
 export async function reserveCopies(
 	plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot,
-	siblings?: SiblingSource,
 ) {
-	const verified = await planConflictCopies(plan, vault, state, remote, siblings);
+	await planConflictCopies(plan, vault, state, remote);
 	plan.summary = summarize(plan.actions, plan.deletePreview);
-	return verified;
 }

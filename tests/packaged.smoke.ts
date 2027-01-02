@@ -1266,13 +1266,24 @@ it.each(['duplicate', 'replaced', 'inaccessible', 'account changed', 'wrong chec
 			await select('View Drive version');
 			account.permissionId = 'other';
 		}
-		if (reason === 'replaced') remote.parents = ['outside'];
-		if (reason === 'duplicate' || reason === 'replaced') tree.items.push(remote, { ...note, id: 'replacement' });
+		if (reason === 'replaced') {
+			remote.parents = ['outside'];
+			tree.changes.push({ fileId: remote.id, file: remote });
+		}
+		if (reason === 'duplicate' || reason === 'replaced') {
+			const replacement = { ...note, id: 'replacement' };
+			tree.items.push(remote, replacement);
+			tree.changes.push({ fileId: replacement.id, file: replacement });
+		}
 		if (reason === 'inaccessible') drive.inaccessible = true;
 		if (reason === 'wrong checksum') remote.md5Checksum = 'd41d8cd98f00b204e9800998ecf8427e';
 		if (reason === 'version only') drive.onDownload = () => { remote.version = '2'; };
 		if (reason === 'new revision') drive.onDownload = () => { remote.modifiedTime = '2026-05-01T00:00:00Z'; };
-		if (reason === 'new duplicate') drive.onDownload = () => { tree.items.push(remote, { ...note, id: 'extra' }); };
+		if (reason === 'new duplicate') drive.onDownload = () => {
+			const extra = { ...note, id: 'extra' };
+			tree.items.push(remote, extra);
+			tree.changes.push({ fileId: extra.id, file: extra });
+		};
 		requests.length = 0;
 		await panel();
 		await select('Save Drive copy');
@@ -1293,10 +1304,14 @@ it('opens and compares distinct recovery copies for same-named notes while prese
 	settings.syncOnStartup = false;
 	for (const name of ['A', 'B']) {
 		await adapter.write(name + '/note.md', 'draft in ' + name);
-		tree.items.push({ id: name, name, parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' });
+		const dir = { id: name, name, parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' };
+		tree.items.push(dir);
+		tree.changes.push({ fileId: dir.id, file: dir });
 	}
-	tree.items.push({ ...note, id: 'first', parents: ['A'] },
-		{ ...note, id: 'second', parents: ['B'], md5Checksum: '4ed9407630eb1000c0f6b63842defa7d' });
+	const firstRemote = { ...note, id: 'first', parents: ['A'] };
+	const secondRemote = { ...note, id: 'second', parents: ['B'], md5Checksum: '4ed9407630eb1000c0f6b63842defa7d' };
+	tree.items.push(firstRemote, secondRemote);
+	tree.changes.push({ fileId: firstRemote.id, file: firstRemote }, { fileId: secondRemote.id, file: secondRemote });
 	const stop = await load();
 	await panel('A/note.md');
 	await select('Save Drive copy');
@@ -1383,12 +1398,12 @@ it.each(['completion', 'failed settings save'])('keeps an unrelated deadline thr
 	await vi.advanceTimersByTimeAsync(6000);
 	await select('check-sync-health');
 	await select('deep-verify-sync');
-	const checked = cursors.length;
 	await adapter.write('note.md', 'one');
 	let finish!: () => void;
 	tree.wait = new Promise<void>(resolve => { finish = resolve; });
 	await panel();
 	await select('Sync this file with Drive');
+	const checked = cursors.length;
 	expect(uploads).toEqual(['one']);
 	await adapter.write('note.md', 'two');
 	listeners.get('modify')!({ path: 'note.md' });
@@ -1419,10 +1434,13 @@ it.each(['file', 'vault'])('keeps one copy across reloads and repeated original 
 	async function sync(mode: string) {
 		const stop = await load();
 		if (mode === 'file') {
-			const before = cursors.length;
+			const beforeToken = await adapter.exists(cursorPath)
+				? (JSON.parse(await adapter.read(cursorPath)) as { changesPageToken: string }).changesPageToken
+				: (JSON.parse(await adapter.read(statePath)) as { changesPageToken: string }).changesPageToken;
 			await panel();
 			await select('Sync this file with Drive');
-			expect(cursors).toHaveLength(before);
+			expect(cursors.at(-1)).toBe(beforeToken);
+			expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: beforeToken });
 		} else await select('sync-now');
 		stop();
 	}
@@ -1449,7 +1467,10 @@ it('syncs a selected note past unrelated Drive duplicates without consuming the 
 	const { load, settings, select, panel, tree, messages, adapter, cursors, drive, writes, account, listeners, importCredentials } = upgrade(true);
 	settings.syncOnStartup = false;
 	drive.allowUpload = true;
-	tree.items.push(note, { ...note, id: 'a', name: 'duplicate.md' }, { ...note, id: 'b', name: 'duplicate.md' });
+	const dupA = { ...note, id: 'a', name: 'duplicate.md' };
+	const dupB = { ...note, id: 'b', name: 'duplicate.md' };
+	tree.items.push(note, dupA, dupB);
+	tree.changes.push({ fileId: dupA.id, file: dupA }, { fileId: dupB.id, file: dupB });
 	const stop = await load();
 	await adapter.write('pending.md', 'other edit');
 	listeners.get('modify')!({ path: 'pending.md' });
@@ -1458,10 +1479,11 @@ it('syncs a selected note past unrelated Drive duplicates without consuming the 
 	await select('Sync this file with Drive');
 	expect(messages).toContain('File synced · note.md');
 	expect([...writes.entries()]).toEqual([['note.md', 'edited']]);
-	expect(cursors).toEqual([]);
-	expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: 'current', lastSyncAt: 2000 });
-	await vi.advanceTimersByTimeAsync(12000);
 	expect(cursors).toEqual(['current']);
+	expect(JSON.parse(await adapter.read(statePath))).toMatchObject({ changesPageToken: 'current', lastSyncAt: 2000 });
+	tree.changes.length = 0;
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(cursors).toEqual(['current', 'current']);
 	expect(writes.get('pending.md')).toBe('other edit');
 	await adapter.write('note.md', 'must stay local');
 	account.permissionId = 'other';
@@ -2353,15 +2375,18 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	});
 	expect(folderRename.stateWriteBytes).toBeLessThan(20000);
 
-	// 4. Single-file sync at depth 3: 19 Drive calls (0 /about after #36) + 0 state reads + tiny WAL append (< 300 B)
+	// 4. Single-file sync at depth 3: 2 Drive calls (1 changes refresh + 1 uploadUpdate) + 0 state reads + tiny WAL append (< 300 B)
 	expect(singleFile).toMatchObject({
-		driveRequests: 19,
-		driveReceived: 2312,
+		driveRequests: 2,
 		stateReads: 0,
 		stateReadBytes: 0,
 		stateWrites: 1,
 		bodyReads: 2,
 		vaultScans: 0,
+		requests: [
+			'/drive/v3/changes',
+			'/upload/drive/v3/files/deep',
+		],
 	});
 	expect(singleFile.driveSent).toBeGreaterThan(240);
 	expect(singleFile.stateWriteBytes).toBeLessThan(300);
@@ -2495,5 +2520,70 @@ it('reuses cached accountId and plugin-scoped count=1000 ID pool across syncs, a
 	expect(writes.has('fifth.md')).toBe(false);
 	expect(requests.filter(p => p === '/drive/v3/about')).toEqual(['/drive/v3/about']);
 	expect(requests.filter(p => p === '/drive/v3/files/generateIds')).toEqual([]);
+	stop();
+});
+
+it('syncs a depth-3 note via incremental changes in 2 requests, isolated from unrelated duplicates, unreadable files, and pending remote changes', async () => {
+	const fx = host();
+	fx.settings.syncOnStartup = false;
+	fx.drive.allowUpload = true;
+	fx.folders.add('a');
+	fx.folders.add('a/b');
+	fx.folders.add('a/b/c');
+	await fx.adapter.write('a/b/c/note.md', 'abc');
+	await fx.adapter.write('other.md', 'old');
+	await fx.adapter.write('bad.bin', 'bin');
+	fx.tree.items.push(
+		{ id: 'dirA', name: 'a', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder' },
+		{ id: 'dirB', name: 'b', parents: ['dirA'], mimeType: 'application/vnd.google-apps.folder' },
+		{ id: 'dirC', name: 'c', parents: ['dirB'], mimeType: 'application/vnd.google-apps.folder' },
+		{ ...note, id: 'deep', name: 'note.md', parents: ['dirC'], version: '1' },
+		{ ...note, id: 'other', name: 'other.md', parents: ['folder'], md5Checksum: createHash('md5').update('old').digest('hex'), size: '3', version: '1' },
+		{ ...note, id: 'bad', name: 'bad.bin', parents: ['folder'], mimeType: 'application/octet-stream', md5Checksum: createHash('md5').update('bin').digest('hex'), size: '3', version: '1' },
+	);
+	const stop = await fx.load();
+	await fx.select('sync-now');
+	await fx.select('Merge both sides');
+	await fx.select('Confirm merge');
+
+	// Introduce unrelated Drive duplicate names, an unrelated remote edit, and an unreadable local attachment
+	const otherUpdated = {
+		...note, id: 'other', name: 'other.md', parents: ['folder'],
+		md5Checksum: createHash('md5').update('remote-other').digest('hex'), size: '12', version: '2',
+	};
+	fx.tree.media.set('other.md', 'remote-other');
+	fx.tree.changes.push(
+		{ fileId: 'dup1', file: { ...note, id: 'dup1', name: 'dup.md', parents: ['folder'] } },
+		{ fileId: 'dup2', file: { ...note, id: 'dup2', name: 'dup.md', parents: ['folder'] } },
+		{ fileId: 'other', file: otherUpdated },
+	);
+	const readBinary = fx.vault.readBinary.getMockImplementation()!;
+	fx.vault.readBinary.mockImplementation(async file => {
+		if (file.path === 'bad.bin') throw new Error('unreadable');
+		return readBinary(file);
+	});
+	await fx.adapter.write('a/b/c/note.md', 'edited');
+
+	fx.requests.length = 0;
+	fx.cursors.length = 0;
+	fx.bodyReads.length = 0;
+	await fx.panel('a/b/c/note.md');
+	await fx.select('Sync this file with Drive');
+
+	// Completes in 2 Drive requests (1 listChanges + 1 PATCH), without scanning or reading bad.bin
+	expect(fx.writes.get('note.md')).toBe('edited');
+	expect(fx.requests).toEqual(['/drive/v3/changes', '/upload/drive/v3/files/deep']);
+	expect(fx.cursors).toEqual(['initial']);
+	expect(fx.bodyReads.every(r => r.path === 'a/b/c/note.md')).toBe(true);
+	// Unrelated remote edit was NOT applied yet and cursor was NOT advanced
+	expect(await fx.adapter.read('other.md')).toBe('old');
+
+	// Once duplicates and unreadable attachment are resolved, vault sync replays from the same cursor and downloads other.md
+	fx.tree.changes.splice(0, 2);
+	fx.vault.readBinary.mockImplementation(readBinary);
+	fx.cursors.length = 0;
+	await fx.select('sync-now');
+	expect(fx.cursors).toEqual(['initial']);
+	expect(await fx.adapter.read('other.md')).toBe('remote-other');
 	stop();
 });

@@ -60,20 +60,8 @@ function matchingReservation(state: SyncState, version: Conflict['remote']) {
 	return undefined;
 }
 
-interface SiblingEvidence {
-	path: string;
-	remote: RemoteNode;
-	local: { mtime: number; size: number; md5: string };
-}
-
-export interface SiblingSource {
-	paths: Set<string>;
-	includes: (path: string, kind: 'file') => boolean;
-	inspect: (path: string) => Promise<SiblingEvidence>;
-}
-
 async function reusableCopy(
-	action: Conflict, plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot, siblings?: SiblingSource,
+	action: Conflict, plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot,
 ) {
 	const version = action.remote;
 	const saved = matchingReservation(state, version);
@@ -85,38 +73,32 @@ async function reusableCopy(
 		return { path, recovery: true as const };
 	}
 	if (parentPathOf(path) !== parentPathOf(action.path)) return;
-	if (siblings && !siblings.includes(path, 'file')) return;
-	const sibling = siblings && (copyId || siblings.paths.has(path)) ? await siblings.inspect(path) : undefined;
-	const copy = sibling?.remote ?? remote.files[path];
+	const copy = remote.files[path];
 	const base = state.base[path];
 	const pending = plan.actions.find(a => a.kind === 'uploadCreate' && a.path === path && a.local.md5 === version.md5);
-	const localOnly = !copyId && !base && !copy && !remote.folders[path] && (!!pending || !!siblings);
+	const localOnly = !copyId && !base && !copy && !remote.folders[path] && !!pending;
 	// 上传响应丢失时，只认领两端内容一致、尚未建立共同基线的副本。
 	const onBoth = copy && copy.id !== version.id && copy.parentId === version.parentId && copy.md5 === version.md5 && (copyId
 		? copy.id === copyId && base?.id === copyId
-		: !base && (!!sibling || plan.actions.some(a => a.kind === 'converge' && a.path === path)));
-	if (sibling && (!onBoth || sibling.local.md5 !== version.md5))
-		throw new Error('Conflict copy changed. Preview vault sync to review it.');
+		: !base && plan.actions.some(a => a.kind === 'converge' && a.path === path));
 	if (!onBoth && !localOnly) return;
-	if (!sibling && (!await vault.adapter.exists(path) || md5(await vault.adapter.readBinary(path)) !== version.md5)) return;
-	return { path, recovery: false as const, copyId: onBoth ? copy.id : undefined, pending, sibling };
+	if (!await vault.adapter.exists(path) || md5(await vault.adapter.readBinary(path)) !== version.md5) return;
+	return { path, recovery: false as const, copyId: onBoth ? copy.id : undefined, pending };
 }
 
 export async function planConflictCopies(
-	plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot, siblings?: SiblingSource,
+	plan: SyncPlan, vault: Vault, state: SyncState, remote: RemoteSnapshot,
 ) {
-	const reserved = siblings?.paths ?? new Set<string>();
+	const reserved = new Set<string>();
 	const reused = new Set<SyncAction>();
-	let verified: SiblingEvidence | undefined;
 	for (const action of sortedConflicts(plan)) {
-		const saved = await reusableCopy(action, plan, vault, state, remote, siblings);
+		const saved = await reusableCopy(action, plan, vault, state, remote);
 		if (saved) {
 			action.reuse = saved.path;
 			if (action.copyPath && !saved.recovery) {
 				if (saved.pending) reused.add(saved.pending);
 				action.copyPath = saved.path;
 				action.copyId = saved.copyId;
-				verified = saved.sibling;
 				continue;
 			}
 		}
@@ -131,7 +113,6 @@ export async function planConflictCopies(
 		action.copyPath = path;
 	}
 	if (reused.size) plan.actions = plan.actions.filter(a => !reused.has(a));
-	return verified;
 }
 
 // 先保存目的地，即使写入完成后立即卸载，重试也能找回同一份副本。
@@ -263,8 +244,8 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 	if (!copy || copy.id === remote.id || copy.md5 !== reservation.md5) throw new Error('Cannot verify conflict copy.');
 	// 最终目录列表同时核对副本的唯一性、版本、大小和校验和。
 	await transfer.upload(original, remote.id, {
-		async verifyCopy(siblings) {
-			verifyCopyDestination(siblings ?? await drive.listChildren(remote.parentId), path, copy);
+		async verifyCopy() {
+			verifyCopyDestination(await drive.listChildren(remote.parentId), path, copy);
 			if (md5(await local.readLocalBinary(path, false)) !== reservation.md5)
 				throw new Error('Conflict copy changed. Preview again.');
 		},

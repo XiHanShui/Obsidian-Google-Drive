@@ -31,7 +31,6 @@ export function transfers(
 	local: ReturnType<typeof localFiles>,
 	ensureFolder: (path: string) => Promise<string>,
 	check: () => void,
-	verifyTarget?: () => Promise<RemoteNode[]>,
 	markdown?: import('./markdown').MarkdownBases,
 ) {
 	async function fetchFile(remote: RemoteFileEntry) {
@@ -46,7 +45,6 @@ export function transfers(
 	async function download({ remote, isConfig, configResolution }: Extract<SyncAction, { kind: 'download' }>) {
 		if (state.pendingMerge && !remote.md5) throw new Error('Missing Drive checksum. Retry downloads later.');
 		const { content, hash, mtime } = await fetchFile(remote);
-		if (verifyTarget) await verifyTarget();
 		if (configResolution) await drive.requireUnchanged(state.remoteNodes[remote.id]!);
 		const stat = await local.writeLocalBinary(remote.path, content, mtime, isConfig);
 		rememberFile(state, remote.path, remote, { ...stat, md5: hash });
@@ -55,12 +53,11 @@ export function transfers(
 
 	async function upload(
 		file: LocalFileEntry, id?: string,
-		{ verifyRoot, verifyCopy }: { verifyRoot?: boolean; verifyCopy?: (siblings?: RemoteNode[]) => Promise<void> } = {},
+		{ verifyRoot, verifyCopy, skipVerify }: { verifyRoot?: boolean; verifyCopy?: () => Promise<void>; skipVerify?: boolean } = {},
 	) {
 		const { path, isConfig, mtime } = file;
 		const parent = id ? '' : await ensureFolder(parentPathOf(path));
-		const siblings = await verifyTarget?.();
-		if (id && !verifyTarget) {
+		if (id && !skipVerify) {
 			const expected = state.remoteNodes[id];
 			if (!expected) throw new Error('Missing Drive metadata.');
 			if (verifyRoot) {
@@ -68,7 +65,7 @@ export function transfers(
 			} else await drive.requireUnchanged(expected);
 			if (isConfig) await local.verify(path);
 		}
-		if (verifyCopy) await verifyCopy(siblings);
+		if (verifyCopy) await verifyCopy();
 		const content = await local.readLocalBinary(path, isConfig);
 		if (md5(content) !== file.md5) throw new Error('Local content changed: ' + path);
 		check();
@@ -82,7 +79,7 @@ export function transfers(
 	}
 
 	async function verifyDestination(parent: string, path: string) {
-		verifyCopyDestination(await (verifyTarget ? verifyTarget() : drive.listChildren(parent)), path);
+		verifyCopyDestination(await drive.listChildren(parent), path);
 	}
 
 	async function create(path: string, content: ArrayBuffer, stat: { mtime: number; size: number }, hash: string) {
