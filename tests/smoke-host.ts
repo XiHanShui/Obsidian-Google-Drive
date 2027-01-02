@@ -125,6 +125,13 @@ function host(files: Record<string, string> = {}) {
 		batchRequests: [] as { count: number; methods: string[]; contentIds: string[] }[],
 		onRequest: undefined as undefined | ((req: { method: string; pathname: string; searchParams: URLSearchParams; body?: string | ArrayBuffer }) => Promise<{ status: number; headers?: Record<string, string>; text?: string; json?: object } | undefined>),
 		onBatchPart: undefined as undefined | ((part: { index: number; contentId: string; method: string; pathname: string; body?: string; batchCall: number }) => { status: number; headers?: Record<string, string>; body?: unknown } | undefined),
+		onPatch: undefined as ((id: string, base: DriveApiFile, content: string, uploaded: DriveApiFile) => DriveApiFile | void) | undefined,
+		revisions: new Map<string, {
+			pages: { revisions: { id: string; modifiedTime: string; md5Checksum?: string; size?: string; keepForever?: boolean }[]; nextPageToken?: string }[];
+			media: Map<string, string>;
+			failList?: boolean;
+			failDownload?: Set<string>;
+		}>(),
 	};
 	let batchSeq = 0;
 	const resumableSessions = new Map<string, { id: string; name: string; parents: string[]; size: number; chunks: Uint8Array[] }>();
@@ -365,6 +372,23 @@ function host(files: Record<string, string> = {}) {
 					}
 				}
 				if (routeMethod === 'GET') {
+					const revListMatch = /^\/drive\/v3\/files\/([^/]+)\/revisions$/.exec(routePathname);
+					if (revListMatch && drive.revisions.has(revListMatch[1]!)) {
+						const fixture = drive.revisions.get(revListMatch[1]!)!;
+						if (fixture.failList) return { status: 403, text: 'Revisions denied token=fixture' };
+						const pageToken = routeSearch.get('pageToken');
+						const idx = pageToken ? Number(pageToken) : 0;
+						return ok(fixture.pages[idx] ?? { revisions: [] });
+					}
+					const revMediaMatch = /^\/drive\/v3\/files\/([^/]+)\/revisions\/([^/]+)$/.exec(routePathname);
+					if (revMediaMatch && routeSearch.get('alt') === 'media' && drive.revisions.has(revMediaMatch[1]!)) {
+						const fixture = drive.revisions.get(revMediaMatch[1]!)!;
+						const revId = revMediaMatch[2]!;
+						if (fixture.failDownload?.has(revId)) return { status: 403, text: 'Revision download denied token=fixture' };
+						const bodyText = fixture.media.get(revId);
+						if (bodyText === undefined) return { status: 404, text: 'Revision not found' };
+						return media(bodyText);
+					}
 					switch (routePathname) {
 						case '/drive/v3/about': return ok({ user: account });
 						case '/drive/v3/files/generateIds': {
@@ -476,10 +500,13 @@ function host(files: Record<string, string> = {}) {
 					const base = uploadTarget ?? remote;
 					const name = metadata.name ?? base.name;
 					writes.set(name, content);
-					const uploaded = { ...base, id: metadata.id ?? base.id, name,
+					let uploaded: DriveApiFile = { ...base, id: metadata.id ?? base.id, name,
 						parents: metadata.parents ?? base.parents,
 						size: String(content.length),
 						md5Checksum: createHash('md5').update(content).digest('hex') };
+					if (routeMethod === 'PATCH' && drive.onPatch) {
+						uploaded = drive.onPatch(uploaded.id, base, content, uploaded) ?? uploaded;
+					}
 					if (uploadTarget && uploadTarget !== remote) Object.assign(uploadTarget, uploaded);
 					if (routeMethod === 'POST') {
 						if (metadata.id === 'copy') uploadedCopy = uploaded;

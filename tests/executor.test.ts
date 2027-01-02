@@ -27,10 +27,11 @@ vi.mock('obsidian', () => {
 });
 
 import { createInMemoryEnv } from './vault';
-import { DRIVE_FOLDER_MIME, type GoogleDriveClient } from '../src/drive/client';
+import { DRIVE_FOLDER_MIME, type DriveRevision, type GoogleDriveClient } from '../src/drive/client';
 import { SyncStore } from '../src/state/sync-store';
 import { runSync } from '../src/sync/executor';
 import { DEFAULT_SETTINGS, type RemoteNode, type SyncState } from '../src/types';
+import { failureSummary } from '../src/ui/receipt';
 import { md5String } from '../src/utils/md5';
 
 describe('runSync executor', () => {
@@ -503,6 +504,516 @@ describe('runSync executor', () => {
 		expect(
 			new TextDecoder().decode(env.files.get(conflictPath)?.content),
 		).toBe('remote-edit');
+	});
+
+	it('uses optimistic PATCH without pre-write GET or requireRoot for single and batch existing-note edits', async () => {
+		const env = createInMemoryEnv(
+			{ 'a.md': 'local-a', 'b.md': 'local-b', 'c.md': 'local-c' },
+			[],
+		);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		const baseHash = md5String('base');
+		const makeBase = (id: string, path: string) => ({
+			id,
+			parentId: 'root-id',
+			type: 'file' as const,
+			path,
+			localMtime: 900,
+			localSize: 4,
+			md5: baseHash,
+			remoteModifiedTime: '2026-01-01T00:00:00Z',
+		});
+		const makeNode = (id: string, name: string): RemoteNode => ({
+			id,
+			name,
+			parentId: 'root-id',
+			type: 'file',
+			md5: baseHash,
+			modifiedTime: '2026-01-01T00:00:00Z',
+			size: 4,
+			trashed: false,
+			version: '1',
+			headRevisionId: `rev-${id}-1`,
+		});
+		await store.save({
+			version: 1,
+			target: { accountId: 'account', clientId: '', scope: 'drive.file', vaultName: 'TestVault', folderName: 'TestVault' },
+			rootFolderId: 'root-id',
+			changesPageToken: 'tok-1',
+			lastSyncAt: 1000,
+			base: {
+				'a.md': makeBase('f-a', 'a.md'),
+				'b.md': makeBase('f-b', 'b.md'),
+				'c.md': makeBase('f-c', 'c.md'),
+			},
+			remoteNodes: {
+				'f-a': makeNode('f-a', 'a.md'),
+				'f-b': makeNode('f-b', 'b.md'),
+				'f-c': makeNode('f-c', 'c.md'),
+			},
+		});
+
+		const drive = {
+			requireUnchanged: vi.fn(async () => undefined),
+			verifyFolderExists: vi.fn(async () => ({ name: 'TestVault' })),
+			listChanges: vi.fn(async () => ({ newStartPageToken: 'tok-2', changes: [] })),
+			listRevisions: vi.fn(async () => ({ revisions: [] })),
+			updateFile: vi.fn(async (id: string, content: ArrayBuffer) => {
+				const text = new TextDecoder().decode(content);
+				return {
+					id,
+					name: id === 'f-a' ? 'a.md' : id === 'f-b' ? 'b.md' : 'c.md',
+					parentId: 'root-id',
+					type: 'file' as const,
+					md5: md5String(text),
+					modifiedTime: '2026-01-02T00:00:00Z',
+					size: content.byteLength,
+					trashed: false,
+					version: '2',
+					headRevisionId: `rev-${id}-2`,
+				};
+			}),
+		} as unknown as GoogleDriveClient;
+
+		const result = await runSync({
+			app: env.app as never,
+			auth: { getAccountId: async () => 'account' },
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS },
+		});
+
+		expect(result.status).toBe('ok');
+		expect(result.uploads).toBe(3);
+		expect(result.conflicts).toEqual([]);
+		expect(drive.listChanges).toHaveBeenCalledTimes(1);
+		expect(drive.updateFile).toHaveBeenCalledTimes(3);
+		expect(drive.requireUnchanged).not.toHaveBeenCalled();
+		expect(drive.verifyFolderExists).not.toHaveBeenCalled();
+		expect(drive.listRevisions).not.toHaveBeenCalled();
+		const saved = await store.load();
+		expect(saved.changesPageToken).toBe('tok-2');
+		expect(saved.remoteNodes['f-a']?.headRevisionId).toBe('rev-f-a-2');
+	});
+
+	it('retains explicit pre-write Drive checks for configuration file updates', async () => {
+		const env = createInMemoryEnv({ '.obsidian/bookmarks.json': '{"v":2}' }, ['.obsidian']);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		const baseHash = md5String('{"v":1}');
+		await store.save({
+			version: 1,
+			target: { accountId: 'account', clientId: '', scope: 'drive.file', vaultName: 'TestVault', folderName: 'TestVault' },
+			rootFolderId: 'root-id',
+			changesPageToken: 'tok-1',
+			lastSyncAt: 1000,
+			base: {
+				'.obsidian': {
+					id: 'cfg-dir',
+					parentId: 'root-id',
+					type: 'folder',
+					path: '.obsidian',
+					localMtime: 0,
+					localSize: 0,
+					md5: '',
+					remoteModifiedTime: '2026-01-01T00:00:00Z',
+				},
+				'.obsidian/bookmarks.json': {
+					id: 'cfg-file',
+					parentId: 'cfg-dir',
+					type: 'file',
+					path: '.obsidian/bookmarks.json',
+					localMtime: 900,
+					localSize: 7,
+					md5: baseHash,
+					remoteModifiedTime: '2026-01-01T00:00:00Z',
+				},
+			},
+			remoteNodes: {
+				'cfg-dir': {
+					id: 'cfg-dir',
+					name: '.obsidian',
+					parentId: 'root-id',
+					type: 'folder',
+					md5: '',
+					modifiedTime: '2026-01-01T00:00:00Z',
+					size: 0,
+					trashed: false,
+				},
+				'cfg-file': {
+					id: 'cfg-file',
+					name: 'bookmarks.json',
+					parentId: 'cfg-dir',
+					type: 'file',
+					md5: baseHash,
+					modifiedTime: '2026-01-01T00:00:00Z',
+					size: 7,
+					trashed: false,
+					version: '1',
+					headRevisionId: 'rev-cfg-1',
+				},
+			},
+		});
+
+		const drive = {
+			requireUnchanged: vi.fn(async () => undefined),
+			verifyFolderExists: vi.fn(async () => ({ name: 'TestVault' })),
+			listChanges: vi.fn(async () => ({ newStartPageToken: 'tok-2', changes: [] })),
+			updateFile: vi.fn(async () => ({
+				id: 'cfg-file',
+				name: 'bookmarks.json',
+				parentId: 'cfg-dir',
+				type: 'file' as const,
+				md5: md5String('{"v":2}'),
+				modifiedTime: '2026-01-02T00:00:00Z',
+				size: 7,
+				trashed: false,
+				version: '2',
+				headRevisionId: 'rev-cfg-2',
+			})),
+		} as unknown as GoogleDriveClient;
+
+		const result = await runSync({
+			app: env.app as never,
+			auth: { getAccountId: async () => 'account' },
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS, syncConfigDir: true },
+		});
+
+		expect(result.status).toBe('ok');
+		expect(result.uploads).toBe(1);
+		expect(drive.verifyFolderExists).toHaveBeenCalledTimes(1);
+		expect(drive.requireUnchanged).toHaveBeenCalledTimes(1);
+	});
+
+	it('treats async Drive version drift without an unseen revision as benign even when our upload has a backdated mtime', async () => {
+		const env = createInMemoryEnv({ 'note.md': 'local-edit' }, []);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		const baseHash = md5String('base');
+		const localHash = md5String('local-edit');
+		await store.save({
+			version: 1,
+			target: { accountId: 'account', clientId: '', scope: 'drive.file', vaultName: 'TestVault', folderName: 'TestVault' },
+			rootFolderId: 'root-id',
+			changesPageToken: 'tok-1',
+			lastSyncAt: 1000,
+			base: {
+				'note.md': {
+					id: 'file-1',
+					parentId: 'root-id',
+					type: 'file',
+					path: 'note.md',
+					localMtime: 900,
+					localSize: 4,
+					md5: baseHash,
+					remoteModifiedTime: '2026-01-01T10:00:00Z',
+				},
+			},
+			remoteNodes: {
+				'file-1': {
+					id: 'file-1',
+					name: 'note.md',
+					parentId: 'root-id',
+					type: 'file',
+					md5: baseHash,
+					modifiedTime: '2026-01-01T10:00:00Z',
+					size: 4,
+					trashed: false,
+					version: '1',
+					headRevisionId: 'rev-1',
+				},
+			},
+		});
+
+		const downloadRevision = vi.fn();
+		const uploadFile = vi.fn();
+		const drive = {
+			requireUnchanged: vi.fn(async () => undefined),
+			verifyFolderExists: vi.fn(async () => ({ name: 'TestVault' })),
+			listChanges: vi.fn(async () => ({ newStartPageToken: 'tok-2', changes: [] })),
+			updateFile: vi.fn(async () => ({
+				id: 'file-1',
+				name: 'note.md',
+				parentId: 'root-id',
+				type: 'file' as const,
+				md5: localHash,
+				// Backdated mtime so Drive sorts our upload BEFORE rev-1 in revisions.list
+				modifiedTime: '2026-01-01T09:50:00Z',
+				size: 10,
+				trashed: false,
+				version: '3',
+				headRevisionId: 'rev-2',
+			})),
+			listRevisions: vi.fn(async () => ({
+				revisions: [
+					{ id: 'rev-0', modifiedTime: '2025-12-31T08:00:00Z', md5Checksum: md5String('ancient'), size: '7' },
+					{ id: 'rev-2', modifiedTime: '2026-01-01T09:50:00Z', md5Checksum: localHash, size: '10' },
+					{ id: 'rev-1', modifiedTime: '2026-01-01T10:00:00Z', md5Checksum: baseHash, size: '4' },
+				] satisfies DriveRevision[],
+			})),
+			downloadRevision,
+			uploadFile,
+		} as unknown as GoogleDriveClient;
+
+		const result = await runSync({
+			app: env.app as never,
+			auth: { getAccountId: async () => 'account' },
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS },
+		});
+
+		expect(result.status).toBe('ok');
+		expect(result.uploads).toBe(1);
+		expect(result.conflicts).toEqual([]);
+		expect(result.errors).toEqual([]);
+		expect(drive.listRevisions).toHaveBeenCalledWith('file-1', undefined, 1000);
+		expect(downloadRevision).not.toHaveBeenCalled();
+		expect(uploadFile).not.toHaveBeenCalled();
+		expect([...env.files.keys()].filter((p) => !p.startsWith('.obsidian/'))).toEqual(['note.md']);
+		const saved = await store.load();
+		expect(saved.changesPageToken).toBe('tok-2');
+		expect(saved.remoteNodes['file-1']?.version).toBe('3');
+		expect(saved.remoteNodes['file-1']?.headRevisionId).toBe('rev-2');
+	});
+
+	it('rescues a concurrent edit on version jump > 1 across paginated revisions even when our upload sorts earlier', async () => {
+		const env = createInMemoryEnv({ 'note.md': 'local-edit' }, []);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		const baseHash = md5String('base');
+		const concurrentText = 'other-device-edit';
+		const concurrentHash = md5String(concurrentText);
+		const localHash = md5String('local-edit');
+		await store.save({
+			version: 1,
+			target: { accountId: 'account', clientId: '', scope: 'drive.file', vaultName: 'TestVault', folderName: 'TestVault' },
+			rootFolderId: 'root-id',
+			changesPageToken: 'tok-1',
+			lastSyncAt: 1000,
+			base: {
+				'note.md': {
+					id: 'file-1',
+					parentId: 'root-id',
+					type: 'file',
+					path: 'note.md',
+					localMtime: 900,
+					localSize: 4,
+					md5: baseHash,
+					remoteModifiedTime: '2026-01-01T10:00:00Z',
+				},
+			},
+			remoteNodes: {
+				'file-1': {
+					id: 'file-1',
+					name: 'note.md',
+					parentId: 'root-id',
+					type: 'file',
+					md5: baseHash,
+					modifiedTime: '2026-01-01T10:00:00Z',
+					size: 4,
+					trashed: false,
+					version: '1',
+					headRevisionId: 'rev-1',
+				},
+			},
+		});
+
+		const uploadedCopies: { name: string; content: string }[] = [];
+		const drive = {
+			requireUnchanged: vi.fn(async () => undefined),
+			verifyFolderExists: vi.fn(async () => ({ name: 'TestVault' })),
+			listChanges: vi.fn(async () => ({ newStartPageToken: 'tok-2', changes: [] })),
+			listChildren: vi.fn(async () => []),
+			updateFile: vi.fn(async () => ({
+				id: 'file-1',
+				name: 'note.md',
+				parentId: 'root-id',
+				type: 'file' as const,
+				md5: localHash,
+				modifiedTime: '2026-01-01T09:50:00Z',
+				size: 10,
+				trashed: false,
+				version: '3',
+				headRevisionId: 'rev-3',
+			})),
+			listRevisions: vi.fn(async (_id: string, pageToken?: string) => (
+				pageToken === 'page-2'
+					? {
+						revisions: [
+							{
+								id: 'rev-2',
+								modifiedTime: '2026-01-01T10:02:00Z',
+								md5Checksum: concurrentHash,
+								size: String(concurrentText.length),
+								keepForever: false,
+							},
+						],
+					}
+					: {
+						nextPageToken: 'page-2',
+						revisions: [
+							{ id: 'rev-3', modifiedTime: '2026-01-01T09:50:00Z', md5Checksum: localHash, size: '10' },
+							{ id: 'rev-1', modifiedTime: '2026-01-01T10:00:00Z', md5Checksum: baseHash, size: '4' },
+						],
+					}
+			)),
+			downloadRevision: vi.fn(async (_id: string, revId: string) => {
+				expect(revId).toBe('rev-2');
+				return new TextEncoder().encode(concurrentText).buffer;
+			}),
+			uploadFile: vi.fn(async (name: string, parentId: string, content: ArrayBuffer) => {
+				const text = new TextDecoder().decode(content);
+				uploadedCopies.push({ name, content: text });
+				return {
+					id: 'copy-id',
+					name,
+					parentId,
+					type: 'file' as const,
+					md5: md5String(text),
+					modifiedTime: '2026-01-01T10:05:00Z',
+					size: content.byteLength,
+					trashed: false,
+					version: '1',
+					headRevisionId: 'rev-copy-1',
+				};
+			}),
+		} as unknown as GoogleDriveClient;
+
+		const result = await runSync({
+			app: env.app as never,
+			auth: { getAccountId: async () => 'account' },
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS, deviceName: 'mac' },
+		});
+
+		expect(result.status).toBe('ok');
+		expect(result.errors).toEqual([]);
+		expect(result.conflicts).toHaveLength(1);
+		const copyPath = result.conflicts[0]!;
+		expect(copyPath).toContain('note (conflict mac ');
+		expect(new TextDecoder().decode(env.files.get('note.md')?.content)).toBe('local-edit');
+		expect(new TextDecoder().decode(env.files.get(copyPath)?.content)).toBe(concurrentText);
+		expect(uploadedCopies).toEqual([{ name: copyPath, content: concurrentText }]);
+		expect(drive.downloadRevision).toHaveBeenCalledExactlyOnceWith('file-1', 'rev-2');
+		const saved = await store.load();
+		expect(saved.changesPageToken).toBe('tok-2');
+		expect(saved.base[copyPath]?.id).toBe('copy-id');
+		expect(saved.remoteNodes['copy-id']?.md5).toBe(concurrentHash);
+		expect(saved.remoteNodes['file-1']?.headRevisionId).toBe('rev-3');
+	});
+
+	it.each([
+		'list-error',
+		'missing-head',
+		'download-error',
+		'checksum-mismatch',
+		'upload-copy-error',
+	] as const)('halts cursor advancement and records warning/log when version-jump rescue fails (%s)', async mode => {
+		const env = createInMemoryEnv({ 'note.md': 'local-edit' }, []);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		const baseHash = md5String('base');
+		const concurrentText = 'other-device-edit';
+		const concurrentHash = md5String(concurrentText);
+		const localHash = md5String('local-edit');
+		await store.save({
+			version: 1,
+			target: { accountId: 'account', clientId: '', scope: 'drive.file', vaultName: 'TestVault', folderName: 'TestVault' },
+			rootFolderId: 'root-id',
+			changesPageToken: 'tok-1',
+			lastSyncAt: 1000,
+			base: {
+				'note.md': {
+					id: 'file-1',
+					parentId: 'root-id',
+					type: 'file',
+					path: 'note.md',
+					localMtime: 900,
+					localSize: 4,
+					md5: baseHash,
+					remoteModifiedTime: '2026-01-01T10:00:00Z',
+				},
+			},
+			remoteNodes: {
+				'file-1': {
+					id: 'file-1',
+					name: 'note.md',
+					parentId: 'root-id',
+					type: 'file',
+					md5: baseHash,
+					modifiedTime: '2026-01-01T10:00:00Z',
+					size: 4,
+					trashed: false,
+					version: '1',
+					headRevisionId: 'rev-1',
+				},
+			},
+		});
+
+		const drive = {
+			requireUnchanged: vi.fn(async () => undefined),
+			verifyFolderExists: vi.fn(async () => ({ name: 'TestVault' })),
+			listChanges: vi.fn(async () => ({ newStartPageToken: 'tok-2', changes: [] })),
+			listChildren: vi.fn(async () => []),
+			updateFile: vi.fn(async () => ({
+				id: 'file-1',
+				name: 'note.md',
+				parentId: 'root-id',
+				type: 'file' as const,
+				md5: localHash,
+				modifiedTime: '2026-01-01T10:05:00Z',
+				size: 10,
+				trashed: false,
+				version: '3',
+				headRevisionId: 'rev-3',
+			})),
+			listRevisions: vi.fn(async () => {
+				if (mode === 'list-error') throw new Error('503 backendError');
+				if (mode === 'missing-head') {
+					return {
+						revisions: [{ id: 'rev-1', modifiedTime: '2026-01-01T10:00:00Z', md5Checksum: baseHash, size: '4' }],
+					};
+				}
+				return {
+					revisions: [
+						{ id: 'rev-1', modifiedTime: '2026-01-01T10:00:00Z', md5Checksum: baseHash, size: '4' },
+						{ id: 'rev-2', modifiedTime: '2026-01-01T10:02:00Z', md5Checksum: concurrentHash, size: String(concurrentText.length) },
+						{ id: 'rev-3', modifiedTime: '2026-01-01T10:05:00Z', md5Checksum: localHash, size: '10' },
+					],
+				};
+			}),
+			downloadRevision: vi.fn(async () => {
+				if (mode === 'download-error') throw new Error('403 forbidden');
+				if (mode === 'checksum-mismatch') return new TextEncoder().encode('corrupted-payload').buffer;
+				return new TextEncoder().encode(concurrentText).buffer;
+			}),
+			uploadFile: vi.fn(async () => {
+				if (mode === 'upload-copy-error') throw new Error('upload failed');
+				throw new Error('unexpected');
+			}),
+		} as unknown as GoogleDriveClient;
+
+		const result = await runSync({
+			app: env.app as never,
+			auth: { getAccountId: async () => 'account' },
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS },
+		});
+
+		expect(result.status).toBe('partial');
+		expect(result.errors).toEqual(['note.md']);
+		expect(result.revisionRescueFailures).toEqual(['note.md']);
+		expect((await store.load()).changesPageToken).toBe('tok-1');
+		expect(store.getLogs().some((entry) => entry.action === 'revisionRescue' && entry.path === 'note.md' && entry.level === 'error')).toBe(true);
+		const summary = failureSummary(result, DEFAULT_SETTINGS);
+		expect(summary).toContain('note.md');
+		expect(summary).toMatch(/version history|concurrent/i);
 	});
 
 	it('batches level-grouped remoteCreateFolder and skips orphaned children on partial failure (#43)', async () => {

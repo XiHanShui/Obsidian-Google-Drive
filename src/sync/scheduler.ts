@@ -1,11 +1,16 @@
+import type { TAbstractFile } from 'obsidian';
 import type GDriveVaultSyncPlugin from '../main';
 import type { PluginSettings, SyncResult, SyncState } from '../types';
 import type { SyncRequest } from '../ui/sync-workflow';
 import type { SyncExecutorOptions } from './executor';
 import { md5 } from '../utils/md5';
 import { normalizeVaultPath, syncFilter } from '../utils/path';
+import { SelfWriteLedger } from './self-writes';
 
-export type EditTracking = Pick<SyncExecutorOptions, 'folderRename' | 'dirtyPaths' | 'reviewChanges' | 'onCommitted' | 'pauseRequested'>;
+export type EditTracking = Pick<
+	SyncExecutorOptions,
+	'folderRename' | 'dirtyPaths' | 'reviewChanges' | 'onCommitted' | 'pauseRequested' | 'canShortCircuitIdle' | 'selfWrites'
+>;
 
 type ExecuteSync = (tracking: EditTracking) => Promise<SyncResult | null>;
 
@@ -21,6 +26,8 @@ export class SyncScheduler {
 	private pending = new Set<string>();
 	private overflow = false;
 	private verified = false;
+	private idleReady = false;
+	private readonly selfWrites = new SelfWriteLedger();
 	private lastFocus = 0;
 	private filter!: ReturnType<typeof syncFilter>;
 	private active?: AbortController;
@@ -49,6 +56,7 @@ export class SyncScheduler {
 
 	async saveSettings(write: () => Promise<void>) {
 		this.settingsWrites++;
+		this.idleReady = false;
 		this.active?.abort();
 		try {
 			await write();
@@ -75,6 +83,13 @@ export class SyncScheduler {
 		const vault = plugin.app.vault;
 		this.refresh();
 		plugin.register(() => this.stop());
+		const statOf = (file: TAbstractFile, normPath: string) => {
+			if ('stat' in file) {
+				const stat = (file as { stat?: { mtime: number; size: number } }).stat;
+				if (stat && typeof stat.mtime === 'number' && typeof stat.size === 'number') return stat;
+			}
+			return typeof vault.getFileByPath === 'function' ? vault.getFileByPath(normPath)?.stat : undefined;
+		};
 		const edited = (path: string, kind: 'file' | 'folder') => {
 			if (!this.started || !this.filter(path, kind)) return;
 			this.track(normalizeVaultPath(path));
@@ -82,13 +97,33 @@ export class SyncScheduler {
 			this.editDeadline = Date.now() + Math.max(3, plugin.settings.autoSyncDelaySec) * 1000;
 			if (!this.isBusy && !plugin.settings.automaticPause) this.schedule(this.editDeadline);
 		};
-		plugin.registerEvent(vault.on('create', (f) => edited(f.path, 'children' in f ? 'folder' : 'file')));
-		plugin.registerEvent(vault.on('modify', (f) => edited(f.path, 'file')));
-		plugin.registerEvent(vault.on('delete', (f) => edited(f.path, 'children' in f ? 'folder' : 'file')));
+		const onEvent = (f: TAbstractFile, kind: 'file' | 'folder', op: 'create' | 'modify' | 'delete') => {
+			const norm = normalizeVaultPath(f.path);
+			if (
+				this.selfWrites.has(norm) &&
+				this.selfWrites.consume(norm, kind, op, kind === 'file' && op !== 'delete' ? statOf(f, norm) : undefined)
+			)
+				return;
+			edited(f.path, kind);
+		};
+		plugin.registerEvent(vault.on('create', (f) => onEvent(f, 'children' in f ? 'folder' : 'file', 'create')));
+		plugin.registerEvent(vault.on('modify', (f) => onEvent(f, 'file', 'modify')));
+		plugin.registerEvent(vault.on('delete', (f) => onEvent(f, 'children' in f ? 'folder' : 'file', 'delete')));
 		plugin.registerEvent(
 			vault.on('rename', (f, old) => {
 				const kind = 'children' in f ? 'folder' : 'file';
-				if (kind === 'folder') this.folderRename = { from: normalizeVaultPath(old), to: normalizeVaultPath(f.path) };
+				const oldNorm = normalizeVaultPath(old);
+				const newNorm = normalizeVaultPath(f.path);
+				if (
+					this.selfWrites.has(newNorm) &&
+					this.selfWrites.consumeRename(oldNorm, newNorm, kind, kind === 'file' ? statOf(f, newNorm) : undefined)
+				)
+					return;
+				// 目录改名会级联触发所有子项 rename 事件；子项内容并未修改，不将其标脏以免破坏零读取改名或溢出队列。
+				const active = this.folderRename;
+				if (active && oldNorm.startsWith(active.from + '/') && newNorm === active.to + oldNorm.slice(active.from.length))
+					return;
+				if (kind === 'folder') this.folderRename = { from: oldNorm, to: newNorm };
 				edited(old, kind);
 				edited(f.path, kind);
 			}),
@@ -102,11 +137,11 @@ export class SyncScheduler {
 			)
 				return;
 			this.lastFocus = Date.now();
-			this.run();
+			this.run('focus');
 		};
 		plugin.registerDomEvent(window, 'focus', focus);
 		plugin.registerDomEvent(document, 'visibilitychange', focus);
-		if (plugin.settings.syncOnStartup) this.run();
+		if (plugin.settings.syncOnStartup) this.run('startup');
 	}
 
 	private refresh() {
@@ -117,7 +152,7 @@ export class SyncScheduler {
 		if (this.pollMinutes !== minutes) {
 			window.clearInterval(this.pollTimer);
 			this.pollMinutes = minutes;
-			if (minutes > 0) this.pollTimer = window.setInterval(() => this.run(), minutes * 60000);
+			if (minutes > 0) this.pollTimer = window.setInterval(() => this.run('poll'), minutes * 60000);
 		}
 		window.clearTimeout(this.pauseTimer);
 		if (settings.automaticPause) {
@@ -143,10 +178,11 @@ export class SyncScheduler {
 		const { settings } = this.plugin;
 		const paused = !!settings.automaticPause;
 		const run: ExecuteSync = tracking => execute({
-			...tracking, pauseRequested: () => !paused && !!settings.automaticPause,
+			...tracking, selfWrites: this.selfWrites, pauseRequested: () => !paused && !!settings.automaticPause,
 		});
 		if (request.kind === 'file' || request.kind === 'tool') {
 			// 单文件写入产生的事件不能推迟其他路径的截止时间。
+			if (request.kind === 'file') this.idleReady = false;
 			const deadline = this.editDeadline;
 			try {
 				return await run({});
@@ -162,7 +198,11 @@ export class SyncScheduler {
 		}
 		const rename = this.folderRename;
 		this.folderRename = undefined;
-		const result = this.started ? await this.syncVault(signal, tracking => run({ ...tracking, folderRename: rename })) : await run({});
+		const canShortCircuitIdle =
+			request.kind === undefined && !request.manual && request.trigger === 'poll' && this.idleReady;
+		const result = this.started
+			? await this.syncVault(signal, tracking => run({ ...tracking, folderRename: rename, canShortCircuitIdle }))
+			: await run({});
 		if (resume && result?.status === 'ok' && !result.pendingMerge) {
 			signal.throwIfAborted();
 			await this.persistPause(null);
@@ -178,6 +218,8 @@ export class SyncScheduler {
 		const dirtyPaths = this.overflow ? null : this.pending;
 		this.pending = new Set();
 		this.overflow = false;
+		// 本轮同步未干净提交（失败、暂停或取消）时禁止下轮空闲短路，确保重试未完成的远端变更。
+		this.idleReady = false;
 		let reviewed = false;
 		let committed = false;
 		let result: SyncResult | null = null;
@@ -196,6 +238,7 @@ export class SyncScheduler {
 				onCommitted: async base => {
 					committed = true;
 					this.verified ||= reviewed || dirtyPaths === null;
+					this.idleReady = true;
 					await this.reconcile(base);
 				},
 			});
@@ -269,6 +312,8 @@ export class SyncScheduler {
 		this.clearDeadline();
 		this.pending.clear();
 		this.overflow = false;
+		this.idleReady = false;
+		this.selfWrites.clear();
 		window.clearTimeout(this.pauseTimer);
 		window.clearInterval(this.pollTimer);
 	}
@@ -279,12 +324,12 @@ export class SyncScheduler {
 			// 编辑触发的预览已消耗本次倒计时，关闭后不能再次触发自己。
 			if (this.isBusy) return;
 			this.editDeadline = undefined;
-			this.run();
+			this.run('edit');
 		}, Math.max(0, deadline - Date.now()));
 	}
 
-	private run() {
+	private run(trigger?: 'poll' | 'edit' | 'focus' | 'startup') {
 		if (this.started && !this.plugin.settings.automaticPause && this.plugin.auth.hasCredentials() && !this.isBusy)
-			void this.plugin.triggerSync({ manual: false });
+			void this.plugin.triggerSync({ manual: false, trigger });
 	}
 }

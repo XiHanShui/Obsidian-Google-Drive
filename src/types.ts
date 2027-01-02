@@ -80,6 +80,7 @@ export interface BaseEntry {
 
 export interface RemoteNode {
 	version?: string;
+	headRevisionId?: string;
 	id: string;
 	name: string;
 	parentId: string;
@@ -227,12 +228,13 @@ export interface SyncResult {
 	folderCreates: number;
 	conflicts: string[];
 	merged?: string[];
+	revisionRescueFailures?: string[];
 	errors: string[];
 	durationMs: number;
 }
 
 export interface SyncLogEntry {
-	action?: SyncAction['kind'] | 'merged' | 'restore';
+	action?: SyncAction['kind'] | 'merged' | 'restore' | 'revisionRescue';
 	path?: string;
 	from?: string;
 	timestamp: number;

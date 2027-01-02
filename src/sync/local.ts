@@ -2,12 +2,14 @@ import { TFile, TFolder, type App } from 'obsidian';
 import type { LocalSnapshot } from '../types';
 import { ancestorDirsOf, normalizeVaultPath, parentPathOf } from '../utils/path';
 import { md5 } from '../utils/md5';
+import type { SelfWriteLedger } from './self-writes';
 
 export type LocalWrite = <T extends { mtime: number } | void>(path: string, write: () => Promise<T>) => Promise<T>;
 
 export function localFiles(
 	app: App, snapshot: LocalSnapshot, check: () => void, folderCreated: () => void,
 	commit: LocalWrite = (_, write) => write(),
+	selfWrites?: SelfWriteLedger,
 ) {
 	const { vault } = app;
 	const { adapter } = vault;
@@ -36,8 +38,17 @@ export function localFiles(
 			if ((!isConfig && vault.getFolderByPath(dir)) || await adapter.exists(dir)) continue;
 			await commit(dir, async () => {
 				check();
-				if (isConfig) await adapter.mkdir(dir);
-				else await vault.createFolder(dir);
+				if (isConfig) {
+					await adapter.mkdir(dir);
+				} else {
+					const token = selfWrites?.record({ path: dir, kind: 'folder', op: 'create' });
+					try {
+						await vault.createFolder(dir);
+					} catch (error) {
+						if (token) selfWrites?.cancel(token);
+						throw error;
+					}
+				}
 				folderCreated();
 			});
 		}
@@ -69,20 +80,49 @@ export function localFiles(
 			const existing = vault.getFileByPath(path);
 			if (existing instanceof TFile) {
 				if (!snapshot.files[path]) throw new Error('Local file appeared: ' + path);
-				await vault.modifyBinary(existing, content, { mtime: mtimeMs });
+				const token = selfWrites?.record({
+					path,
+					kind: 'file',
+					op: 'modify',
+					mtime: mtimeMs,
+					size: content.byteLength,
+				});
+				try {
+					await vault.modifyBinary(existing, content, { mtime: mtimeMs });
+				} catch (error) {
+					if (token) selfWrites?.cancel(token);
+					throw error;
+				}
 				const updated = vault.getFileByPath(path);
-				return {
+				const stat = {
 					mtime: updated?.stat.mtime ?? mtimeMs,
 					size: updated?.stat.size ?? content.byteLength,
 				};
+				if (token) selfWrites?.update(token, stat);
+				return stat;
 			}
 
 			if (snapshot.files[path]) throw new Error('Missing local file: ' + path);
-			const created = await vault.createBinary(path, content, { mtime: mtimeMs });
-			return {
+			const token = selfWrites?.record({
+				path,
+				kind: 'file',
+				op: 'create',
+				mtime: mtimeMs,
+				size: content.byteLength,
+			});
+			let created: TFile;
+			try {
+				created = await vault.createBinary(path, content, { mtime: mtimeMs });
+			} catch (error) {
+				if (token) selfWrites?.cancel(token);
+				throw error;
+			}
+			const stat = {
 				mtime: created.stat.mtime,
 				size: created.stat.size,
 			};
+			if (token) selfWrites?.update(token, stat);
+			return stat;
 		});
 	};
 
@@ -103,7 +143,21 @@ export function localFiles(
 		if (md5(content) !== hash) throw new Error('Recovery copy changed. Preview again.');
 		check();
 		// 只移动已核对的副本，不改写其他笔记的链接。
-		await vault.rename(file, path);
+		const token = selfWrites?.record({
+			path,
+			fromPath: from,
+			kind: 'file',
+			op: 'rename',
+			mtime: file.stat.mtime,
+			size: content.byteLength,
+		});
+		try {
+			await vault.rename(file, path);
+		} catch (error) {
+			if (token) selfWrites?.cancel(token);
+			throw error;
+		}
+		if (token) selfWrites?.update(token, { mtime: file.stat.mtime, size: file.stat.size });
 		return { stat: file.stat, content };
 	};
 
@@ -112,7 +166,13 @@ export function localFiles(
 		check();
 		const file = vault.getAbstractFileByPath(path);
 		if (!isConfig && file instanceof TFile) {
-			await app.fileManager.trashFile(file);
+			const token = selfWrites?.record({ path, kind: 'file', op: 'delete' });
+			try {
+				await app.fileManager.trashFile(file);
+			} catch (error) {
+				if (token) selfWrites?.cancel(token);
+				throw error;
+			}
 		} else {
 			await adapter.trashLocal(path);
 		}
@@ -129,7 +189,13 @@ export function localFiles(
 		if (!isConfig) {
 			const folder = vault.getAbstractFileByPath(dirPath);
 			if (folder instanceof TFolder) {
-				await app.fileManager.trashFile(folder);
+				const token = selfWrites?.record({ path: dirPath, kind: 'folder', op: 'delete' });
+				try {
+					await app.fileManager.trashFile(folder);
+				} catch (error) {
+					if (token) selfWrites?.cancel(token);
+					throw error;
+				}
 				return 'removed';
 			}
 		}
