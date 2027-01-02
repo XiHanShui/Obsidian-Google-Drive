@@ -3906,3 +3906,108 @@ it('falls back transparently to normal per-file download when Drive bootstrap sn
 	expect(await devB.adapter.exists('.gdrive-sync-bootstrap.v1.gz')).toBe(false);
 	stopB();
 });
+
+it('upgrades a legacy v2 local-state.json + cursor cleanly to compact v3 + WAL and localizes partial WAL recovery warnings (#46)', async () => {
+	const walPath = statePath.replace('local-state.json', 'local-state.wal');
+	const v2Base: Record<string, [string, number]> = {
+		DirA: ['d0', 0],
+		DirB: ['d1', 0],
+	};
+	const v2Nodes: Record<string, {
+		id: string; parentId: string; type: 'file' | 'folder'; name: string;
+		size: number; trashed: boolean; md5: string; modifiedTime: string;
+	}> = {
+		d0: { id: 'd0', parentId: 'folder', type: 'folder', name: 'DirA', size: 0, trashed: false, md5: '', modifiedTime: note.modifiedTime },
+		d1: { id: 'd1', parentId: 'folder', type: 'folder', name: 'DirB', size: 0, trashed: false, md5: '', modifiedTime: note.modifiedTime },
+	};
+	const files: Record<string, string> = {};
+	const items: ReturnType<typeof host>['tree']['items'] = [
+		{ id: 'd0', name: 'DirA', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+		{ id: 'd1', name: 'DirB', parents: ['folder'], mimeType: 'application/vnd.google-apps.folder', modifiedTime: note.modifiedTime },
+	];
+	for (let i = 0; i < 20; i++) {
+		const dirId = i < 10 ? 'd0' : 'd1';
+		const dirName = i < 10 ? 'DirA' : 'DirB';
+		const name = `n-${i}.md`;
+		const path = `${dirName}/${name}`;
+		const body = `legacy-v2-note-${i}`;
+		const md5 = createHash('md5').update(body).digest('hex');
+		files[path] = body;
+		v2Base[path] = [`f-${i}`, 1000];
+		v2Nodes[`f-${i}`] = {
+			id: `f-${i}`, parentId: dirId, type: 'file', name,
+			size: body.length, trashed: false, md5, modifiedTime: note.modifiedTime,
+		};
+		items.push({ ...note, id: `f-${i}`, name, parents: [dirId], size: String(body.length), md5Checksum: md5, version: '1' });
+	}
+	const legacySnapshot = JSON.stringify({
+		version: 2,
+		revision: 'legacy-rev',
+		rootFolderId: 'folder',
+		changesPageToken: 'initial',
+		lastSyncAt: 1000,
+		target: { clientId: 'demo', accountId: 'account', vaultName: 'TestVault', folderName: 'Demo', scope: 'drive.file' },
+		base: v2Base,
+		remoteNodes: v2Nodes,
+	});
+	const legacyCursor = JSON.stringify({ revision: 'legacy-rev', changesPageToken: 'next', lastSyncAt: 2000 });
+	const v2Bytes = new TextEncoder().encode(legacySnapshot).byteLength;
+
+	const fx = host({ ...files, [statePath]: legacySnapshot, [cursorPath]: legacyCursor });
+	fx.folders.add('DirA');
+	fx.folders.add('DirB');
+	fx.tree.items.push(...items);
+	fx.settings.syncOnStartup = false;
+	fx.settings.autoSync = false;
+	fx.settings.pollIntervalMin = 0;
+	fx.drive.allowUpload = true;
+
+	const stop1 = await fx.load();
+
+	// 1. First sync records selection on cursor without rewriting v2 snapshot; steady-state idle sync does 0 writes
+	fx.uploads.length = 0;
+	await fx.select('sync-now');
+	expect(fx.uploads).toEqual([]);
+	expect(await fx.adapter.read(statePath)).toBe(legacySnapshot);
+	fx.stateIO.reset();
+	await fx.select('sync-now');
+	expect(fx.uploads).toEqual([]);
+	expect(fx.stateIO.entries).toEqual([]);
+	expect(await fx.adapter.read(statePath)).toBe(legacySnapshot);
+
+	// 2. First real edit compacts and upgrades legacy v2 -> compact v3 (< 55% size) and removes legacy cursor file
+	await fx.adapter.write('DirA/n-0.md', 'edited-after-v2-upgrade');
+	await fx.select('sync-now');
+	expect(fx.writes.get('n-0.md')).toBe('edited-after-v2-upgrade');
+	const v3Raw = await fx.adapter.read(statePath);
+	const v3Parsed = JSON.parse(v3Raw) as { version: number };
+	expect(v3Parsed.version).toBe(3);
+	expect(new TextEncoder().encode(v3Raw).byteLength).toBeLessThan(Math.floor(v2Bytes * 0.55));
+	expect(await fx.adapter.exists(cursorPath)).toBe(false);
+
+	// 3. Second real edit appends a tiny < 300 B WAL delta with 0 state reads
+	await fx.adapter.write('DirB/n-10.md', 'wal-delta-after-v3');
+	fx.stateIO.reset();
+	await fx.select('sync-now');
+	expect(fx.writes.get('n-10.md')).toBe('wal-delta-after-v3');
+	expect(fx.stateIO.reads).toBe(0);
+	expect(fx.stateIO.writes).toBe(1);
+	expect(fx.stateIO.writeBytes).toBeLessThan(300);
+	expect(await fx.adapter.exists(walPath)).toBe(true);
+
+	// 4. Truncated WAL tail on restart recovers cleanly and renders localized Simplified Chinese warning in Sync log
+	const walRaw = await fx.adapter.read(walPath);
+	await fx.adapter.write(walPath, walRaw + 'badc0de0\t{"r":"truncated');
+	stop1();
+
+	fx.getLanguage.mockReturnValue('zh');
+	fx.uploads.length = 0;
+	const stop2 = await fx.load();
+	await fx.select('sync-now');
+	expect(fx.uploads).toEqual([]);
+	fx.messages.length = 0;
+	await fx.select('open-sync-log');
+	expect(fx.messages.join(' ')).toContain('已从部分预写日志恢复同步索引。');
+	await fx.select('关闭');
+	stop2();
+});

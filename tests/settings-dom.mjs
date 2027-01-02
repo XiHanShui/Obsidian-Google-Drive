@@ -85,10 +85,10 @@ async function exercise(loadPlugin) {
 			unloadSignal: controller.signal, app: { vault: { getName: () => 'Probe' } },
 			auth: { hasCredentials: () => true }, settings: {
 				autoSync: true, syncNotes: true, clientId: 'demo', oauthScope: 'drive.file', configGroups: [],
-				pausedPaths: ['skip.md'], autoSyncDelaySec: 5, pollIntervalMin: 5, adaptivePolling: true, remoteFolderName: 'Probe',
+				pausedPaths: ['skip.md'], autoSyncDelaySec: 5, pollIntervalMin: 5, adaptivePolling: true, enableBootstrapSnapshot: true, remoteFolderName: 'Probe',
 			},
 			store: { load: async () => ({ base: {} }), getLastFailure: () => '' },
-			triggerSync: request => events.push(request.tool?.mode ?? (request.preview ? 'preview' : request.forceFullScan ? 'full' : 'sync')),
+			triggerSync: request => events.push(request.kind === 'bootstrap-snapshot' ? 'snapshot' : request.tool?.mode ?? (request.preview ? 'preview' : request.forceFullScan ? 'full' : 'sync')),
 			openAutomaticSync: () => new api.AutomaticSyncModal(plugin).openUntil(controller.signal),
 			pauseAutomatic: m => events.push(m), openSetup: file => events.push(file ? 'import' : 'connect'),
 			togglePaused: path => events.push(path), resetIndex: () => events.push('reset'),
@@ -108,7 +108,7 @@ async function exercise(loadPlugin) {
 			['Sync content', 'Merge independent Markdown edits', []],
 			['Paused paths', 'skip.md', ['Resume']],
 			['Connection', 'Import JSON', ['Reconnect Google Drive', 'Import JSON', 'Export JSON', 'Close']],
-			['Maintenance', 'Quick check', ['View log', 'Close', 'Quick check', 'Deep verification', 'Full rescan and sync', 'Reset local index']],
+			['Maintenance', 'Quick check', ['View log', 'Close', 'Quick check', 'Deep verification', 'Update bootstrap snapshot', 'Full rescan and sync', 'Reset local index']],
 		]) {
 			await click(label);
 			expect(root.innerText.toLowerCase().includes(check.toLowerCase()));
@@ -125,7 +125,7 @@ async function exercise(loadPlugin) {
 			await click('Back to overview');
 			expect(root.innerText.includes('Preview sync'));
 		}
-		expect(events.slice(0).join(',') === 'sync,preview,15,skip.md,connect,import,quick,deep,full,reset');
+		expect(events.slice(0).join(',') === 'sync,preview,15,skip.md,connect,import,quick,deep,snapshot,full,reset');
 		events.length = 0;
 		controller.abort();
 	}
