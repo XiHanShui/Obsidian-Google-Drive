@@ -38,6 +38,7 @@ export class SyncScheduler {
 	private lastWake = -Infinity;
 	private filter!: ReturnType<typeof syncFilter>;
 	private active?: AbortController;
+	private background?: { controller: AbortController; promise: Promise<void> };
 	private settingsWrites = 0;
 	private started = false;
 
@@ -50,13 +51,45 @@ export class SyncScheduler {
 		return !!this.active || this.settingsWrites > 0;
 	}
 
+	private async cancelBackground(): Promise<void> {
+		const current = this.background;
+		if (!current) return;
+		current.controller.abort();
+		await current.promise.catch(() => {});
+	}
+
+	// 后台低优先级任务（如例行冷启动快照刷新）：不阻塞前台同步与 isBusy，但任何前台操作或卸载前都会先中止并等待其退出。
+	scheduleBackground(task: (signal: AbortSignal) => Promise<void>): void {
+		if (this.plugin.unloadSignal.aborted || this.isBusy || this.background) return;
+		const controller = new AbortController();
+		const onUnload = () => controller.abort();
+		this.plugin.unloadSignal.addEventListener('abort', onUnload, { once: true });
+		const entry = {
+			controller,
+			promise: Promise.resolve()
+				.then(() => {
+					if (controller.signal.aborted || this.isBusy || this.plugin.unloadSignal.aborted) return;
+					return task(controller.signal);
+				})
+				.catch(() => {})
+				.finally(() => {
+					this.plugin.unloadSignal.removeEventListener('abort', onUnload);
+					if (this.background === entry) this.background = undefined;
+				}),
+		};
+		this.background = entry;
+	}
+
 	async withOperation<T>(operation: (signal: AbortSignal) => Promise<T>) {
 		if (this.isBusy) throw new Error('Wait for sync to finish.');
-		this.active = new AbortController();
+		const active = new AbortController();
+		this.active = active;
 		try {
-			return await operation(this.active.signal);
+			await this.cancelBackground();
+			active.signal.throwIfAborted();
+			return await operation(active.signal);
 		} finally {
-			this.active = undefined;
+			if (this.active === active) this.active = undefined;
 			this.onIdle();
 		}
 	}
@@ -65,7 +98,9 @@ export class SyncScheduler {
 		this.settingsWrites++;
 		this.idleReady = false;
 		this.active?.abort();
+		this.background?.controller.abort();
 		try {
+			await this.cancelBackground();
 			await write();
 			this.refresh();
 		} finally {
@@ -464,6 +499,7 @@ export class SyncScheduler {
 
 	stop() {
 		this.active?.abort();
+		this.background?.controller.abort();
 		if (!this.started) return;
 		this.started = false;
 		this.clearDeadline();

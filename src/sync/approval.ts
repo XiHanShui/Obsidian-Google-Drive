@@ -34,6 +34,7 @@ export interface SyncExecutorOptions extends Omit<SyncContext, 'accountId'> {
 	preview?: boolean;
 	review?: (data: ReviewData) => Promise<Decision>;
 	onCommitted?: (base: SyncState['base']) => Promise<void> | undefined;
+	onBootstrapSnapshotDue?: (hadVaultChanges: boolean) => void;
 }
 
 async function reviewChoice(

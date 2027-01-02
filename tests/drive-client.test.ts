@@ -279,6 +279,28 @@ describe('Account identity caching & Drive ID pool (#36)', () => {
 		expect(invalidated).toHaveBeenCalledTimes(2);
 	});
 
+	it('hashes credential fingerprint so raw refreshToken is never exposed to DriveIdPool', () => {
+		const settings = {
+			...DEFAULT_SETTINGS,
+			clientId: 'cid-secret-client',
+			clientSecret: 'csec-1',
+			refreshToken: '1//0g-super-secret-refresh-token',
+		};
+		const auth = new GoogleAuthManager(
+			() => settings,
+			async () => undefined,
+		);
+		const fp1 = auth.getCredentialFingerprint();
+		expect(fp1).not.toContain('super-secret-refresh-token');
+		expect(fp1).not.toContain('cid-secret-client');
+		expect(fp1).toMatch(/^[a-f0-9]{32}$/);
+
+		settings.refreshToken = '1//0g-rotated-refresh-token';
+		const fp2 = auth.getCredentialFingerprint();
+		expect(fp2).not.toBe(fp1);
+		expect(fp2).not.toContain('rotated-refresh-token');
+	});
+
 	it('invalidates cached accountId when OAuth token refresh rotates refresh_token', async () => {
 		const settings = {
 			...DEFAULT_SETTINGS,

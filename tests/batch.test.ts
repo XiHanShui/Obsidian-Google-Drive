@@ -422,4 +422,200 @@ describe('GoogleDriveClient Drive Batch operations (#43)', () => {
 			vi.useRealTimers();
 		}
 	});
+
+	it('retries outer transient batch errors inside executeBatchChunk so 409 createId recovery works', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('window', globalThis);
+		try {
+			const { client } = makeClient();
+			mocks.requestUrl
+				.mockResolvedValueOnce({ status: 200, headers: {}, json: { ids: ['pre-2', 'pre-1'] }, text: '' })
+				// Outer POST fails with transient network error after Drive already processed item-0
+				.mockRejectedValueOnce(new Error('socket hang up'))
+				// Retry outer POST returns 409 for item-0 and 200 for item-1
+				.mockResolvedValueOnce({
+					status: 200,
+					headers: { 'Content-Type': 'multipart/mixed; boundary=batch_outer_retry' },
+					text: buildMockBatchResponse('batch_outer_retry', [
+						{ contentId: 'item-0', status: 409, body: { error: { code: 409 } } },
+						{
+							contentId: 'item-1',
+							status: 200,
+							body: { id: 'pre-2', name: 'B', mimeType: DRIVE_FOLDER_MIME, parents: ['root'], trashed: false },
+						},
+					]),
+					json: {},
+				})
+				// Recovery GET for pre-1
+				.mockResolvedValueOnce({
+					status: 200,
+					headers: {},
+					json: { id: 'pre-1', name: 'A', mimeType: DRIVE_FOLDER_MIME, parents: ['root'], trashed: false },
+					text: '',
+				});
+
+			const promise = client.batchCreateFolders([
+				{ name: 'A', parentId: 'root' },
+				{ name: 'B', parentId: 'root' },
+			]);
+			await vi.runAllTimersAsync();
+			const results = await promise;
+
+			expect(results[0]?.ok).toBe(true);
+			expect(results[0]?.node?.id).toBe('pre-1');
+			expect(results[1]?.ok).toBe(true);
+			expect(results[1]?.node?.id).toBe('pre-2');
+		} finally {
+			vi.unstubAllGlobals();
+			vi.useRealTimers();
+		}
+	});
+
+	it('isolates per-item 409 recovery GET failures without aborting succeeded siblings', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('window', globalThis);
+		try {
+			const { client } = makeClient();
+			mocks.requestUrl
+				.mockResolvedValueOnce({ status: 200, headers: {}, json: { ids: ['pre-2', 'pre-1'] }, text: '' })
+				// Round 1: item-0 -> 200, item-1 -> 503
+				.mockResolvedValueOnce({
+					status: 200,
+					headers: { 'Content-Type': 'multipart/mixed; boundary=batch_iso_1' },
+					text: buildMockBatchResponse('batch_iso_1', [
+						{
+							contentId: 'item-0',
+							status: 200,
+							body: { id: 'pre-1', name: 'A', mimeType: DRIVE_FOLDER_MIME, parents: ['root'], trashed: false },
+						},
+						{ contentId: 'item-1', status: 503, body: { error: { code: 503 } } },
+					]),
+					json: {},
+				})
+				// Round 2: item-1 -> 409
+				.mockResolvedValueOnce({
+					status: 200,
+					headers: { 'Content-Type': 'multipart/mixed; boundary=batch_iso_2' },
+					text: buildMockBatchResponse('batch_iso_2', [
+						{ contentId: 'item-1', status: 409, body: { error: { code: 409 } } },
+					]),
+					json: {},
+				})
+				// Recovery GET for pre-2 fails with 404
+				.mockResolvedValueOnce({
+					status: 404,
+					headers: {},
+					text: 'Not found',
+					json: {},
+				});
+
+			const promise = client.batchCreateFolders([
+				{ name: 'A', parentId: 'root' },
+				{ name: 'B', parentId: 'root' },
+			]);
+			await vi.runAllTimersAsync();
+			const results = await promise;
+
+			expect(results[0]?.ok).toBe(true);
+			expect(results[0]?.node?.id).toBe('pre-1');
+			expect(results[1]?.ok).toBe(false);
+			expect(results[1]?.status).toBe(404);
+			expect(results[1]?.error).toBeInstanceOf(DriveApiError);
+		} finally {
+			vi.unstubAllGlobals();
+			vi.useRealTimers();
+		}
+	});
+
+	it('populates every result slot even when a 401 sub-response occurs on the final retry attempt', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('window', globalThis);
+		try {
+			const pool = new DriveIdPool();
+			const getAccessToken = vi.fn(async (force?: boolean) => (force ? 'fresh-tok' : 'tok'));
+			const auth = {
+				getAccessToken,
+				getCredentialFingerprint: () => 'fp',
+			} as unknown as GoogleAuthManager;
+			const client = new GoogleDriveClient(auth, undefined, pool);
+
+			// Attempts 0..3 return 503 (exhausting MAX_RETRIES = 4), attempt 4 returns 401, refresh pass succeeds with 200
+			for (let i = 0; i < 4; i++) {
+				mocks.requestUrl.mockResolvedValueOnce({
+					status: 200,
+					headers: { 'Content-Type': `multipart/mixed; boundary=batch_503_${i}` },
+					text: buildMockBatchResponse(`batch_503_${i}`, [
+						{ contentId: 'item-0', status: 503, body: { error: { code: 503 } } },
+					]),
+					json: {},
+				});
+			}
+			mocks.requestUrl
+				.mockResolvedValueOnce({
+					status: 200,
+					headers: { 'Content-Type': 'multipart/mixed; boundary=batch_401' },
+					text: buildMockBatchResponse('batch_401', [
+						{ contentId: 'item-0', status: 401, body: { error: { code: 401 } } },
+					]),
+					json: {},
+				})
+				.mockResolvedValueOnce({
+					status: 200,
+					headers: { 'Content-Type': 'multipart/mixed; boundary=batch_200' },
+					text: buildMockBatchResponse('batch_200', [
+						{ contentId: 'item-0', status: 200, body: { id: 'f0', trashed: true } },
+					]),
+					json: {},
+				});
+
+			const promise = client.batchTrashFiles(['f0']);
+			await vi.runAllTimersAsync();
+			const results = await promise;
+
+			expect(results).toHaveLength(1);
+			expect(results[0]).toBeDefined();
+			expect(results[0]?.ok).toBe(true);
+			expect(getAccessToken).toHaveBeenCalledWith(true);
+		} finally {
+			vi.unstubAllGlobals();
+			vi.useRealTimers();
+		}
+	});
+
+	it('aborts backoff sleep immediately when AbortSignal fires during batch retry', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('window', globalThis);
+		try {
+			const controller = new AbortController();
+			const auth = {
+				getAccessToken: async () => 'tok',
+				getCredentialFingerprint: () => 'fp',
+			} as unknown as GoogleAuthManager;
+			const client = new GoogleDriveClient(auth, controller.signal, new DriveIdPool());
+
+			mocks.requestUrl.mockResolvedValueOnce({
+				status: 200,
+				headers: { 'Content-Type': 'multipart/mixed; boundary=batch_abort' },
+				text: buildMockBatchResponse('batch_abort', [
+					{
+						contentId: 'item-0',
+						status: 429,
+						headers: { 'Retry-After': '60' },
+						body: { error: { code: 429 } },
+					},
+				]),
+				json: {},
+			});
+
+			const promise = client.batchTrashFiles(['f0']);
+			await Promise.resolve();
+			await Promise.resolve();
+			controller.abort(new Error('cancelled'));
+			await expect(promise).rejects.toThrow('cancelled');
+			expect(vi.getTimerCount()).toBe(0);
+		} finally {
+			vi.unstubAllGlobals();
+			vi.useRealTimers();
+		}
+	});
 });

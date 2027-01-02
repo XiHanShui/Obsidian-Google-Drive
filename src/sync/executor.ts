@@ -18,7 +18,6 @@ import { restoreInterruptedMoves, syncConflict } from './conflict-copies';
 import { RevisionRescueError } from './revisions-rescue';
 import {
 	extractBootstrapEntry,
-	publishBootstrapSnapshot,
 	shouldPublishBootstrapSnapshot,
 	tryDownloadBootstrapSnapshot,
 	type BootstrapManifestEntry,
@@ -80,21 +79,9 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			options.settings.enableBootstrapSnapshot &&
 			!state.pendingMerge &&
 			!signal?.aborted &&
-			shouldPublishBootstrapSnapshot(state, Date.now())
+			shouldPublishBootstrapSnapshot(state, Date.now(), { hadVaultChanges: false })
 		) {
-			try {
-				await publishBootstrapSnapshot({
-					app,
-					pluginId: options.pluginId,
-					drive,
-					store,
-					settings: options.settings,
-					state,
-					check,
-				});
-			} catch {
-				if (!signal?.aborted) store.log('warn', 'Could not update bootstrap snapshot.');
-			}
+			options.onBootstrapSnapshotDue?.(false);
 		}
 		return finish('ok');
 	}
@@ -124,10 +111,11 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	let completed = unresolved.length;
 	const total = actions.length;
 	onProgress?.({ phase: 'executing', completed, total });
-	const attempt = async (act: SyncAction, work: () => Promise<void | false>) => {
+	const attempt = async (act: SyncAction, work: () => Promise<void | false>): Promise<boolean> => {
 		// 只在动作之间暂停，让已发出的写入和冲突副本完整落盘。
-		if (options.pauseRequested?.()) return;
+		if (options.pauseRequested?.()) return false;
 		const path = 'path' in act ? act.path : act.toPath;
+		let ok = false;
 		try {
 			check();
 			const applied = await work();
@@ -136,6 +124,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 				action: act.kind === 'conflict' && result.merged?.includes(path) ? 'merged' : act.kind,
 			});
 			pending.delete(path);
+			ok = true;
 		} catch (error) {
 			// Drive 和磁盘异常可能包含响应正文或凭据。只传递计划中的相对路径。
 			result.errors.push(path);
@@ -148,6 +137,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		}
 		if (!signal?.aborted)
 			onProgress?.({ phase: 'executing', completed: ++completed, total, detail: path });
+		return ok;
 	};
 
 	for (const act of byKind('renameFolder')) {
@@ -550,21 +540,9 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		!state.pendingMerge &&
 		!signal?.aborted &&
 		options.settings.enableBootstrapSnapshot &&
-		shouldPublishBootstrapSnapshot(state, Date.now())
+		shouldPublishBootstrapSnapshot(state, Date.now(), { hadVaultChanges: true })
 	) {
-		try {
-			await publishBootstrapSnapshot({
-				app,
-				pluginId: options.pluginId,
-				drive,
-				store,
-				settings: options.settings,
-				state,
-				check,
-			});
-		} catch {
-			if (!signal?.aborted) store.log('warn', 'Could not update bootstrap snapshot.');
-		}
+		options.onBootstrapSnapshotDue?.(true);
 	}
 	return finish(result.errors.length || unresolved.length ? 'partial' : 'ok');
 }

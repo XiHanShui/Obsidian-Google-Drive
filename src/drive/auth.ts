@@ -1,5 +1,6 @@
 import { Platform, requestUrl, type RequestUrlParam } from 'obsidian';
 import type { AccessTokenState, OAuthScopeMode, PluginSettings } from '../types';
+import { md5String } from '../utils/md5';
 
 const GOOGLE_AUTH_URL = 'https://accounts.google.com/o/oauth2/v2/auth';
 const GOOGLE_TOKEN_URL = 'https://oauth2.googleapis.com/token';
@@ -111,7 +112,8 @@ export class GoogleAuthManager {
 
 	private readCredentialFingerprint(): string {
 		const s = this.getSettings();
-		return `${s.clientId.trim()}\0${s.refreshToken.trim()}`;
+		// 只暴露凭据哈希摘要，避免把明文 refreshToken 拷贝进 DriveIdPool 等下游缓存。
+		return md5String(`${s.clientId.trim()}\0${s.refreshToken.trim()}`);
 	}
 
 	getCredentialFingerprint(): string {

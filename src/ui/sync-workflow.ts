@@ -28,6 +28,7 @@ interface WorkflowContext {
 	scheduler: SyncScheduler;
 	signal: AbortSignal;
 	redraw: () => void;
+	onBootstrapSnapshotDue?: (hadVaultChanges: boolean) => void;
 }
 
 export async function runWorkflow(request: SyncRequest, workflow: WorkflowContext): Promise<SyncResult | null> {
@@ -173,6 +174,7 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 			onlyFile,
 			forceFullScan: request.kind === undefined && manual && request.forceFullScan,
 			onProgress: handleProgress,
+			onBootstrapSnapshotDue: workflow.onBootstrapSnapshotDue,
 			review: async (data) => {
 				hideProgress();
 				plugin.setStatus(tr('Drive: Review', '云端硬盘 · 检查'), 'idle');

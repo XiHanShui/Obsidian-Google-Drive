@@ -121,4 +121,19 @@ describe('AIMD adaptive concurrency (#43)', () => {
 		expect(peak.medium).toBe(4);
 		expect(peak.large).toBe(1);
 	});
+
+	it('does not ramp AIMD concurrency when workers return false for swallowed failures', async () => {
+		const aimd = new AimdController({ initial: 4, min: 2, max: 16 });
+		const items = Array.from({ length: 32 }, (_, i) => ({ id: i, size: 1024 }));
+		await mapBySize(
+			items,
+			(item) => item.size,
+			aimd,
+			async () => {
+				await flushTick();
+				return false;
+			},
+		);
+		expect(aimd.limit).toBe(4);
+	});
 });

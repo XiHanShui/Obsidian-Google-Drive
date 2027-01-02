@@ -1,19 +1,34 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
+
+const platformMock = vi.hoisted(() => ({ isDesktopApp: true }));
+vi.mock('obsidian', () => ({
+	Platform: platformMock,
+	TFile: class {},
+	TFolder: class {},
+}));
+
+import type { GoogleDriveClient } from '../src/drive/client';
+import { SyncStore } from '../src/state/sync-store';
 import {
 	BOOTSTRAP_COOLDOWN_MS,
 	BOOTSTRAP_CHANGE_THRESHOLD,
 	BOOTSTRAP_MAX_FILE_BYTES,
+	BOOTSTRAP_MAX_TOTAL_BYTES,
+	BOOTSTRAP_MAX_TOTAL_BYTES_MOBILE,
 	decodeBootstrapSnapshot,
 	encodeBootstrapSnapshot,
 	extractBootstrapEntry,
+	getBootstrapMaxTotalBytes,
 	isBootstrapCompressionSupported,
+	publishBootstrapSnapshot,
 	shouldPublishBootstrapSnapshot,
 	type BootstrapFileInput,
 } from '../src/sync/bootstrap-snapshot';
 import { readSettings } from '../src/state/settings';
-import { createEmptySyncState, type SyncState } from '../src/types';
+import { createEmptySyncState, DEFAULT_SETTINGS, type SyncState } from '../src/types';
 import { md5 } from '../src/utils/md5';
 import { BOOTSTRAP_SNAPSHOT_NAME } from '../src/utils/path';
+import { createInMemoryEnv } from './vault';
 
 const enc = new TextEncoder();
 const dec = new TextDecoder();
@@ -82,6 +97,7 @@ describe('bootstrap snapshot codec and policy', () => {
 	const origDecompression = globalThis.DecompressionStream;
 
 	afterEach(() => {
+		platformMock.isDesktopApp = true;
 		globalThis.CompressionStream = origCompression;
 		globalThis.DecompressionStream = origDecompression;
 	});
@@ -232,7 +248,7 @@ describe('bootstrap snapshot codec and policy', () => {
 		await expect(decodeBootstrapSnapshot(encoded.archive, 'root-1')).rejects.toThrow(/unsupported|compression/i);
 	});
 
-	it('enforces low-frequency publish cooldown (24h or >= 50 changes) and skips pendingMerge', () => {
+	it('enforces low-frequency publish cooldown (24h or >= 50 changes), skips 0-change idle polls, and skips pendingMerge', () => {
 		const now = 1_700_000_000_000;
 		const state: SyncState = {
 			...createEmptySyncState(),
@@ -252,8 +268,12 @@ describe('bootstrap snapshot codec and policy', () => {
 			},
 		};
 
-		// No previous metadata -> should publish
-		expect(shouldPublishBootstrapSnapshot(state, now)).toBe(true);
+		// No previous metadata on a 0-change idle poll -> skip (do NOT trigger full build)
+		expect(shouldPublishBootstrapSnapshot(state, now)).toBe(false);
+		expect(shouldPublishBootstrapSnapshot(state, now, { hadVaultChanges: false })).toBe(false);
+		// No previous metadata after real vault changes or manual force -> publish
+		expect(shouldPublishBootstrapSnapshot(state, now, { hadVaultChanges: true })).toBe(true);
+		expect(shouldPublishBootstrapSnapshot(state, now, { force: true })).toBe(true);
 
 		// Fresh snapshot within cooldown and <50 changes -> skip
 		state.bootstrapSnapshot = {
@@ -268,20 +288,20 @@ describe('bootstrap snapshot codec and policy', () => {
 		state.bootstrapSnapshot.changesCount = BOOTSTRAP_CHANGE_THRESHOLD;
 		expect(shouldPublishBootstrapSnapshot(state, now)).toBe(true);
 
-		// >= 24h elapsed with 0 changes and same cursor -> skip
+		// >= 24h elapsed with 0 changes even if unrelated Drive activity advanced changesPageToken -> skip
 		state.bootstrapSnapshot = {
 			fileId: 'snap-1',
 			createdAt: now - BOOTSTRAP_COOLDOWN_MS - 1,
 			changesCount: 0,
-			changesPageToken: 'tok-1',
+			changesPageToken: 'tok-old-unrelated',
 		};
 		expect(shouldPublishBootstrapSnapshot(state, now)).toBe(false);
 
-		// >= 24h elapsed with changes -> publish
+		// >= 24h elapsed with actual vault changes -> publish
 		state.bootstrapSnapshot.changesCount = 1;
 		expect(shouldPublishBootstrapSnapshot(state, now)).toBe(true);
 
-		// Snapshot node disappeared from Drive -> publish
+		// Snapshot node disappeared from Drive -> skip on 0-change idle poll, publish on vault changes
 		state.bootstrapSnapshot = {
 			fileId: 'snap-1',
 			createdAt: now - 1000,
@@ -289,10 +309,176 @@ describe('bootstrap snapshot codec and policy', () => {
 			changesPageToken: 'tok-1',
 		};
 		delete state.remoteNodes['snap-1'];
-		expect(shouldPublishBootstrapSnapshot(state, now)).toBe(true);
+		expect(shouldPublishBootstrapSnapshot(state, now)).toBe(false);
+		expect(shouldPublishBootstrapSnapshot(state, now, { hadVaultChanges: true })).toBe(true);
 
 		// pendingMerge -> never publish even when forced
 		state.pendingMerge = true;
 		expect(shouldPublishBootstrapSnapshot(state, now, true)).toBe(false);
+	});
+
+	it('caps total unpacked bootstrap size to 16 MiB on mobile and 64 MiB on desktop', () => {
+		platformMock.isDesktopApp = true;
+		expect(getBootstrapMaxTotalBytes()).toBe(BOOTSTRAP_MAX_TOTAL_BYTES);
+		expect(BOOTSTRAP_MAX_TOTAL_BYTES).toBe(64 * 1024 * 1024);
+
+		platformMock.isDesktopApp = false;
+		expect(getBootstrapMaxTotalBytes()).toBe(BOOTSTRAP_MAX_TOTAL_BYTES_MOBILE);
+		expect(BOOTSTRAP_MAX_TOTAL_BYTES_MOBILE).toBe(16 * 1024 * 1024);
+	});
+
+	it('queries Drive root before creating a snapshot so a second device updates instead of duplicating', async () => {
+		const env = createInMemoryEnv({ 'a.md': 'hello world' }, []);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		const contentHash = md5(enc.encode('hello world'));
+		const state: SyncState = {
+			...createEmptySyncState(),
+			rootFolderId: 'root-1',
+			changesPageToken: 'tok-1',
+			base: {
+				'a.md': {
+					id: 'file-a',
+					parentId: 'root-1',
+					type: 'file',
+					path: 'a.md',
+					localMtime: 1000,
+					localSize: 11,
+					md5: contentHash,
+					remoteModifiedTime: '2026-01-01T00:00:00Z',
+				},
+			},
+			remoteNodes: {
+				'file-a': {
+					id: 'file-a',
+					name: 'a.md',
+					parentId: 'root-1',
+					type: 'file',
+					md5: contentHash,
+					modifiedTime: '2026-01-01T00:00:00Z',
+					size: 11,
+					trashed: false,
+				},
+			},
+		};
+		await store.save(state);
+
+		const findChildByName = vi.fn(async () => ({
+			id: 'existing-snap-from-dev-a',
+			name: BOOTSTRAP_SNAPSHOT_NAME,
+			parentId: 'root-1',
+			type: 'file' as const,
+			md5: 'old-snap-md5',
+			modifiedTime: '2026-01-01T00:00:00Z',
+			size: 50,
+			trashed: false,
+		}));
+		const updateFile = vi.fn(async (id: string, archive: ArrayBuffer) => ({
+			id,
+			name: BOOTSTRAP_SNAPSHOT_NAME,
+			parentId: 'root-1',
+			type: 'file' as const,
+			md5: md5(archive),
+			modifiedTime: '2026-01-02T00:00:00Z',
+			size: archive.byteLength,
+			trashed: false,
+		}));
+		const uploadFile = vi.fn();
+
+		const drive = { findChildByName, updateFile, uploadFile } as unknown as GoogleDriveClient;
+		const published = await publishBootstrapSnapshot({
+			app: env.app as never,
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS, enableBootstrapSnapshot: true },
+			state,
+			check: () => {},
+			force: true,
+		});
+
+		expect(published.updated).toBe(true);
+		expect(findChildByName).toHaveBeenCalledExactlyOnceWith('root-1', BOOTSTRAP_SNAPSHOT_NAME);
+		expect(updateFile).toHaveBeenCalledTimes(1);
+		expect(updateFile.mock.calls[0]![0]).toBe('existing-snap-from-dev-a');
+		expect(uploadFile).not.toHaveBeenCalled();
+		expect(state.bootstrapSnapshot?.fileId).toBe('existing-snap-from-dev-a');
+	});
+
+	it('prefers live Drive snapshot node id over stale bootstrapSnapshot.fileId when updating', async () => {
+		const env = createInMemoryEnv({ 'a.md': 'hello world' }, []);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		const contentHash = md5(enc.encode('hello world'));
+		const state: SyncState = {
+			...createEmptySyncState(),
+			rootFolderId: 'root-1',
+			changesPageToken: 'tok-1',
+			bootstrapSnapshot: {
+				fileId: 'stale-snap-id',
+				createdAt: 1000,
+				changesCount: 5,
+				changesPageToken: 'tok-0',
+			},
+			base: {
+				'a.md': {
+					id: 'file-a',
+					parentId: 'root-1',
+					type: 'file',
+					path: 'a.md',
+					localMtime: 1000,
+					localSize: 11,
+					md5: contentHash,
+					remoteModifiedTime: '2026-01-01T00:00:00Z',
+				},
+			},
+			remoteNodes: {
+				'file-a': {
+					id: 'file-a',
+					name: 'a.md',
+					parentId: 'root-1',
+					type: 'file',
+					md5: contentHash,
+					modifiedTime: '2026-01-01T00:00:00Z',
+					size: 11,
+					trashed: false,
+				},
+				'live-snap-id': {
+					id: 'live-snap-id',
+					name: BOOTSTRAP_SNAPSHOT_NAME,
+					parentId: 'root-1',
+					type: 'file',
+					md5: 'old-snap-md5',
+					modifiedTime: '2026-01-01T12:00:00Z',
+					size: 50,
+					trashed: false,
+				},
+			},
+		};
+		await store.save(state);
+
+		const updateFile = vi.fn(async (id: string, archive: ArrayBuffer) => ({
+			id,
+			name: BOOTSTRAP_SNAPSHOT_NAME,
+			parentId: 'root-1',
+			type: 'file' as const,
+			md5: md5(archive),
+			modifiedTime: '2026-01-02T00:00:00Z',
+			size: archive.byteLength,
+			trashed: false,
+		}));
+		const drive = { findChildByName: vi.fn(), updateFile, uploadFile: vi.fn() } as unknown as GoogleDriveClient;
+		await publishBootstrapSnapshot({
+			app: env.app as never,
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS, enableBootstrapSnapshot: true },
+			state,
+			check: () => {},
+			force: true,
+		});
+
+		expect(updateFile).toHaveBeenCalledTimes(1);
+		expect(updateFile.mock.calls[0]![0]).toBe('live-snap-id');
+		expect(drive.findChildByName).not.toHaveBeenCalled();
 	});
 });

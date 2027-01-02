@@ -298,7 +298,7 @@ export class GoogleDriveClient {
 				if (method === 'PUT' || method === 'PATCH' || options.nonIdempotent) throw err;
 				if (attempt < MAX_RETRIES) {
 					const delay = 500 * Math.pow(2, attempt) + Math.random() * 250;
-					await sleep(delay);
+					await sleep(delay, this.signal);
 					continue;
 				}
 				throw err;
@@ -337,7 +337,7 @@ export class GoogleDriveClient {
 				const retryAfterSec = Number(readHeader(response.headers, 'retry-after') ?? 0);
 				const backoffMs =
 					retryAfterSec > 0 ? retryAfterSec * 1000 : 500 * Math.pow(2, attempt) + Math.random() * 300;
-				await sleep(backoffMs);
+				await sleep(backoffMs, this.signal);
 				continue;
 			}
 
@@ -448,6 +448,18 @@ export class GoogleDriveClient {
 		const query = `'${escapeDriveQueryValue(parentId)}' in parents and trashed=false`;
 		const files = await this.listFilesByQuery(query);
 		return files.map(toRemoteNode);
+	}
+
+	async findChildByName(parentId: string, name: string): Promise<RemoteNode | undefined> {
+		const query = `name='${escapeDriveQueryValue(name)}' and '${escapeDriveQueryValue(parentId)}' in parents and trashed=false`;
+		const files = await this.listFilesByQuery(query, 10);
+		let newest: RemoteNode | undefined;
+		for (const file of files) {
+			const node = toRemoteNode(file);
+			if (node.trashed || node.parentId !== parentId || node.name !== name) continue;
+			if (!newest || node.modifiedTime > newest.modifiedTime) newest = node;
+		}
+		return newest;
 	}
 
 	/**
@@ -784,8 +796,9 @@ export class GoogleDriveClient {
 		const results = new Array<BatchSubResult>(chunk.length);
 		let pending = chunk.map((_, idx) => idx);
 		let didForceRefresh = false;
+		let retryCount = 0;
 
-		for (let attempt = 0; attempt <= MAX_RETRIES && pending.length > 0; attempt++) {
+		for (let attempt = 0; pending.length > 0; attempt++) {
 			this.signal?.throwIfAborted();
 			const boundary = `gdrive_batch_${Date.now()}_${Math.random().toString(36).slice(2)}`;
 			const items: BatchRequestItem[] = pending.map((idx) => {
@@ -798,10 +811,26 @@ export class GoogleDriveClient {
 				};
 			});
 			const body = buildBatchRequestBody(items, boundary);
-			const resp = await this.request('POST', 'batch/drive/v3', {
-				contentType: `multipart/mixed; boundary=${boundary}`,
-				body,
-			});
+			let resp: RequestUrlResponse;
+			try {
+				// 外层批量 POST 标记 nonIdempotent，把瞬时重试留在 executeBatchChunk 内递增 attempt，确保重试后的 409 可按 createId 幂等恢复。
+				resp = await this.request('POST', 'batch/drive/v3', {
+					contentType: `multipart/mixed; boundary=${boundary}`,
+					body,
+					nonIdempotent: true,
+				});
+			} catch (err) {
+				this.signal?.throwIfAborted();
+				const outerRetryable =
+					!(err instanceof DriveApiError) || isRetryableResponse(err.status, err.body);
+				if (outerRetryable && retryCount < MAX_RETRIES) {
+					const backoffMs = 500 * Math.pow(2, retryCount) + Math.random() * 300;
+					retryCount++;
+					await sleep(backoffMs, this.signal);
+					continue;
+				}
+				throw err;
+			}
 
 			const parsed = parseBatchResponse(resp.headers, resp.text ?? '');
 			const nextPending: number[] = [];
@@ -822,17 +851,37 @@ export class GoogleDriveClient {
 				}
 
 				if (status === 409 && req.createId && attempt > 0) {
-					const recovered = await this.request(
-						'GET',
-						`drive/v3/files/${req.createId}?fields=${FILE_FIELDS}`,
-					);
-					results[idx] = {
-						ok: true,
-						status: recovered.status,
-						json: recovered.json,
-						text: recovered.text ?? '',
-						headers: recovered.headers ?? {},
-					};
+					try {
+						const recovered = await this.request(
+							'GET',
+							`drive/v3/files/${req.createId}?fields=${FILE_FIELDS}`,
+						);
+						results[idx] = {
+							ok: true,
+							status: recovered.status,
+							json: recovered.json,
+							text: recovered.text ?? '',
+							headers: recovered.headers ?? {},
+						};
+					} catch (err) {
+						this.signal?.throwIfAborted();
+						const error =
+							err instanceof DriveApiError
+								? err
+								: new DriveApiError(
+									err instanceof Error ? err.message : 'Drive recovery GET failed.',
+									status,
+									text,
+								);
+						results[idx] = {
+							ok: false,
+							status: err instanceof DriveApiError ? err.status : status,
+							json: part?.json,
+							text: err instanceof DriveApiError ? err.body : text,
+							headers,
+							error,
+						};
+					}
 					continue;
 				}
 
@@ -849,7 +898,7 @@ export class GoogleDriveClient {
 					if (retryAfter > maxRetryAfterSec) maxRetryAfterSec = retryAfter;
 				}
 
-				if (attempt < MAX_RETRIES && isRetryableResponse(status, text)) {
+				if (retryCount < MAX_RETRIES && isRetryableResponse(status, text)) {
 					nextPending.push(idx);
 					continue;
 				}
@@ -882,8 +931,9 @@ export class GoogleDriveClient {
 				const backoffMs =
 					maxRetryAfterSec > 0
 						? maxRetryAfterSec * 1000
-						: 500 * Math.pow(2, attempt) + Math.random() * 300;
-				await sleep(backoffMs);
+						: 500 * Math.pow(2, retryCount) + Math.random() * 300;
+				retryCount++;
+				await sleep(backoffMs, this.signal);
 			}
 			pending = nextPending;
 		}

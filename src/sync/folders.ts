@@ -5,7 +5,7 @@ import { mapConcurrent } from '../utils/async';
 import { baseNameOf, normalizeVaultPath, parentPathOf, pathDepth } from '../utils/path';
 
 type CreateFolderAction = Extract<SyncAction, { kind: 'remoteCreateFolder' }>;
-type AttemptFn = (act: SyncAction, work: () => Promise<void | false>) => Promise<void>;
+type AttemptFn = (act: SyncAction, work: () => Promise<void | false>) => Promise<void | boolean>;
 
 export function remoteFolders(
 	state: SyncState,

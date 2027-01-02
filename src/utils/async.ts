@@ -50,10 +50,31 @@ export function createTransferAimd(isDesktop: boolean): AimdController {
 	);
 }
 
-export const sleep = (ms: number): Promise<void> =>
-	new Promise((resolve) => {
-		window.setTimeout(resolve, ms);
+export const sleep = (ms: number, signal?: AbortSignal): Promise<void> => {
+	if (signal?.aborted) {
+		try {
+			signal.throwIfAborted();
+		} catch (err) {
+			return Promise.reject(err instanceof Error ? err : new Error('Aborted'));
+		}
+	}
+	return new Promise((resolve, reject) => {
+		const onAbort = () => {
+			window.clearTimeout(timer);
+			try {
+				signal?.throwIfAborted();
+				reject(new Error('Aborted'));
+			} catch (err) {
+				reject(err instanceof Error ? err : new Error('Aborted'));
+			}
+		};
+		const timer = window.setTimeout(() => {
+			signal?.removeEventListener('abort', onAbort);
+			resolve();
+		}, ms);
+		signal?.addEventListener('abort', onAbort, { once: true });
 	});
+};
 
 /**
  * Bounded concurrency worker pool. Preserves result order and never starts
@@ -114,7 +135,7 @@ export async function mapAdaptive<T, R>(
 							results[current] = value;
 							active--;
 							completed++;
-							controller.onSuccess();
+							if (value !== false) controller.onSuccess();
 							pump();
 						},
 						(err) => {
@@ -137,7 +158,7 @@ export async function mapBySize<T>(
 	items: readonly T[],
 	size: (item: T) => number,
 	concurrency: number | AimdController,
-	worker: (item: T) => Promise<void>,
+	worker: (item: T) => Promise<void | boolean>,
 ) {
 	if (typeof concurrency === 'number') {
 		const large: T[] = [];

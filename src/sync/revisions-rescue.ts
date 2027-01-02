@@ -13,7 +13,7 @@ export class RevisionRescueError extends Error {
 	}
 }
 
-function parseVersion(version: string | undefined): number | null {
+export function parseVersion(version: string | undefined): number | null {
 	if (version === undefined || !/^\d+$/.test(version)) return null;
 	const parsed = Number(version);
 	return Number.isSafeInteger(parsed) ? parsed : null;
@@ -39,7 +39,7 @@ export function needsRevisionCheck(
  */
 export function findConcurrentRevision(
 	revisions: readonly DriveRevision[],
-	expected: Pick<RemoteNode, 'headRevisionId' | 'md5' | 'modifiedTime'>,
+	expected: Pick<RemoteNode, 'headRevisionId' | 'md5' | 'modifiedTime' | 'version'>,
 	updated: Pick<RemoteNode, 'headRevisionId' | 'md5' | 'modifiedTime'>,
 	localMd5: string,
 ): { status: 'none' } | { status: 'rescue'; revision: DriveRevision } | { status: 'unverifiable' } {
@@ -83,6 +83,17 @@ export function findConcurrentRevision(
 
 	const prior = others[others.length - 1]!;
 	if (expected.headRevisionId && prior.id === expected.headRevisionId) {
+		// 初始版本（version === '1'）之前不可能存在历史修订；若仍有其他修订因时钟回拨排在其前，必为并发写入。
+		if (expected.version === '1' && others.length >= 2) {
+			for (let i = others.length - 2; i >= 0; i--) {
+				const candidate = others[i]!;
+				if (candidate.id === expected.headRevisionId) continue;
+				if (candidate.md5Checksum && (candidate.md5Checksum === expected.md5 || candidate.md5Checksum === localMd5)) {
+					continue;
+				}
+				return { status: 'rescue', revision: candidate };
+			}
+		}
 		return { status: 'none' };
 	}
 	if (prior.md5Checksum && (prior.md5Checksum === expected.md5 || prior.md5Checksum === localMd5)) {

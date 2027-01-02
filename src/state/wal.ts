@@ -238,15 +238,25 @@ function decodeConvergedUpsert(
 	const name = baseNameOf(path);
 
 	if (flag === WAL_FLAG_CONVERGED_FOLDER) {
-		if (tuple.length !== 6 && tuple.length !== 7) return null;
+		if (tuple.length < 6 || tuple.length > 8) return null;
 		const modifiedTime = tuple[4];
 		const localMtime = tuple[5];
-		const version = tuple.length === 7 ? tuple[6] : undefined;
+		let version: string | undefined;
+		let headRevisionId: string | undefined;
+		if (tuple.length === 7) {
+			if (typeof tuple[6] !== 'string') return null;
+			version = tuple[6];
+		} else if (tuple.length === 8) {
+			const rawVer = tuple[6];
+			const rawHead = tuple[7];
+			if ((rawVer !== null && typeof rawVer !== 'string') || typeof rawHead !== 'string') return null;
+			if (rawVer !== null) version = rawVer;
+			headRevisionId = rawHead;
+		}
 		if (
 			typeof modifiedTime !== 'string' ||
 			typeof localMtime !== 'number' ||
-			!Number.isFinite(localMtime) ||
-			(version !== undefined && typeof version !== 'string')
+			!Number.isFinite(localMtime)
 		)
 			return null;
 		const node: RemoteNode = {
@@ -260,6 +270,7 @@ function decodeConvergedUpsert(
 			trashed: false,
 		};
 		if (version !== undefined) node.version = version;
+		if (headRevisionId !== undefined) node.headRevisionId = headRevisionId;
 		const base: BaseEntry = {
 			id,
 			parentId,

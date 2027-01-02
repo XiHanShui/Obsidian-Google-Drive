@@ -217,8 +217,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 				| 'syncConfigDir'
 				| 'syncNotes'
 				| 'syncAttachments'
-				| 'autoMergeMarkdown'
-				| 'enableBootstrapSnapshot',
+				| 'autoMergeMarkdown',
 			desc: string,
 			isDisabled = false,
 			onToggle?: (t: { setDisabled: (disabled: boolean) => unknown }) => void,
@@ -232,7 +231,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 						onToggle?.(t);
 						t.setValue(settings[key]).onChange(async (value) => {
 							await plugin.saveSettings(() => ({ [key]: value }));
-							if (key === 'syncConfigDir' || key === 'autoSync' || key === 'enableBootstrapSnapshot') this.redraw();
+							if (key === 'syncConfigDir' || key === 'autoSync') this.redraw();
 						});
 					}),
 			);
@@ -382,7 +381,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 			text('Index and rescan', '全量扫描'),
 			text('Review all changes and deletions before syncing.', '重新扫描两端，确认变更和删除后再同步。'),
 			(s) => {
-				s.addButton(b => b.setButtonText(text('Full rescan and sync', '全量扫描并同步')).onClick(() => {
+				s.addButton(b => b.setButtonText(text('Full rescan and sync', '完整扫描并同步')).onClick(() => {
 					void plugin.triggerSync({ manual: true, forceFullScan: true });
 				}));
 			},

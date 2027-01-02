@@ -689,7 +689,7 @@ it('keeps all files after a confirmed reset and blocks background requests until
 	unload();
 });
 
-async function trackedNotes(count = 337, folder = false, threshold?: number) {
+async function trackedNotes(count = 337, folder = false, threshold?: number, version?: string) {
 	const fixture = host();
 	const { load, settings, tree, select, adapter, folders } = fixture;
 	settings.syncOnStartup = false;
@@ -704,7 +704,7 @@ async function trackedNotes(count = 337, folder = false, threshold?: number) {
 		const path = (folder ? 'Box/' : '') + name;
 		paths.push(path);
 		await adapter.write(path, 'abc');
-		tree.items.push({ ...note, name, id: 'id' + i, parents: [folder ? 'box' : 'folder'] });
+		tree.items.push({ ...note, name, id: 'id' + i, parents: [folder ? 'box' : 'folder'], ...(version ? { version } : {}) });
 	}
 	const stop = await load();
 	await select('sync-now');
@@ -2238,7 +2238,7 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	idleFx.stop();
 
 	// 2. Single edited note sync on 337-note vault
-	const editFx = await trackedNotes(337);
+	const editFx = await trackedNotes(337, false, undefined, '1');
 	editFx.drive.allowUpload = true;
 	await editFx.adapter.write('0.md', 'edited');
 	editFx.listeners.get('modify')!({ path: '0.md' });
@@ -2348,7 +2348,7 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 	// 2. Single edited note (337 notes): 2 Drive calls (optimistic PATCH, 0 /about, 0 requireRoot, 0 pre-PATCH GET) + 0 state reads + tiny WAL append (< 300 B)
 	expect(singleEdit).toMatchObject({
 		driveRequests: 2,
-		driveReceived: 213,
+		driveReceived: 227,
 		stateReads: 0,
 		stateReadBytes: 0,
 		stateWrites: 1,
@@ -2434,19 +2434,22 @@ it('recovers from a truncated WAL tail and interrupted compaction on restart in 
 	await fx.adapter.rename(statePath, statePath + '.previous');
 	fx.stop();
 
-	// Reload packaged plugin: must recover commit 1 cleanly without re-uploading 0.md
+	// Reload packaged plugin: must recover commit 1 cleanly without re-uploading 0.md,
+	// and immediately compact the damaged WAL & restore local-state.json on saveCursor
 	fx.uploads.length = 0;
 	const stop2 = await fx.load();
 	await fx.select('sync-now');
 	expect(fx.uploads).toEqual([]);
+	expect(await fx.adapter.exists(statePath)).toBe(true);
+	expect(await fx.adapter.exists(walPath)).toBe(false);
+	expect((JSON.parse(await fx.adapter.read(statePath)) as { version: number }).version).toBe(3);
 
-	// Next edit compacts cleanly, restoring local-state.json and removing torn WAL
+	// Next edit appends a clean WAL delta on top of the compacted v3 snapshot
 	await fx.adapter.write('1.md', 'edit-2');
 	await fx.select('sync-now');
 	expect(fx.writes.get('1.md')).toBe('edit-2');
 	expect(await fx.adapter.exists(statePath)).toBe(true);
-	expect(await fx.adapter.exists(walPath)).toBe(false);
-	expect((JSON.parse(await fx.adapter.read(statePath)) as { version: number }).version).toBe(3);
+	expect(await fx.adapter.exists(walPath)).toBe(true);
 	stop2();
 });
 
@@ -3976,9 +3979,12 @@ it('upgrades a legacy v2 local-state.json + cursor cleanly to compact v3 + WAL a
 	expect(await fx.adapter.read(statePath)).toBe(legacySnapshot);
 
 	// 2. First real edit compacts and upgrades legacy v2 -> compact v3 (< 55% size) and removes legacy cursor file
+	// Legacy v2 node lacks `version`, so it falls back to explicit GET requireUnchanged before PATCH
+	fx.requests.length = 0;
 	await fx.adapter.write('DirA/n-0.md', 'edited-after-v2-upgrade');
 	await fx.select('sync-now');
 	expect(fx.writes.get('n-0.md')).toBe('edited-after-v2-upgrade');
+	expect(fx.requests).toContain('/drive/v3/files/f-0');
 	const v3Raw = await fx.adapter.read(statePath);
 	const v3Parsed = JSON.parse(v3Raw) as { version: number };
 	expect(v3Parsed.version).toBe(3);
@@ -4010,4 +4016,85 @@ it('upgrades a legacy v2 local-state.json + cursor cleanly to compact v3 + WAL a
 	expect(fx.messages.join(' ')).toContain('已从部分预写日志恢复同步索引。');
 	await fx.select('关闭');
 	stop2();
+});
+
+it('publishes routine bootstrap snapshots asynchronously without blocking sync completion notice or subsequent syncs (#45)', async () => {
+	const fx = host({ 'a.md': 'initial' });
+	fx.settings.syncOnStartup = false;
+	fx.settings.autoSync = false;
+	fx.settings.pollIntervalMin = 0;
+	fx.settings.enableBootstrapSnapshot = true;
+	fx.drive.allowUpload = true;
+	fx.tree.items.push({
+		...note,
+		id: 'fa',
+		name: 'a.md',
+		parents: ['folder'],
+		size: '7',
+		md5Checksum: createHash('md5').update('initial').digest('hex'),
+		version: '1',
+	});
+
+	let releaseSnapshotUpload: (() => void) | undefined;
+	let snapshotUploadStarted = false;
+	fx.drive.onRequest = async (req) => {
+		if (req.method === 'POST' && req.pathname === '/upload/drive/v3/files') {
+			snapshotUploadStarted = true;
+			await new Promise<void>((resolve) => {
+				releaseSnapshotUpload = resolve;
+			});
+		}
+		return undefined;
+	};
+
+	const stop = await fx.load();
+	await fx.select('sync-now');
+	await fx.select('Merge both sides');
+	await fx.select('Confirm merge');
+
+	// Sync completion notice appeared immediately even though the background snapshot upload is still pending!
+	expect(snapshotUploadStarted).toBe(true);
+	expect(fx.messages.at(-1)).toBe('Vault is already up to date.');
+
+	// Triggering a subsequent sync while background snapshot is pending must NOT report "already running"
+	fx.messages.length = 0;
+	const nextSync = fx.select('sync-now');
+	releaseSnapshotUpload!();
+	await nextSync;
+	expect(fx.messages.join(' ')).not.toContain('already running');
+	stop();
+});
+
+it('renders Chinese schedule punctuation, paused preview copy, and unified full-rescan button label', async () => {
+	const fx = upgrade(true);
+	fx.getLanguage.mockReturnValue('zh');
+	fx.settings.autoSync = true;
+	fx.settings.syncOnFocus = true;
+	fx.settings.pollIntervalMin = 5;
+	fx.settings.syncOnStartup = false;
+	const stop = await fx.load();
+
+	// Active schedule preview uses Chinese '、' and '。'
+	fx.messages.length = 0;
+	await fx.select('preview-sync');
+	const previewText = fx.messages.join(' ');
+	expect(previewText).toContain('自动同步触发条件为');
+	expect(previewText).toContain('、');
+	expect(previewText).not.toMatch(/自动同步触发条件为[^。]*,/);
+	await fx.select('关闭预览');
+
+	// Paused preview renders Chinese pause suffix
+	fx.listeners.get('click')!();
+	await fx.select('暂停至手动恢复');
+	fx.messages.length = 0;
+	await fx.select('preview-sync');
+	expect(fx.messages.join(' ')).toContain('。单次同步后自动同步仍保持暂停。');
+	await fx.select('关闭预览');
+
+	// Maintenance page uses unified "完整扫描并同步" label
+	await fx.setting('诊断与维护', '维护工具');
+	const maint = await fx.overview();
+	expect(maint).toContain('完整扫描并同步');
+	expect(maint).not.toContain('全量扫描并同步');
+	stop();
 });

@@ -3,8 +3,9 @@ import { readSettings } from './state/settings';
 import { runWorkflow, type SyncRequest } from './ui/sync-workflow';
 import { Notice, Platform, Plugin } from 'obsidian';
 import { GoogleAuthManager } from './drive/auth';
-import { DriveIdPool } from './drive/client';
+import { DriveIdPool, GoogleDriveClient } from './drive/client';
 import { SyncStore } from './state/sync-store';
+import { publishBootstrapSnapshot } from './sync/bootstrap-snapshot';
 import { DEFAULT_SETTINGS, type PluginSettings, type SyncResult } from './types';
 import type { ExportedCredentials } from './drive/credentials';
 import { SyncLogModal } from './ui/sync-log';
@@ -263,6 +264,30 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 		new Notice(resume ? tr('Sync resumed for ', '已恢复同步 · ') + path : tr('Paused on this device · ', '本设备已暂停 · ') + path + tr('. Renaming creates a new path that can sync.', '。改名后的新路径可参与同步。'));
 	}
 
+	private scheduleBackgroundBootstrapSnapshot(hadVaultChanges: boolean): void {
+		if (this.disposed || this.unloadSignal.aborted || !this.settings.enableBootstrapSnapshot) return;
+		this.scheduler.scheduleBackground(async (bgSignal) => {
+			const state = await this.store.load();
+			bgSignal.throwIfAborted();
+			if (!this.settings.enableBootstrapSnapshot || state.pendingMerge || !state.rootFolderId) return;
+			const drive = new GoogleDriveClient(this.auth, bgSignal, this.idPool);
+			try {
+				await publishBootstrapSnapshot({
+					app: this.app,
+					pluginId: this.manifest.id,
+					drive,
+					store: this.store,
+					settings: { ...this.settings },
+					state,
+					check: () => bgSignal.throwIfAborted(),
+					hadVaultChanges,
+				});
+			} catch {
+				if (!bgSignal.aborted) this.store.log('warn', 'Could not update bootstrap snapshot.');
+			}
+		});
+	}
+
 	async triggerSync(request: SyncRequest): Promise<SyncResult | null> {
 		if (this.disposed || (this.settings.automaticPause && !request.manual) ||
 			(request.kind === 'resume' && !this.settings.automaticPause)) return null;
@@ -275,11 +300,19 @@ export default class GDriveVaultSyncPlugin extends Plugin {
 			if (request.manual) new Notice(tr('Google Drive sync is already running.', '正在同步，请稍候。'));
 			return null;
 		}
-		return this.scheduler.withOperation(signal => runWorkflow(request, {
+		let pendingBootstrap: { hadVaultChanges: boolean } | undefined;
+		const result = await this.scheduler.withOperation(signal => runWorkflow(request, {
 			plugin: this,
 			scheduler: this.scheduler,
 			signal,
 			redraw: () => this.settingsTab.redrawIfOpen(),
+			onBootstrapSnapshotDue: (hadVaultChanges) => {
+				pendingBootstrap = { hadVaultChanges };
+			},
 		}));
+		if (pendingBootstrap && !this.disposed && !this.unloadSignal.aborted) {
+			this.scheduleBackgroundBootstrapSnapshot(pendingBootstrap.hadVaultChanges);
+		}
+		return result;
 	}
 }

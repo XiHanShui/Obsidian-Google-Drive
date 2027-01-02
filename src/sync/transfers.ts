@@ -3,7 +3,7 @@ import type { LocalFileEntry, RemoteFileEntry, RemoteNode, SyncAction, SyncState
 import { md5 } from '../utils/md5';
 import { baseNameOf, inferMimeType, parentPathOf } from '../utils/path';
 import type { localFiles } from './local';
-import { needsRevisionCheck, rescueConcurrentRevision } from './revisions-rescue';
+import { needsRevisionCheck, parseVersion, rescueConcurrentRevision } from './revisions-rescue';
 
 export function rememberFile(
 	state: SyncState,
@@ -60,9 +60,12 @@ export function transfers(
 		const { path, isConfig, mtime } = file;
 		const parent = id ? '' : await ensureFolder(parentPathOf(path));
 		const expected = id ? state.remoteNodes[id] : undefined;
+		const useOptimistic = Boolean(
+			id && optimistic && !isConfig && expected && parseVersion(expected.version) !== null,
+		);
 		if (id) {
 			if (!expected) throw new Error('Missing Drive metadata.');
-			if (!optimistic || isConfig) {
+			if (!useOptimistic) {
 				await drive.requireUnchanged(expected);
 				if (isConfig) await local.verify(path);
 			}
@@ -72,11 +75,16 @@ export function transfers(
 		if (md5(content) !== file.md5) throw new Error('Local content changed: ' + path);
 		check();
 		const mime = inferMimeType(path);
+		const expectedRemoteMtime = expected?.modifiedTime ? Date.parse(expected.modifiedTime) : NaN;
+		// 保持远端修改时间单调递增，避免时钟偏差导致新修订在 revisions.list 中排在旧基线之前。
+		const uploadMtime = Number.isFinite(expectedRemoteMtime)
+			? Math.max(mtime, expectedRemoteMtime + 1)
+			: mtime;
 		const node = id
-			? await drive.updateFile(id, content, mime, mtime)
+			? await drive.updateFile(id, content, mime, uploadMtime)
 			: await drive.uploadFile(baseNameOf(path), parent, content, mime, mtime);
 		if (id && node.trashed) throw new Error('Drive item trashed during sync: ' + path);
-		if (id && optimistic && expected && !isConfig && needsRevisionCheck(expected.version, node.version)) {
+		if (useOptimistic && optimistic && expected && needsRevisionCheck(expected.version, node.version)) {
 			const rescuedPath = await rescueConcurrentRevision({
 				drive,
 				state,

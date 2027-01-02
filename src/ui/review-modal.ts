@@ -120,9 +120,12 @@ export function triggerLabels(settings: PluginSettings, zh: boolean) {
 }
 
 export function scheduleSummary(settings: PluginSettings, previewDeletions?: number) {
-	const triggers = triggerLabels(settings, usesChinese());
+	const zh = usesChinese();
+	const triggers = triggerLabels(settings, zh);
 	if (!triggers.length) return tr('Automatic sync is off.', '自动同步已关闭。');
-	const summary = tr('Automatic sync can run ', '自动同步触发条件为') + triggers.join(', ') + '.';
+	const summary = zh
+		? '自动同步触发条件为' + triggers.join('、') + '。'
+		: 'Automatic sync can run ' + triggers.join(', ') + '.';
 	if (previewDeletions === undefined) return summary;
 	return summary +
 		(settings.autoSync ? tr(' Overdue edits can sync as soon as you close.', ' 关闭后可能立即同步到期的编辑。') : '') +
@@ -275,7 +278,9 @@ class ReviewModal extends Modal {
 		}
 		note(tr('Closing this preview applies no changes.', '关闭预览不会应用更改。'));
 		if (this.settings.automaticPause) note(pauseLabel(this.settings.automaticPause) +
-			(this.resumeAutomatic ? '. Closing keeps automatic sync paused.' : '. Syncing once keeps automatic sync paused.'));
+			(this.resumeAutomatic
+				? tr('. Closing keeps automatic sync paused.', '。关闭后自动同步仍保持暂停。')
+				: tr('. Syncing once keeps automatic sync paused.', '。单次同步后自动同步仍保持暂停。')));
 		else if (!initial && !pendingMerge) note(scheduleSummary(this.settings, summary.localDeletes + summary.remoteDeletes));
 		const label = this.resumeAutomatic ? tr('Sync and resume', '同步并恢复') : data.resumePath ? tr('Resume and sync', '恢复并同步') : !root ? tr('Create folder and sync', '创建文件夹并同步') : pendingMerge ? tr('Enable two-way sync', '启用双向同步') : initial ? tr('Confirm merge', '确认合并') : tr('Sync now', '立即同步');
 		buttons().addButton(b => {

@@ -818,6 +818,90 @@ describe('SyncStore append-only WAL, crash recovery, and auto-compaction', () =>
 		const replayedClear = await new SyncStore(adapter as never, '.obsidian', PLUGIN_ID).load();
 		expect(replayedClear.bootstrapSnapshot).toBeUndefined();
 	});
+
+	it('compacts a damaged WAL on saveCursor even when cursor and selection are unchanged', async () => {
+		const { adapter } = createInMemoryEnv({}, []);
+		const store = new SyncStore(adapter as never, '.obsidian', PLUGIN_ID);
+		const walPath = store.getStateFilePath().replace('local-state.json', 'local-state.wal');
+		const state = sampleState(3);
+		await store.save(state);
+
+		const next = await store.load();
+		next.changesPageToken = 'token-2';
+		await store.commit(next);
+		expect(await adapter.exists(walPath)).toBe(true);
+
+		// Simulate truncated WAL tail after crash
+		await adapter.write(walPath, (await adapter.read(walPath)) + 'deadbeef\t{"r":"truncated');
+		const reloadedStore = new SyncStore(adapter as never, '.obsidian', PLUGIN_ID);
+		const recovered = await reloadedStore.load();
+		expect(recovered.changesPageToken).toBe('token-2');
+
+		// Idle poll calls saveCursor with identical cursor & selection -> must still compact damaged WAL
+		await reloadedStore.saveCursor(recovered);
+		expect(await adapter.exists(walPath)).toBe(false);
+		const fresh = await new SyncStore(adapter as never, '.obsidian', PLUGIN_ID).load();
+		expect(fresh.changesPageToken).toBe('token-2');
+	});
+
+	it('round-trips converged folder WAL records carrying optional headRevisionId symmetrically', async () => {
+		const { adapter } = createInMemoryEnv({}, []);
+		const store = new SyncStore(adapter as never, '.obsidian', PLUGIN_ID);
+		const walPath = store.getStateFilePath().replace('local-state.json', 'local-state.wal');
+		const state = sampleState(1);
+		await store.save(state);
+
+		const next = await store.load();
+		next.remoteNodes['dir-with-rev'] = {
+			id: 'dir-with-rev',
+			name: 'DirRev',
+			parentId: 'root-folder',
+			type: 'folder',
+			md5: '',
+			modifiedTime: '2026-01-02T00:00:00.000Z',
+			size: 0,
+			trashed: false,
+			version: '3',
+			headRevisionId: 'folder-rev-1',
+		};
+		next.base['DirRev'] = {
+			id: 'dir-with-rev',
+			parentId: 'root-folder',
+			type: 'folder',
+			path: 'DirRev',
+			localMtime: 0,
+			localSize: 0,
+			md5: '',
+			remoteModifiedTime: '2026-01-02T00:00:00.000Z',
+		};
+		next.remoteNodes['dir-rev-only'] = {
+			id: 'dir-rev-only',
+			name: 'DirRevOnly',
+			parentId: 'root-folder',
+			type: 'folder',
+			md5: '',
+			modifiedTime: '2026-01-02T00:00:00.000Z',
+			size: 0,
+			trashed: false,
+			headRevisionId: 'folder-rev-only',
+		};
+		next.base['DirRevOnly'] = {
+			id: 'dir-rev-only',
+			parentId: 'root-folder',
+			type: 'folder',
+			path: 'DirRevOnly',
+			localMtime: 0,
+			localSize: 0,
+			md5: '',
+			remoteModifiedTime: '2026-01-02T00:00:00.000Z',
+		};
+		next.changesPageToken = 'token-folder-rev';
+		await store.commit(next);
+		expect(await adapter.exists(walPath)).toBe(true);
+
+		const replayed = await new SyncStore(adapter as never, '.obsidian', PLUGIN_ID).load();
+		expect(replayed).toEqual(next);
+	});
 });
 
 

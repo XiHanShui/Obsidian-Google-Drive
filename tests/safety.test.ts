@@ -647,7 +647,8 @@ it('does not relocate a hidden local child when receiving a folder rename', asyn
 });
 
 it('detects a same-size edit even with a preserved timestamp and uploads optimistically without pre-write GETs', async () => {
-	const { drive, run } = fixture({ 'a.md': 'new' });
+	const { drive, run } = fixture({ 'a.md': 'new' }, [], [['a.md', { ...note, version: '1' }]]);
+	drive.updateFile.mockResolvedValue({ ...node('f', 'a.md', 'root', 'new'), version: '2' });
 	const result = await run({}, { dirtyPaths: new Set(['a.md']) });
 	expect(result.uploads).toBe(1);
 	expect(drive.updateFile).toHaveBeenCalledTimes(1);

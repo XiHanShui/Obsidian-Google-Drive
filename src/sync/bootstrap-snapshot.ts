@@ -1,4 +1,4 @@
-import type { App } from 'obsidian';
+import { Platform, type App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
 import type { SyncStore } from '../state/sync-store';
 import type { PluginSettings, RemoteNode, SyncState } from '../types';
@@ -16,11 +16,16 @@ const MD5_HEX_RE = /^[a-f0-9]{32}$/i;
 
 export const BOOTSTRAP_MAX_FILE_BYTES = 2 * 1024 * 1024;
 export const BOOTSTRAP_MAX_TOTAL_BYTES = 64 * 1024 * 1024;
+export const BOOTSTRAP_MAX_TOTAL_BYTES_MOBILE = 16 * 1024 * 1024;
 export const BOOTSTRAP_MAX_MANIFEST_BYTES = 8 * 1024 * 1024;
 export const BOOTSTRAP_MAX_DECOMPRESSED_BYTES =
 	BOOTSTRAP_MAX_TOTAL_BYTES + BOOTSTRAP_MAX_MANIFEST_BYTES + 1024;
 export const BOOTSTRAP_COOLDOWN_MS = 24 * 60 * 60 * 1000;
 export const BOOTSTRAP_CHANGE_THRESHOLD = 50;
+
+export function getBootstrapMaxTotalBytes(): number {
+	return Platform?.isDesktopApp ? BOOTSTRAP_MAX_TOTAL_BYTES : BOOTSTRAP_MAX_TOTAL_BYTES_MOBILE;
+}
 
 export interface BootstrapManifestEntry {
 	path: string;
@@ -85,8 +90,8 @@ export function isBootstrapCompressionSupported(): boolean {
 	);
 }
 
-async function runGzipStream(
-	input: Uint8Array,
+async function runGzipChunks(
+	inputs: readonly Uint8Array[],
 	stream: CompressionStream | DecompressionStream,
 	maxOutputBytes?: number,
 ): Promise<Uint8Array> {
@@ -94,9 +99,11 @@ async function runGzipStream(
 	const reader = stream.readable.getReader();
 
 	const writePromise = (async () => {
-		for (let offset = 0; offset < input.byteLength; offset += STREAM_CHUNK_BYTES) {
-			const end = Math.min(offset + STREAM_CHUNK_BYTES, input.byteLength);
-			await writer.write(input.subarray(offset, end) as unknown as BufferSource);
+		for (const input of inputs) {
+			for (let offset = 0; offset < input.byteLength; offset += STREAM_CHUNK_BYTES) {
+				const end = Math.min(offset + STREAM_CHUNK_BYTES, input.byteLength);
+				await writer.write(input.subarray(offset, end) as unknown as BufferSource);
+			}
 		}
 		await writer.close();
 	})();
@@ -146,7 +153,7 @@ export async function encodeBootstrapSnapshot(
 	}
 
 	const maxFileBytes = options.maxFileBytes ?? BOOTSTRAP_MAX_FILE_BYTES;
-	const maxTotalBytes = options.maxTotalBytes ?? BOOTSTRAP_MAX_TOTAL_BYTES;
+	const maxTotalBytes = options.maxTotalBytes ?? getBootstrapMaxTotalBytes();
 	const sorted = [...options.files].sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
 
 	const entries: BootstrapManifestEntry[] = [];
@@ -196,26 +203,17 @@ export async function encodeBootstrapSnapshot(
 		throw new Error('Bootstrap snapshot manifest exceeds maximum size.');
 	}
 
-	const raw = new Uint8Array(HEADER_BYTES + manifestBytes.byteLength + totalPayloadBytes);
-	raw[0] = MAGIC_0;
-	raw[1] = MAGIC_1;
-	raw[2] = MAGIC_2;
-	raw[3] = MAGIC_3;
-	raw[4] = ARCHIVE_VERSION;
-	new DataView(raw.buffer, raw.byteOffset, raw.byteLength).setUint32(
-		5,
-		manifestBytes.byteLength,
-		false,
-	);
-	raw.set(manifestBytes, HEADER_BYTES);
+	// 分段流式写入 gzip 压缩流，避免再额外分配一整块连续的 64 MiB 原始缓冲区。
+	const header = new Uint8Array(HEADER_BYTES);
+	header[0] = MAGIC_0;
+	header[1] = MAGIC_1;
+	header[2] = MAGIC_2;
+	header[3] = MAGIC_3;
+	header[4] = ARCHIVE_VERSION;
+	new DataView(header.buffer).setUint32(5, manifestBytes.byteLength, false);
 
-	let cursor = HEADER_BYTES + manifestBytes.byteLength;
-	for (const blob of blobs) {
-		raw.set(blob, cursor);
-		cursor += blob.byteLength;
-	}
-
-	const compressed = await runGzipStream(raw, new CompressionStream('gzip'));
+	const rawBytes = HEADER_BYTES + manifestBytes.byteLength + totalPayloadBytes;
+	const compressed = await runGzipChunks([header, manifestBytes, ...blobs], new CompressionStream('gzip'));
 	const archive = compressed.buffer.slice(
 		compressed.byteOffset,
 		compressed.byteOffset + compressed.byteLength,
@@ -226,7 +224,7 @@ export async function encodeBootstrapSnapshot(
 		manifest,
 		includedCount: entries.length,
 		skippedCount,
-		rawBytes: raw.byteLength,
+		rawBytes,
 		compressedBytes: archive.byteLength,
 	};
 }
@@ -234,14 +232,16 @@ export async function encodeBootstrapSnapshot(
 export async function decodeBootstrapSnapshot(
 	compressed: ArrayBuffer,
 	expectedRootFolderId?: string,
+	maxTotalBytes = getBootstrapMaxTotalBytes(),
 ): Promise<DecodedBootstrapSnapshot> {
 	if (!isBootstrapCompressionSupported()) {
 		throw new Error('Bootstrap snapshot decompression is unsupported in this runtime.');
 	}
-	const raw = await runGzipStream(
-		new Uint8Array(compressed),
+	const maxDecompressedBytes = maxTotalBytes + BOOTSTRAP_MAX_MANIFEST_BYTES + 1024;
+	const raw = await runGzipChunks(
+		[new Uint8Array(compressed)],
 		new DecompressionStream('gzip'),
-		BOOTSTRAP_MAX_DECOMPRESSED_BYTES,
+		maxDecompressedBytes,
 	);
 
 	if (raw.byteLength < HEADER_BYTES) {
@@ -321,7 +321,7 @@ export async function decodeBootstrapSnapshot(
 			throw new Error('Invalid bootstrap snapshot entry metadata.');
 		}
 		expectedOffset += size;
-		if (expectedOffset > BOOTSTRAP_MAX_TOTAL_BYTES || payloadStart + expectedOffset > raw.byteLength) {
+		if (expectedOffset > maxTotalBytes || payloadStart + expectedOffset > raw.byteLength) {
 			throw new Error('Bootstrap snapshot payload truncated or oversized.');
 		}
 		const slice = raw.subarray(payloadStart + offset, payloadStart + offset + size);
@@ -413,18 +413,18 @@ export function findBootstrapSnapshotNode(state: SyncState): RemoteNode | undefi
 export function shouldPublishBootstrapSnapshot(
 	state: SyncState,
 	now: number,
-	force = false,
+	options: boolean | { force?: boolean; hadVaultChanges?: boolean } = false,
 ): boolean {
 	if (!state.rootFolderId || state.pendingMerge) return false;
+	const force = typeof options === 'boolean' ? options : Boolean(options.force);
+	const hadVaultChanges = typeof options === 'boolean' ? false : Boolean(options.hadVaultChanges);
 	if (force) return true;
 	const meta = state.bootstrapSnapshot;
 	const existingNode = findBootstrapSnapshotNode(state);
-	if (!meta || !existingNode) return true;
+	// 无快照元数据时不在 0 变更的空闲轮询上触发全量打包，须有真实库变更或手动更新。
+	if (!meta || !existingNode) return hadVaultChanges;
 	if (meta.changesCount >= BOOTSTRAP_CHANGE_THRESHOLD) return true;
-	if (
-		now - meta.createdAt >= BOOTSTRAP_COOLDOWN_MS &&
-		(meta.changesCount > 0 || meta.changesPageToken !== state.changesPageToken)
-	) {
+	if (now - meta.createdAt >= BOOTSTRAP_COOLDOWN_MS && meta.changesCount > 0) {
 		return true;
 	}
 	return false;
@@ -439,6 +439,7 @@ export interface PublishBootstrapOptions {
 	state: SyncState;
 	check: () => void;
 	force?: boolean;
+	hadVaultChanges?: boolean;
 	now?: number;
 }
 
@@ -452,19 +453,20 @@ export interface PublishBootstrapResult {
 export async function publishBootstrapSnapshot(
 	options: PublishBootstrapOptions,
 ): Promise<PublishBootstrapResult> {
-	const { app, pluginId, drive, store, settings, state, check, force = false } = options;
+	const { app, pluginId, drive, store, settings, state, check, force = false, hadVaultChanges = false } = options;
 	const now = options.now ?? Date.now();
 	if (!isBootstrapCompressionSupported()) {
 		store.log('warn', 'Bootstrap snapshot skipped: gzip compression is not supported in this runtime.');
 		return { updated: false, reason: 'unsupported' };
 	}
-	if (!shouldPublishBootstrapSnapshot(state, now, force)) {
+	if (!shouldPublishBootstrapSnapshot(state, now, { force, hadVaultChanges })) {
 		return { updated: false, reason: 'cooldown' };
 	}
 
 	const { vault } = app;
 	const { configDir, adapter } = vault;
 	const filter = syncFilter(configDir, pluginId, settings);
+	const maxTotalBytes = getBootstrapMaxTotalBytes();
 	const files: BootstrapFileInput[] = [];
 	let totalBytes = 0;
 
@@ -482,7 +484,7 @@ export async function publishBootstrapSnapshot(
 		) {
 			continue;
 		}
-		if (totalBytes + entry.localSize > BOOTSTRAP_MAX_TOTAL_BYTES) continue;
+		if (totalBytes + entry.localSize > maxTotalBytes) continue;
 		const remote = state.remoteNodes[entry.id];
 		if (
 			!remote ||
@@ -507,7 +509,7 @@ export async function publishBootstrapSnapshot(
 		if (
 			content.byteLength !== entry.localSize ||
 			content.byteLength > BOOTSTRAP_MAX_FILE_BYTES ||
-			totalBytes + content.byteLength > BOOTSTRAP_MAX_TOTAL_BYTES ||
+			totalBytes + content.byteLength > maxTotalBytes ||
 			md5(content) !== entry.md5
 		) {
 			continue;
@@ -533,10 +535,16 @@ export async function publishBootstrapSnapshot(
 		changesPageToken: state.changesPageToken,
 		createdAt: now,
 		files,
+		maxTotalBytes,
 	});
 	check();
 
-	const existingId = state.bootstrapSnapshot?.fileId ?? findBootstrapSnapshotNode(state)?.id;
+	let existingId = findBootstrapSnapshotNode(state)?.id ?? state.bootstrapSnapshot?.fileId;
+	if (!existingId && typeof drive.findChildByName === 'function') {
+		const remoteSnapshot = await drive.findChildByName(state.rootFolderId, BOOTSTRAP_SNAPSHOT_NAME);
+		check();
+		existingId = remoteSnapshot?.id;
+	}
 	let node: RemoteNode;
 	if (existingId) {
 		try {

@@ -5,7 +5,7 @@ import type { RemoteNode, SyncAction, SyncState } from '../types';
 import { mapConcurrent } from '../utils/async';
 
 type Trash = Extract<SyncAction, { kind: 'remoteTrash' }>;
-type AttemptFn = (act: SyncAction, work: () => Promise<void | false>) => Promise<void>;
+type AttemptFn = (act: SyncAction, work: () => Promise<void | false>) => Promise<void | boolean>;
 
 interface PreparedTrash {
 	action: Trash;

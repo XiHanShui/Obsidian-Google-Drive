@@ -253,6 +253,10 @@ export class SyncStore {
 	async saveCursor(state: SyncState, check?: () => void): Promise<void> {
 		const { revision, changesPageToken, lastSyncAt, selection } = state;
 		const cached = this.cache;
+		if (cached && cached.walNeedsCompaction) {
+			await this.save(state, check);
+			return;
+		}
 		if (
 			cached &&
 			revision &&
@@ -260,10 +264,6 @@ export class SyncStore {
 			changesPageToken === cached.state.changesPageToken &&
 			sameJson(selection, cached.state.selection)
 		) {
-			return;
-		}
-		if (cached && cached.walNeedsCompaction) {
-			await this.save(state, check);
 			return;
 		}
 		if (cached && cached.walEntries > 0 && revision && revision === cached.snapshotRevision) {
