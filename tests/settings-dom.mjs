@@ -85,7 +85,7 @@ async function exercise(loadPlugin) {
 			unloadSignal: controller.signal, app: { vault: { getName: () => 'Probe' } },
 			auth: { hasCredentials: () => true }, settings: {
 				autoSync: true, syncNotes: true, clientId: 'demo', oauthScope: 'drive.file', configGroups: [],
-				pausedPaths: ['skip.md'], autoSyncDelaySec: 5, pollIntervalMin: 0, remoteFolderName: 'Probe',
+				pausedPaths: ['skip.md'], autoSyncDelaySec: 5, pollIntervalMin: 5, adaptivePolling: true, remoteFolderName: 'Probe',
 			},
 			store: { load: async () => ({ base: {} }), getLastFailure: () => '' },
 			triggerSync: request => events.push(request.tool?.mode ?? (request.preview ? 'preview' : request.forceFullScan ? 'full' : 'sync')),
@@ -104,7 +104,7 @@ async function exercise(loadPlugin) {
 		await click('Pause automatic sync');
 		await click('Pause for 15 minutes');
 		for (const [label, check, actions] of [
-			['Automatic triggers', 'Sync on startup', []],
+			['Automatic triggers', 'Adaptive polling', []],
 			['Sync content', 'Merge independent Markdown edits', []],
 			['Paused paths', 'skip.md', ['Resume']],
 			['Connection', 'Import JSON', ['Reconnect Google Drive', 'Import JSON', 'Export JSON', 'Close']],

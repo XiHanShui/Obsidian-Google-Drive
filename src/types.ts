@@ -19,6 +19,8 @@ export interface PluginSettings {
 	autoSyncDelaySec: number;
 	/** 定时双向同步间隔（分钟），0 表示禁用 */
 	pollIntervalMin: number;
+	/** 定时同步时启用按活跃度自适应轮询（活跃期 25 秒，空闲指数退避至定时同步间隔） */
+	adaptivePolling: boolean;
 	/** 是否同步 .obsidian 安全白名单配置（默认关闭） */
 	syncConfigDir: boolean;
 	syncNotes: boolean;
@@ -48,6 +50,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	autoSync: false,
 	autoSyncDelaySec: 15,
 	pollIntervalMin: 0,
+	adaptivePolling: true,
 	syncConfigDir: false,
 	syncNotes: true,
 	autoMergeMarkdown: false,

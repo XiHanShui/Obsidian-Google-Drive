@@ -68,8 +68,9 @@ Automatic sync is off by default. Run the first sync manually on each device. Un
 | --- | --- |
 | **Sync on startup** | When Obsidian starts |
 | **Sync on window focus** | When you switch back to Obsidian |
-| **Auto sync after local edits** | After you stop editing for 15 seconds by default. You can set the delay to 3–300 seconds. |
-| **Background poll interval (minutes)** | Every 1–120 minutes. Set this to `0` to turn polling off. Timers may pause while the operating system suspends Obsidian. |
+| **Auto sync after local edits** | After you stop editing for 15 seconds by default (configurable from 3–600 seconds), or promptly when switching notes or leaving Obsidian |
+| **Background poll interval (minutes)** | Maximum interval between background checks (1–120 minutes). Set this to `0` to turn polling off. Timers may pause while the operating system suspends Obsidian. |
+| **Adaptive polling** | Enabled by default when polling is on. Checks every 25 seconds while active, backs off exponentially to the poll interval when idle, pauses while hidden, and checks immediately on focus or network reconnect (with cooldown). Turn off for a strict fixed interval. |
 
 ### Pause automatic sync
 
@@ -162,7 +163,7 @@ The plugin connects only to Google OAuth and Google Drive. It sends credentials 
 ## How sync works
 
 - **Change detection.** The plugin compares local files and Drive metadata against the last shared state. When the folder structure and cached Drive metadata match, only changed files need this three-way comparison. Drive changes that match the saved metadata do not force a full index write.
-- **Idle checks.** With an existing index, valid credentials, and one page of changes, an idle check usually makes one Drive request and writes only a small cursor file. It still scans local metadata. Token refreshes, additional pages, full scans, and writes require more requests.
+- **Idle checks and adaptive polling.** With an existing index, valid credentials, and one page of changes, an unchanged poll short-circuits with one lightweight Drive changes request and zero disk writes or vault scans. With adaptive polling on, checks run every 25 seconds during active editing or post-focus windows, back off exponentially to the configured poll interval when idle, suspend while hidden, and wake on focus or reconnect with cooldown. Token refreshes, additional pages, full scans, and writes require more requests.
 - **Folder renames.** When a folder stays under the same parent and all files match unambiguously, the plugin can rename the whole folder in one operation. Before renaming it in Drive, the plugin checks the local folder and all visible Drive descendants. Empty folders, ambiguous matches, and mixed changes use individual operations. Hidden or newly discovered items can block the rename. Check the sync log before retrying.
 - **Parallel work and retries.** For a single note update, the plugin checks the root folder and target file in parallel. Folder creation and small file transfers run in separate phases, each with up to four concurrent tasks. The plugin records completed work at the end of each run and keeps the previous cursor after a partial failure.
 - **Edits during sync.** With automatic sync after edits enabled, the plugin checks file events against the completed sync. Unconfirmed edits trigger one follow-up check. The queue holds up to 512 paths. If it overflows, the plugin recalculates local file checksums.

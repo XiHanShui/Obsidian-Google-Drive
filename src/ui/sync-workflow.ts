@@ -16,7 +16,7 @@ import { failureAdvice, failureSummary, receipt, savedCopies, showSyncResult } f
 import { reviewSync } from './review-modal';
 
 export type SyncRequest =
-	| { manual: false; kind?: undefined; trigger?: 'poll' | 'edit' | 'focus' | 'startup' }
+	| { manual: false; kind?: undefined; trigger?: 'poll' | 'edit' | 'focus' | 'online' | 'startup' }
 	| { manual: true; kind?: undefined; preview?: boolean; forceFullScan?: boolean }
 	| { manual: true; kind: 'resume' }
 	| { manual: true; kind: 'resume-path' | 'file'; path: string }

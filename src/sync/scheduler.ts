@@ -13,14 +13,21 @@ export type EditTracking = Pick<
 >;
 
 type ExecuteSync = (tracking: EditTracking) => Promise<SyncResult | null>;
+type AutoTrigger = 'poll' | 'edit' | 'focus' | 'online' | 'startup';
 
 const MAX_PENDING = 512;
+const ACTIVE_POLL_MS = 25_000;
+const WAKE_COOLDOWN_MS = 30_000;
+const FLUSH_DEBOUNCE_MS = 250;
 
 export class SyncScheduler {
 	private editTimer?: number;
+	private flushTimer?: number;
 	private editDeadline?: number;
 	private pollTimer?: number;
 	private pollMinutes = 0;
+	private pollAdaptive = false;
+	private pollDelayMs = ACTIVE_POLL_MS;
 	private pauseTimer?: number;
 	private folderRename?: { from: string; to: string };
 	private pending = new Set<string>();
@@ -28,7 +35,7 @@ export class SyncScheduler {
 	private verified = false;
 	private idleReady = false;
 	private readonly selfWrites = new SelfWriteLedger();
-	private lastFocus = 0;
+	private lastWake = -Infinity;
 	private filter!: ReturnType<typeof syncFilter>;
 	private active?: AbortController;
 	private settingsWrites = 0;
@@ -93,7 +100,9 @@ export class SyncScheduler {
 		const edited = (path: string, kind: 'file' | 'folder') => {
 			if (!this.started || !this.filter(path, kind)) return;
 			this.track(normalizeVaultPath(path));
+			this.markActivity();
 			if (!plugin.settings.autoSync || !plugin.auth.hasCredentials()) return;
+			this.clearFlush();
 			this.editDeadline = Date.now() + Math.max(3, plugin.settings.autoSyncDelaySec) * 1000;
 			if (!this.isBusy && !plugin.settings.automaticPause) this.schedule(this.editDeadline);
 		};
@@ -128,19 +137,22 @@ export class SyncScheduler {
 				edited(f.path, kind);
 			}),
 		);
-		const focus = () => {
-			if (
-				plugin.settings.automaticPause ||
-				!plugin.settings.syncOnFocus ||
-				document.visibilityState !== 'visible' ||
-				Date.now() - this.lastFocus < 30000
-			)
+		const onVisibility = () => {
+			if (!this.started) return;
+			if (this.isHidden()) {
+				if (this.pollAdaptive) this.clearPollTimer();
 				return;
-			this.lastFocus = Date.now();
-			this.run('focus');
+			}
+			this.onWake('focus');
 		};
-		plugin.registerDomEvent(window, 'focus', focus);
-		plugin.registerDomEvent(document, 'visibilitychange', focus);
+		const flushPending = () => this.scheduleFlush();
+		plugin.registerDomEvent(window, 'focus', () => this.onWake('focus'));
+		plugin.registerDomEvent(window, 'online', () => this.onWake('online'));
+		plugin.registerDomEvent(document, 'visibilitychange', onVisibility);
+		plugin.registerDomEvent(window, 'blur', flushPending);
+		if (plugin.app.workspace?.on) {
+			plugin.registerEvent(plugin.app.workspace.on('active-leaf-change', flushPending));
+		}
 		if (plugin.settings.syncOnStartup) this.run('startup');
 	}
 
@@ -149,14 +161,24 @@ export class SyncScheduler {
 		const { settings, app, manifest } = this.plugin;
 		this.filter = syncFilter(app.vault.configDir, manifest.id, settings);
 		const minutes = settings.automaticPause ? 0 : settings.pollIntervalMin;
-		if (this.pollMinutes !== minutes) {
-			window.clearInterval(this.pollTimer);
+		const adaptive = minutes > 0 && settings.adaptivePolling;
+		if (this.pollMinutes !== minutes || this.pollAdaptive !== adaptive) {
+			this.clearPollTimer();
 			this.pollMinutes = minutes;
-			if (minutes > 0) this.pollTimer = window.setInterval(() => this.run('poll'), minutes * 60000);
+			this.pollAdaptive = adaptive;
+			if (minutes > 0) {
+				if (adaptive) {
+					this.pollDelayMs = this.activePollMs();
+					if (!this.isBusy) this.scheduleAdaptivePoll();
+				} else {
+					this.pollTimer = window.setInterval(() => this.run('poll'), minutes * 60000);
+				}
+			}
 		}
 		window.clearTimeout(this.pauseTimer);
 		if (settings.automaticPause) {
 			window.clearTimeout(this.editTimer);
+			this.clearFlush();
 			this.updatePause();
 		}
 		if (!settings.autoSync) this.clearDeadline();
@@ -185,7 +207,11 @@ export class SyncScheduler {
 			if (request.kind === 'file') this.idleReady = false;
 			const deadline = this.editDeadline;
 			try {
-				return await run({});
+				const fileResult = await run({});
+				if (request.kind === 'file' && this.pollAdaptive && SyncScheduler.hadChanges(fileResult)) {
+					this.pollDelayMs = this.activePollMs();
+				}
+				return fileResult;
 			} finally {
 				if (this.started && deadline !== undefined) this.editDeadline = deadline;
 			}
@@ -198,21 +224,30 @@ export class SyncScheduler {
 		}
 		const rename = this.folderRename;
 		this.folderRename = undefined;
+		const trigger = request.kind === undefined && !request.manual ? request.trigger : undefined;
 		const canShortCircuitIdle =
-			request.kind === undefined && !request.manual && request.trigger === 'poll' && this.idleReady;
-		const result = this.started
-			? await this.syncVault(signal, tracking => run({ ...tracking, folderRename: rename, canShortCircuitIdle }))
-			: await run({});
-		if (resume && result?.status === 'ok' && !result.pendingMerge) {
-			signal.throwIfAborted();
-			await this.persistPause(null);
-			this.refresh();
+			request.kind === undefined && !request.manual && (trigger === 'poll' || trigger === 'online') && this.idleReady;
+		let syncResult: SyncResult | null = null;
+		try {
+			const result = this.started
+				? await this.syncVault(signal, tracking => run({ ...tracking, folderRename: rename, canShortCircuitIdle }))
+				: await run({});
+			syncResult = result;
+			if (resume && result?.status === 'ok' && !result.pendingMerge) {
+				signal.throwIfAborted();
+				await this.persistPause(null);
+				this.refresh();
+			}
+			return result;
+		} finally {
+			if (this.started && this.pollAdaptive) this.finishAdaptiveCycle(trigger, syncResult);
 		}
-		return result;
 	}
 
 	private async syncVault(signal: AbortSignal, execute: ExecuteSync) {
 		window.clearTimeout(this.editTimer);
+		this.clearFlush();
+		if (this.pollAdaptive) this.clearPollTimer();
 		let deadline = this.editDeadline;
 		this.editDeadline = undefined;
 		const dirtyPaths = this.overflow ? null : this.pending;
@@ -293,6 +328,8 @@ export class SyncScheduler {
 			this.editDeadline !== undefined && (this.pending.size || this.overflow))
 			this.schedule(this.editDeadline);
 		else this.clearDeadline();
+		if (this.pollAdaptive && this.pollMinutes > 0 && !this.plugin.settings.automaticPause && !this.pollTimer)
+			this.scheduleAdaptivePoll();
 	}
 
 	private track(path: string) {
@@ -300,9 +337,129 @@ export class SyncScheduler {
 		else this.overflow = true;
 	}
 
+	private clearFlush() {
+		window.clearTimeout(this.flushTimer);
+		this.flushTimer = undefined;
+	}
+
 	private clearDeadline() {
 		this.editDeadline = undefined;
 		window.clearTimeout(this.editTimer);
+		this.clearFlush();
+	}
+
+	private clearPollTimer() {
+		if (this.pollTimer === undefined) return;
+		if (this.pollAdaptive) window.clearTimeout(this.pollTimer);
+		else window.clearInterval(this.pollTimer);
+		this.pollTimer = undefined;
+	}
+
+	private maxPollMs() {
+		return Math.max(1, this.pollMinutes) * 60_000;
+	}
+
+	private activePollMs() {
+		return Math.min(ACTIVE_POLL_MS, this.maxPollMs());
+	}
+
+	private isHidden() {
+		return typeof document !== 'undefined' && document.visibilityState === 'hidden';
+	}
+
+	private static hadChanges(result: SyncResult | null) {
+		if (!result) return false;
+		return (
+			result.uploads > 0 ||
+			result.downloads > 0 ||
+			result.moves > 0 ||
+			result.deletes > 0 ||
+			result.folderCreates > 0 ||
+			result.folderRemovals > 0 ||
+			result.conflicts.length > 0 ||
+			(result.merged?.length ?? 0) > 0
+		);
+	}
+
+	private markActivity() {
+		if (!this.pollAdaptive || this.pollMinutes <= 0 || this.plugin.settings.automaticPause) return;
+		const active = this.activePollMs();
+		if (this.pollDelayMs <= active && this.pollTimer !== undefined) return;
+		this.pollDelayMs = active;
+		if (!this.isBusy && !this.isHidden()) this.scheduleAdaptivePoll();
+	}
+
+	private finishAdaptiveCycle(trigger: AutoTrigger | undefined, result: SyncResult | null) {
+		if (!this.pollAdaptive || this.pollMinutes <= 0) return;
+		if (trigger === 'poll') {
+			this.pollDelayMs = SyncScheduler.hadChanges(result)
+				? this.activePollMs()
+				: Math.min(this.pollDelayMs * 2, this.maxPollMs());
+		} else {
+			this.pollDelayMs = this.activePollMs();
+		}
+	}
+
+	private scheduleAdaptivePoll() {
+		if (!this.started || !this.pollAdaptive || this.pollMinutes <= 0 || this.plugin.settings.automaticPause || this.isHidden())
+			return;
+		this.clearPollTimer();
+		this.pollDelayMs = Math.min(Math.max(this.pollDelayMs, this.activePollMs()), this.maxPollMs());
+		this.pollTimer = window.setTimeout(() => {
+			this.pollTimer = undefined;
+			if (!this.started || !this.pollAdaptive || this.pollMinutes <= 0 || this.plugin.settings.automaticPause || this.isHidden())
+				return;
+			if (this.isBusy) return;
+			if (!this.plugin.auth.hasCredentials()) {
+				this.scheduleAdaptivePoll();
+				return;
+			}
+			this.run('poll');
+		}, this.pollDelayMs);
+	}
+
+	private onWake(trigger: 'focus' | 'online') {
+		if (!this.started || this.plugin.settings.automaticPause || this.isHidden()) return;
+		const adaptiveActive = this.pollAdaptive && this.pollMinutes > 0;
+		if (adaptiveActive) {
+			this.pollDelayMs = this.activePollMs();
+			if (!this.isBusy && this.pollTimer === undefined) this.scheduleAdaptivePoll();
+		}
+		const allowSync = adaptiveActive || (trigger === 'focus' && this.plugin.settings.syncOnFocus);
+		if (!allowSync) return;
+		const now = Date.now();
+		if (now - this.lastWake < WAKE_COOLDOWN_MS) return;
+		this.lastWake = now;
+		this.run(trigger);
+	}
+
+	private scheduleFlush() {
+		if (
+			!this.started ||
+			this.isBusy ||
+			this.plugin.settings.automaticPause ||
+			!this.plugin.settings.autoSync ||
+			!this.plugin.auth.hasCredentials() ||
+			this.editDeadline === undefined ||
+			(!this.pending.size && !this.overflow)
+		)
+			return;
+		this.clearFlush();
+		this.flushTimer = window.setTimeout(() => {
+			this.flushTimer = undefined;
+			if (
+				!this.started ||
+				this.isBusy ||
+				this.plugin.settings.automaticPause ||
+				!this.plugin.settings.autoSync ||
+				!this.plugin.auth.hasCredentials() ||
+				this.editDeadline === undefined ||
+				(!this.pending.size && !this.overflow)
+			)
+				return;
+			this.clearDeadline();
+			this.run('edit');
+		}, FLUSH_DEBOUNCE_MS);
 	}
 
 	stop() {
@@ -315,7 +472,9 @@ export class SyncScheduler {
 		this.idleReady = false;
 		this.selfWrites.clear();
 		window.clearTimeout(this.pauseTimer);
-		window.clearInterval(this.pollTimer);
+		this.clearPollTimer();
+		this.pollMinutes = 0;
+		this.pollAdaptive = false;
 	}
 
 	private schedule(deadline: number) {
@@ -323,13 +482,23 @@ export class SyncScheduler {
 		this.editTimer = window.setTimeout(() => {
 			// 编辑触发的预览已消耗本次倒计时，关闭后不能再次触发自己。
 			if (this.isBusy) return;
-			this.editDeadline = undefined;
+			this.clearDeadline();
 			this.run('edit');
 		}, Math.max(0, deadline - Date.now()));
 	}
 
-	private run(trigger?: 'poll' | 'edit' | 'focus' | 'startup') {
-		if (this.started && !this.plugin.settings.automaticPause && this.plugin.auth.hasCredentials() && !this.isBusy)
-			void this.plugin.triggerSync({ manual: false, trigger });
+	private run(trigger?: AutoTrigger) {
+		if (!this.started || this.plugin.settings.automaticPause || !this.plugin.auth.hasCredentials() || this.isBusy) return;
+		if (this.pollAdaptive) this.clearPollTimer();
+		const pending = this.plugin.triggerSync({ manual: false, trigger });
+		// 真实运行时 triggerSync 会同步进入 withOperation；若单测桩未进入 withOperation，在此兜底推进退避。
+		if (!this.isBusy && this.pollAdaptive) {
+			const reschedule = (res: SyncResult | null) => {
+				if (!this.started || this.isBusy || !this.pollAdaptive) return;
+				this.finishAdaptiveCycle(trigger, res);
+				this.scheduleAdaptivePoll();
+			};
+			void Promise.resolve(pending).then(res => reschedule(res ?? null), () => reschedule(null));
+		}
 	}
 }

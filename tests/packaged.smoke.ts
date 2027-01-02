@@ -3286,6 +3286,182 @@ it('handles optimistic PATCH fast path, benign async version drift, concurrent r
 	}
 });
 
+it('runs adaptive polling with O(1) idle backoff, hidden suspension, online/focus wake cooldown, and fixed-interval toggle (#44)', async () => {
+	const fx = await trackedNotes(20);
+	fx.stop();
+	delete (fx.settings as { adaptivePolling?: boolean }).adaptivePolling;
+	Object.assign(fx.settings, { pollIntervalMin: 5, syncOnStartup: false, syncOnFocus: false, autoSync: false });
+	const stop = await fx.load();
+
+	// Legacy data.json without adaptivePolling defaults to adaptive mode in EN and ZH overview
+	expect(await fx.overview()).toContain('adaptively every 25s–5 min');
+	fx.getLanguage.mockReturnValue('zh');
+	expect(await fx.overview()).toContain('自适应轮询（25 秒–5 分钟）');
+	fx.getLanguage.mockReturnValue('en');
+
+	// First adaptive poll at 25s warms auth/account cache and advances cursor initial -> next
+	fx.requests.length = 0;
+	await vi.advanceTimersByTimeAsync(24999);
+	expect(fx.requests).toEqual([]);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(fx.requests).toContain('/drive/v3/changes');
+
+	// Backoff cadence: 50s -> 100s -> 200s -> capped at 300s (all O(1) zero-scan, zero-write idle polls)
+	for (const waitMs of [50_000, 100_000, 200_000, 300_000]) {
+		fx.requests.length = 0;
+		fx.bodyReads.length = 0;
+		fx.stateIO.reset();
+		fx.vault.getAllLoadedFiles.mockClear();
+		await vi.advanceTimersByTimeAsync(waitMs - 1);
+		expect(fx.requests).toEqual([]);
+		await vi.advanceTimersByTimeAsync(1);
+		expect({
+			vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+			bodyReads: fx.bodyReads.length,
+			stateReads: fx.stateIO.reads,
+			stateWrites: fx.stateIO.writes,
+			requests: [...fx.requests],
+		}).toEqual({
+			vaultScans: 0,
+			bodyReads: 0,
+			stateReads: 0,
+			stateWrites: 0,
+			requests: ['/drive/v3/changes'],
+		});
+	}
+
+	// Non-empty remote sync resets backoff immediately back to 25s
+	const remoteNote = {
+		...note,
+		id: 'remote-adaptive',
+		name: 'remote-adaptive.md',
+		parents: ['folder'],
+		md5Checksum: createHash('md5').update('from-other-device').digest('hex'),
+		size: '17',
+	};
+	fx.tree.items.push(remoteNote);
+	fx.tree.media.set('remote-adaptive.md', 'from-other-device');
+	fx.tree.changes.push({ fileId: remoteNote.id, file: remoteNote });
+	await vi.advanceTimersByTimeAsync(300_000);
+	expect(await fx.adapter.read('remote-adaptive.md')).toBe('from-other-device');
+	fx.tree.changes.length = 0;
+	fx.requests.length = 0;
+	await vi.advanceTimersByTimeAsync(24999);
+	expect(fx.requests).toEqual([]);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(fx.requests).toEqual(['/drive/v3/changes']);
+
+	// Hide document: polling suspends cleanly with zero active timers
+	fx.document.visibilityState = 'hidden';
+	fx.listeners.get('visibilitychange')!();
+	expect(vi.getTimerCount()).toBe(0);
+	fx.requests.length = 0;
+	await vi.advanceTimersByTimeAsync(600_000);
+	expect(fx.requests).toEqual([]);
+
+	// Return visible: triggers immediate wake sync; rapid focus + online within cooldown do not storm
+	fx.document.visibilityState = 'visible';
+	fx.listeners.get('visibilitychange')!();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(fx.requests).toEqual(['/drive/v3/changes']);
+	fx.requests.length = 0;
+	fx.listeners.get('focus')!();
+	fx.listeners.get('online')!();
+	await vi.advanceTimersByTimeAsync(0);
+	expect(fx.requests).toEqual([]);
+
+	// After cooldown elapses, online triggers immediate O(1) lightweight sync and resets backoff to 25s
+	await vi.advanceTimersByTimeAsync(35_000);
+	fx.requests.length = 0;
+	fx.bodyReads.length = 0;
+	fx.stateIO.reset();
+	fx.vault.getAllLoadedFiles.mockClear();
+	fx.listeners.get('online')!();
+	await vi.advanceTimersByTimeAsync(0);
+	expect({
+		vaultScans: fx.vault.getAllLoadedFiles.mock.calls.length,
+		bodyReads: fx.bodyReads.length,
+		stateReads: fx.stateIO.reads,
+		stateWrites: fx.stateIO.writes,
+		requests: [...fx.requests],
+	}).toEqual({
+		vaultScans: 0,
+		bodyReads: 0,
+		stateReads: 0,
+		stateWrites: 0,
+		requests: ['/drive/v3/changes'],
+	});
+
+	// Switching Adaptive polling off restores fixed 5-minute interval and fixed overview label
+	await fx.setting('Automatic sync', 'Automatic triggers');
+	await fx.setting('Adaptive polling', 'Toggle');
+	await fx.setting('Automatic triggers', 'Back to overview');
+	expect(await fx.overview()).toContain('every 5 minutes');
+	fx.requests.length = 0;
+	await vi.advanceTimersByTimeAsync(299_999);
+	expect(fx.requests).toEqual([]);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(fx.requests).toEqual(['/drive/v3/changes']);
+	stop();
+});
+
+it('supports 3-second edit delay and flushes pending edits promptly on note switch or window blur without overlapping syncs (#44)', async () => {
+	const fx = upgrade(true);
+	fx.drive.allowUpload = true;
+	Object.assign(fx.settings, {
+		autoSync: true,
+		autoSyncDelaySec: 3,
+		pollIntervalMin: 0,
+		syncOnFocus: false,
+		syncOnStartup: false,
+	});
+	const stop = await fx.load();
+
+	// 3-second debounce fires at exactly 3000ms
+	await fx.adapter.write('note.md', 'three-sec');
+	fx.listeners.get('modify')!({ path: 'note.md' });
+	await vi.advanceTimersByTimeAsync(2999);
+	expect(fx.uploads).toEqual([]);
+	await vi.advanceTimersByTimeAsync(1);
+	expect(fx.uploads).toEqual(['three-sec']);
+
+	// No pending edits: note switch and blur do nothing
+	fx.requests.length = 0;
+	fx.listeners.get('active-leaf-change')!();
+	fx.listeners.get('blur')!();
+	await vi.advanceTimersByTimeAsync(1000);
+	expect(fx.requests).toEqual([]);
+
+	// With longer 15s delay, note switch + blur flush promptly and cancel the 15s timer (no duplicate sync)
+	fx.settings.autoSyncDelaySec = 15;
+	await fx.adapter.write('note.md', 'flushed-on-blur');
+	fx.listeners.get('modify')!({ path: 'note.md' });
+	await vi.advanceTimersByTimeAsync(400);
+	expect(fx.uploads).toEqual(['three-sec']);
+	fx.listeners.get('active-leaf-change')!();
+	fx.listeners.get('blur')!();
+	await vi.advanceTimersByTimeAsync(400);
+	expect(fx.uploads).toEqual(['three-sec', 'flushed-on-blur']);
+	const afterFlushRequests = fx.requests.length;
+	await vi.advanceTimersByTimeAsync(20_000);
+	expect(fx.uploads).toEqual(['three-sec', 'flushed-on-blur']);
+	expect(fx.requests).toHaveLength(afterFlushRequests);
+
+	// Automatic pause blocks edit flush, focus, and online wake
+	await fx.setting('Automatic sync', 'Pause automatic sync');
+	await fx.select('Pause for 15 minutes');
+	fx.requests.length = 0;
+	await fx.adapter.write('note.md', 'paused-edit');
+	fx.listeners.get('modify')!({ path: 'note.md' });
+	fx.listeners.get('active-leaf-change')!();
+	fx.listeners.get('blur')!();
+	fx.listeners.get('focus')!();
+	fx.listeners.get('online')!();
+	await vi.advanceTimersByTimeAsync(60_000);
+	expect(fx.requests).toEqual([]);
+	stop();
+});
+
 it('syncs a depth-3 note via incremental changes in 2 requests, isolated from unrelated duplicates, unreadable files, and pending remote changes', async () => {
 	const fx = host();
 	fx.settings.syncOnStartup = false;

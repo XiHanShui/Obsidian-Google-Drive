@@ -143,7 +143,7 @@ function host(files: Record<string, string> = {}) {
 	const settings = {
 		settingsVersion: 2, syncConfigDir: false, clientId: 'demo', clientSecret: 'sample', refreshToken: 'fixture',
 		remoteFolderName: 'Demo', oauthScope: 'drive.file', ignorePatterns: 'private.md',
-		autoSync: true, autoSyncDelaySec: 12, pollIntervalMin: 3, syncOnFocus: true, syncOnStartup: true,
+		autoSync: true, autoSyncDelaySec: 12, pollIntervalMin: 3, adaptivePolling: false, syncOnFocus: true, syncOnStartup: true,
 		enableBootstrapSnapshot: false,
 	};
 	function on(name: string, fn: () => void) {
@@ -704,6 +704,7 @@ function host(files: Record<string, string> = {}) {
 				});
 			}
 		};
+	const doc = { visibilityState: 'visible' as 'visible' | 'hidden' };
 	const module = { exports: {} as typeof import('../src/main') };
 	// 只给生产包注入宿主 API，不提供网络、文件系统和插件内部模块。
 	runInNewContext(readFileSync('main.js', 'utf8'), {
@@ -712,7 +713,7 @@ function host(files: Record<string, string> = {}) {
 			return obsidian;
 		},
 		window: { setInterval, clearInterval, setTimeout, clearTimeout },
-		Date, Error, document: { visibilityState: 'visible' }, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController,
+		Date, Error, document: doc, URL, URLSearchParams, TextEncoder, TextDecoder, AbortController,
 		CompressionStream: trackStream(CompressionStream),
 		DecompressionStream: trackStream(DecompressionStream),
 	});
@@ -730,10 +731,12 @@ function host(files: Record<string, string> = {}) {
 		await flush();
 		for (const id of ['preview-sync', 'check-sync-health', 'deep-verify-sync', 'sync-now', 'full-rescan-sync', 'open-sync-log'])
 			expect(commands.has(id), id).toBe(true);
-		for (const name of ['file-menu', 'focus', 'visibilitychange', 'create', 'modify', 'delete', 'rename'])
+		for (const name of ['file-menu', 'focus', 'online', 'visibilitychange', 'blur', 'active-leaf-change', 'create', 'modify', 'delete', 'rename'])
 			expect(listeners.has(name), name).toBe(true);
 		const pause = (settings as { automaticPause?: number | 'manual' }).automaticPause;
-		expect(vi.getTimerCount()).toBe(pause === 'manual' ? 0 : pause || settings.pollIntervalMin ? 1 : 0);
+		const adaptive = (settings as { adaptivePolling?: boolean }).adaptivePolling !== false;
+		const pollActive = settings.pollIntervalMin > 0 && !(adaptive && doc.visibilityState === 'hidden');
+		expect(vi.getTimerCount()).toBe(pause === 'manual' ? 0 : pause || pollActive ? 1 : 0);
 		return () => {
 			plugin.unload();
 			expect(active.size).toBe(0);
@@ -807,7 +810,7 @@ function host(files: Record<string, string> = {}) {
 		await select('Later');
 		await setting('Connection', 'Back to overview');
 	}
-	return { requireApiVersion: obsidian.requireApiVersion, getLanguage, saveData, buttons, platform: obsidian.Platform, overview, progress, active, driveIO, stateIO, bodyReads, vault: app.vault, load, select, panel, opened, setting, importCredentials, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
+	return { document: doc, requireApiVersion: obsidian.requireApiVersion, getLanguage, saveData, buttons, platform: obsidian.Platform, overview, progress, active, driveIO, stateIO, bodyReads, vault: app.vault, load, select, panel, opened, setting, importCredentials, commandNames, tree, fileManager: app.fileManager, dismiss: async () => { dismiss(); await flush(); }, adapter, drive, uploads, requests, cursors, settings, messages, listeners, expand, writes, remote, account, folders };
 }
 
 export { host, statePath, cursorPath, note };
