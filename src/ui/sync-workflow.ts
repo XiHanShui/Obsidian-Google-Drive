@@ -124,7 +124,7 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 			redraw();
 			const review = result.configConflicts?.[0];
 			plugin.setStatus(tr('Drive: ', '云端硬盘 · ') + result.errors.length + tr(' failed', ' 项失败') + (review ? tr(' · Review ', ' · 请检查 ') + preference(review) : ''), 'error');
-			if (manual) new Notice(message, 10000);
+			if (manual || result.revisionRescueFailures?.length) new Notice(message, 10000);
 			return result;
 		}
 		if (!onlyFile && result.status === 'ok') await plugin.store.saveFailure();

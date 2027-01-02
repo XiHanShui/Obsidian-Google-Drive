@@ -61,7 +61,8 @@ function sameRemoteNode(a: RemoteNode | undefined, b: RemoteNode | undefined): b
 		a.modifiedTime === b.modifiedTime &&
 		a.size === b.size &&
 		a.trashed === b.trashed &&
-		a.version === b.version
+		a.version === b.version &&
+		a.headRevisionId === b.headRevisionId
 	);
 }
 
@@ -160,7 +161,8 @@ export function encodeWalRecord(
 				n.type === 'folder'
 					? [path, n.id, parentRef, WAL_FLAG_CONVERGED_FOLDER, n.modifiedTime, b.localMtime]
 					: [path, n.id, parentRef, WAL_FLAG_CONVERGED_FILE, n.size, n.md5, n.modifiedTime, b.localMtime];
-			if (n.version !== undefined) tuple.push(n.version);
+			if (n.headRevisionId !== undefined) tuple.push(n.version ?? null, n.headRevisionId);
+			else if (n.version !== undefined) tuple.push(n.version);
 			u.push(tuple);
 			changedBases.delete(path);
 			changedNodes.delete(n.id);
@@ -190,7 +192,8 @@ function isValidRemoteNode(node: unknown): node is RemoteNode {
 		typeof n.size === 'number' &&
 		Number.isFinite(n.size) &&
 		typeof n.trashed === 'boolean' &&
-		(n.version === undefined || typeof n.version === 'string')
+		(n.version === undefined || typeof n.version === 'string') &&
+		(n.headRevisionId === undefined || typeof n.headRevisionId === 'string')
 	);
 }
 
@@ -269,20 +272,30 @@ function decodeConvergedUpsert(
 	}
 
 	if (flag === WAL_FLAG_CONVERGED_FILE) {
-		if (tuple.length !== 8 && tuple.length !== 9) return null;
+		if (tuple.length < 8 || tuple.length > 10) return null;
 		const size = tuple[4];
 		const md5 = tuple[5];
 		const modifiedTime = tuple[6];
 		const localMtime = tuple[7];
-		const version = tuple.length === 9 ? tuple[8] : undefined;
+		let version: string | undefined;
+		let headRevisionId: string | undefined;
+		if (tuple.length === 9) {
+			if (typeof tuple[8] !== 'string') return null;
+			version = tuple[8];
+		} else if (tuple.length === 10) {
+			const rawVer = tuple[8];
+			const rawHead = tuple[9];
+			if ((rawVer !== null && typeof rawVer !== 'string') || typeof rawHead !== 'string') return null;
+			if (rawVer !== null) version = rawVer;
+			headRevisionId = rawHead;
+		}
 		if (
 			typeof size !== 'number' ||
 			!Number.isFinite(size) ||
 			typeof md5 !== 'string' ||
 			typeof modifiedTime !== 'string' ||
 			typeof localMtime !== 'number' ||
-			!Number.isFinite(localMtime) ||
-			(version !== undefined && typeof version !== 'string')
+			!Number.isFinite(localMtime)
 		)
 			return null;
 		const node: RemoteNode = {
@@ -296,6 +309,7 @@ function decodeConvergedUpsert(
 			trashed: false,
 		};
 		if (version !== undefined) node.version = version;
+		if (headRevisionId !== undefined) node.headRevisionId = headRevisionId;
 		const base: BaseEntry = {
 			id,
 			parentId,

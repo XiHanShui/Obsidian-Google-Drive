@@ -2312,10 +2312,10 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 		requests: ['/drive/v3/changes'],
 	});
 
-	// 2. Single edited note (337 notes): 4 Drive calls (0 /about after #36) + 0 state reads + tiny WAL append (< 300 B)
+	// 2. Single edited note (337 notes): 2 Drive calls (optimistic PATCH, 0 /about, 0 requireRoot, 0 pre-PATCH GET) + 0 state reads + tiny WAL append (< 300 B)
 	expect(singleEdit).toMatchObject({
-		driveRequests: 4,
-		driveReceived: 473,
+		driveRequests: 2,
+		driveReceived: 213,
 		stateReads: 0,
 		stateReadBytes: 0,
 		stateWrites: 1,
@@ -2323,8 +2323,6 @@ it('records baseline performance budgets for idle poll, 1-file edit, folder rena
 		vaultScans: 1,
 		requests: [
 			'/drive/v3/changes',
-			'/drive/v3/files/folder',
-			'/drive/v3/files/id0',
 			'/upload/drive/v3/files/id0',
 		],
 	});
@@ -2807,4 +2805,190 @@ it('confirms unchanged preview and single-edit preview on 337 notes without re-r
 	expect(fx.stateIO.reads).toBe(0);
 	expect(fx.writes.get('0.md')).toBe('preview-edited');
 	fx.stop();
+});
+
+it('handles optimistic PATCH fast path, benign async version drift, concurrent revision rescue, and unrecoverable failures (#42)', async () => {
+	// 1. Optimistic PATCH fast path (1-file edit = 2 Drive requests, 3-file batch edit = 4 Drive requests)
+	const fast = host();
+	fast.settings.syncOnStartup = false;
+	fast.drive.allowUpload = true;
+	for (let i = 0; i < 3; i++) {
+		await fast.adapter.write(`${i}.md`, 'abc');
+		fast.tree.items.push({ ...note, id: `f${i}`, name: `${i}.md`, version: '1', headRevisionId: `rev-f${i}-1` });
+	}
+	fast.drive.onPatch = (id, base, _content, uploaded) => ({
+		...uploaded,
+		version: String(Number(base.version ?? '1') + 1),
+		headRevisionId: `rev-${id}-2`,
+	});
+	const stopFast = await fast.load();
+	await fast.select('sync-now');
+	await fast.select('Merge both sides');
+	await fast.select('Confirm merge');
+
+	// Single existing-note edit: <= 2 Drive requests (/changes + PATCH)
+	fast.requests.length = 0;
+	fast.driveIO.length = 0;
+	await fast.adapter.write('0.md', 'one-edit');
+	fast.listeners.get('modify')!({ path: '0.md' });
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fast.writes.get('0.md')).toBe('one-edit');
+	expect(fast.driveIO.length).toBe(2);
+	expect(fast.requests).toEqual(['/drive/v3/changes', '/upload/drive/v3/files/f0']);
+
+	// 3-file batch edit: 4 Drive requests (/changes + 3x PATCH), 0 pre-PATCH GETs, 0 requireRoot
+	fast.requests.length = 0;
+	fast.driveIO.length = 0;
+	for (let i = 0; i < 3; i++) {
+		await fast.adapter.write(`${i}.md`, `batch-${i}`);
+		fast.listeners.get('modify')!({ path: `${i}.md` });
+	}
+	await vi.advanceTimersByTimeAsync(12000);
+	expect(fast.driveIO.length).toBe(4);
+	expect(fast.requests[0]).toBe('/drive/v3/changes');
+	expect(fast.requests.slice(1).sort()).toEqual([
+		'/upload/drive/v3/files/f0',
+		'/upload/drive/v3/files/f1',
+		'/upload/drive/v3/files/f2',
+	]);
+	stopFast();
+
+	// 2. Quirk A + Quirk B: async Drive version jump (+2) with NO concurrent edit and backdated local mtime -> 0 false conflicts
+	const drift = host();
+	drift.settings.syncOnStartup = false;
+	drift.drive.allowUpload = true;
+	await drift.adapter.write('note.md', 'abc');
+	drift.tree.items.push({ ...note, id: 'n1', name: 'note.md', version: '1', headRevisionId: 'rev-1' });
+	const driftLocalHash = createHash('md5').update('local-v2').digest('hex');
+	drift.drive.onPatch = (_id, _base, _content, uploaded) => ({
+		...uploaded,
+		version: '3',
+		headRevisionId: 'rev-2',
+		modifiedTime: '2025-12-31T23:55:00Z',
+	});
+	drift.drive.revisions.set('n1', {
+		pages: [
+			{
+				revisions: [
+					{ id: 'rev-2', modifiedTime: '2025-12-31T23:55:00Z', md5Checksum: driftLocalHash, size: '8' },
+					{ id: 'rev-1', modifiedTime: note.modifiedTime, md5Checksum: note.md5Checksum, size: '3' },
+				],
+			},
+		],
+		media: new Map(),
+	});
+	const stopDrift = await drift.load();
+	await drift.select('sync-now');
+	await drift.select('Merge both sides');
+	await drift.select('Confirm merge');
+	drift.requests.length = 0;
+	await drift.adapter.write('note.md', 'local-v2');
+	await drift.select('sync-now');
+	expect(drift.requests).toEqual([
+		'/drive/v3/changes',
+		'/upload/drive/v3/files/n1',
+		'/drive/v3/files/n1/revisions',
+	]);
+	expect(drift.vault.getAllLoadedFiles().filter(f => 'stat' in f && !f.path.startsWith('.obsidian/')).map(f => f.path)).toEqual(['note.md']);
+	expect(drift.messages.at(-1)).toBe('Sync complete · 1 file uploaded');
+	stopDrift();
+
+	// 3. Real concurrent edit on version jump (+2) with Quirk B backdated order -> rescues exact concurrent revision locally & on Drive
+	const race = host();
+	race.settings.syncOnStartup = false;
+	race.drive.allowUpload = true;
+	await race.adapter.write('note.md', 'abc');
+	race.tree.items.push({ ...note, id: 'n1', name: 'note.md', version: '1', headRevisionId: 'rev-1' });
+	const raceLocalHash = createHash('md5').update('local-race').digest('hex');
+	const concurrentBody = 'concurrent-device-b';
+	const concurrentHash = createHash('md5').update(concurrentBody).digest('hex');
+	race.drive.onPatch = (_id, _base, _content, uploaded) => ({
+		...uploaded,
+		version: '3',
+		headRevisionId: 'rev-3',
+		modifiedTime: '2025-12-31T23:55:00Z',
+	});
+	race.drive.revisions.set('n1', {
+		pages: [
+			{
+				revisions: [
+					{ id: 'rev-3', modifiedTime: '2025-12-31T23:55:00Z', md5Checksum: raceLocalHash, size: '10' },
+					{ id: 'rev-1', modifiedTime: note.modifiedTime, md5Checksum: note.md5Checksum, size: '3' },
+					{ id: 'rev-2', modifiedTime: '2026-01-01T00:05:00Z', md5Checksum: concurrentHash, size: String(concurrentBody.length) },
+				],
+			},
+		],
+		media: new Map([['rev-2', concurrentBody]]),
+	});
+	const stopRace = await race.load();
+	await race.select('sync-now');
+	await race.select('Merge both sides');
+	await race.select('Confirm merge');
+	await race.adapter.write('note.md', 'local-race');
+	await race.select('sync-now');
+	const vaultFiles = race.vault.getAllLoadedFiles().filter(f => 'stat' in f && !f.path.startsWith('.obsidian/')).map(f => f.path);
+	const conflictCopy = vaultFiles.find(f => f !== 'note.md');
+	expect(conflictCopy).toMatch(/^note \(conflict .+\)\.md$/);
+	expect(await race.adapter.read('note.md')).toBe('local-race');
+	expect(await race.adapter.read(conflictCopy!)).toBe(concurrentBody);
+	expect(race.writes.get(conflictCopy!)).toBe(concurrentBody);
+	expect(race.messages.at(-1)).toContain('Saved 1 conflict copy');
+	stopRace();
+
+	// 4. Unrecoverable version-jump failure during automatic sync (EN + ZH) -> halts cursor, shows warning Notice, logs & saves failure summary
+	for (const lang of ['en', 'zh'] as const) {
+		const fail = host();
+		fail.getLanguage.mockReturnValue(lang);
+		fail.settings.syncOnStartup = false;
+		fail.drive.allowUpload = true;
+		await fail.adapter.write('note.md', 'abc');
+		fail.tree.items.push({ ...note, id: 'n1', name: 'note.md', version: '1', headRevisionId: 'rev-1' });
+		const failLocalHash = createHash('md5').update('local-fail').digest('hex');
+		fail.drive.onPatch = (_id, _base, _content, uploaded) => ({
+			...uploaded,
+			version: '3',
+			headRevisionId: 'rev-3',
+		});
+		fail.drive.revisions.set('n1', {
+			pages: [
+				{
+					revisions: [
+						{ id: 'rev-1', modifiedTime: note.modifiedTime, md5Checksum: note.md5Checksum, size: '3' },
+						{ id: 'rev-2', modifiedTime: '2026-01-01T00:05:00Z', md5Checksum: concurrentHash, size: String(concurrentBody.length) },
+						{ id: 'rev-3', modifiedTime: '2026-01-01T00:06:00Z', md5Checksum: failLocalHash, size: '10' },
+					],
+				},
+			],
+			media: new Map(),
+			failDownload: new Set(['rev-2']),
+		});
+		const stopFail = await fail.load();
+		await fail.select('sync-now');
+		await fail.select(lang === 'zh' ? '双向合并' : 'Merge both sides');
+		await fail.select(lang === 'zh' ? '确认合并' : 'Confirm merge');
+
+		fail.cursors.length = 0;
+		fail.messages.length = 0;
+		await fail.adapter.write('note.md', 'local-fail');
+		fail.listeners.get('modify')!({ path: 'note.md' });
+		await vi.advanceTimersByTimeAsync(12000);
+
+		// Cursor MUST NOT advance past 'initial'
+		expect(fail.cursors).toEqual(['initial']);
+		// Visible warning Notice emitted even on automatic sync
+		expect(fail.messages.join(' ')).toMatch(
+			lang === 'zh' ? /无法抢救 note\.md 的云端并发编辑.*版本历史/ : /Concurrent Drive edit could not be rescued for note\.md.*version history/,
+		);
+		// Sync log modal records the revisionRescue error with path
+		fail.messages.length = 0;
+		await fail.select('open-sync-log');
+		expect(fail.messages.join(' ')).toMatch(
+			lang === 'zh' ? /失败 · 抢救云端并发版本 · note\.md/ : /Failed · Rescue concurrent Drive revision · note\.md/,
+		);
+		await fail.select(lang === 'zh' ? '关闭' : 'Close');
+		// Next poll re-reads from the unadvanced 'initial' cursor
+		await vi.advanceTimersByTimeAsync(180000);
+		expect(fail.cursors).toEqual(['initial', 'initial']);
+		stopFail();
+	}
 });

@@ -11,6 +11,7 @@ const labels: Partial<Record<NonNullable<SyncLogEntry['action']>, [string, strin
 	remoteCreateFolder: ['Create folder on Drive', '云端新建文件夹'], localTrash: ['Trash locally', '本地回收'],
 	remoteTrash: ['Trash on Drive', '云端回收'], localRemoveEmptyDir: ['Remove empty folder', '移除空目录'],
 	restore: ['Save recovery copy', '保存恢复副本'],
+	revisionRescue: ['Rescue concurrent Drive revision', '抢救云端并发版本'],
 };
 
 const warnings = new Map([

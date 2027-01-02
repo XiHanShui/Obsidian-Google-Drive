@@ -646,19 +646,13 @@ it('does not relocate a hidden local child when receiving a folder rename', asyn
 	expect(env.files.has('box/private.md')).toBe(true);
 });
 
-it('detects a same-size edit even with a preserved timestamp and waits for both checks before uploading', async () => {
+it('detects a same-size edit even with a preserved timestamp and uploads optimistically without pre-write GETs', async () => {
 	const { drive, run } = fixture({ 'a.md': 'new' });
-	let resolve!: (ok: boolean) => void;
-	const pending = new Promise<boolean>((done) => {
-		resolve = done;
-	});
-	drive.verifyFolderExists.mockImplementation(() => pending);
-	const result = run({}, { dirtyPaths: new Set(['a.md']) });
-	await vi.waitFor(() => expect(drive.requireUnchanged).toHaveBeenCalled());
-	expect(drive.verifyFolderExists).toHaveBeenCalled();
-	expect(drive.updateFile).not.toHaveBeenCalled();
-	resolve(true);
-	expect((await result).uploads).toBe(1);
+	const result = await run({}, { dirtyPaths: new Set(['a.md']) });
+	expect(result.uploads).toBe(1);
+	expect(drive.updateFile).toHaveBeenCalledTimes(1);
+	expect(drive.requireUnchanged).not.toHaveBeenCalled();
+	expect(drive.verifyFolderExists).not.toHaveBeenCalled();
 });
 
 it('loads legacy snapshots and preserves diverged metadata when writing compact checkpoints', async () => {
@@ -723,11 +717,13 @@ it('does not mistake two unpaired empty folders for a proven rename', async () =
 	expect(drive.trashFile).not.toHaveBeenCalled();
 });
 
-it('fails closed if a single update cannot verify the root', async () => {
+it('fails closed if the bound root disappears in changes before a single update', async () => {
 	const { run, drive, store } = fixture({ 'a.md': 'new' });
-	drive.verifyFolderExists.mockResolvedValue(false);
-	const result = await run({}, { dirtyPaths: new Set(['a.md']) });
-	expect(result.status).toBe('partial');
+	drive.listChanges.mockResolvedValue({
+		newStartPageToken: 'next',
+		changes: [{ fileId: 'root', removed: true }],
+	});
+	await expect(run({}, { dirtyPaths: new Set(['a.md']) })).rejects.toThrow(/folder unavailable/);
 	expect(drive.updateFile).not.toHaveBeenCalled();
 	expect((await store.load()).changesPageToken).toBe('token');
 });

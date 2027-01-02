@@ -401,3 +401,70 @@ describe('Account identity caching & Drive ID pool (#36)', () => {
 		expect(genUrls()).toHaveLength(3);
 	});
 });
+
+describe('headRevisionId & listRevisions pagination (#42)', () => {
+	beforeEach(() => {
+		mocks.requestUrl.mockReset();
+	});
+
+	it('requests headRevisionId in FILE_FIELDS and preserves it on RemoteNode for updateFile and listChanges', async () => {
+		const client = new GoogleDriveClient({
+			getAccessToken: async () => 'token',
+		} as unknown as GoogleAuthManager);
+
+		mocks.requestUrl
+			.mockResolvedValueOnce(
+				makeResponse(200, {
+					newStartPageToken: 'tok-2',
+					changes: [
+						{
+							fileId: 'f1',
+							file: {
+								id: 'f1',
+								name: 'note.md',
+								parents: ['root'],
+								mimeType: 'text/markdown',
+								md5Checksum: 'aaa',
+								modifiedTime: '2026-01-01T00:00:00Z',
+								size: '3',
+								version: '1',
+								headRevisionId: 'rev-1',
+							},
+						},
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeResponse(200, {
+					id: 'f1',
+					name: 'note.md',
+					parents: ['root'],
+					mimeType: 'text/markdown',
+					md5Checksum: 'bbb',
+					modifiedTime: '2026-01-01T00:01:00Z',
+					size: '3',
+					version: '2',
+					headRevisionId: 'rev-2',
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeResponse(200, {
+					revisions: [{ id: 'rev-1', modifiedTime: '2026-01-01T00:00:00Z', md5Checksum: 'aaa' }],
+					nextPageToken: 'p2',
+				}),
+			);
+
+		const changes = await client.listChanges('tok-1');
+		expect((mocks.requestUrl.mock.calls[0]?.[0] as { url: string }).url).toContain('headRevisionId');
+		expect(changes.changes[0]?.file?.headRevisionId).toBe('rev-1');
+
+		const updated = await client.updateFile('f1', new TextEncoder().encode('bbb').buffer, 'text/markdown');
+		expect((mocks.requestUrl.mock.calls[1]?.[0] as { url: string }).url).toContain('headRevisionId');
+		expect(updated.version).toBe('2');
+		expect(updated.headRevisionId).toBe('rev-2');
+
+		const revPage = await client.listRevisions('f1', undefined, 1000);
+		expect((mocks.requestUrl.mock.calls[2]?.[0] as { url: string }).url).toContain('pageSize=1000');
+		expect(revPage.nextPageToken).toBe('p2');
+	});
+});
