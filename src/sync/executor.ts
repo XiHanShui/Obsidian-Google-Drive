@@ -16,6 +16,13 @@ import { rememberFile, transfers } from './transfers';
 import { saveRecoveryCopy } from './recovery';
 import { restoreInterruptedMoves, syncConflict } from './conflict-copies';
 import { RevisionRescueError } from './revisions-rescue';
+import {
+	extractBootstrapEntry,
+	publishBootstrapSnapshot,
+	shouldPublishBootstrapSnapshot,
+	tryDownloadBootstrapSnapshot,
+	type BootstrapManifestEntry,
+} from './bootstrap-snapshot';
 
 export async function runSync(options: SyncExecutorOptions): Promise<SyncResult> {
 	const started = Date.now();
@@ -69,6 +76,26 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			await store.saveCursor(state, check);
 		}
 		if (!signal?.aborted) await options.onCommitted?.(state.base);
+		if (
+			options.settings.enableBootstrapSnapshot &&
+			!state.pendingMerge &&
+			!signal?.aborted &&
+			shouldPublishBootstrapSnapshot(state, Date.now())
+		) {
+			try {
+				await publishBootstrapSnapshot({
+					app,
+					pluginId: options.pluginId,
+					drive,
+					store,
+					settings: options.settings,
+					state,
+					check,
+				});
+			} catch {
+				if (!signal?.aborted) store.log('warn', 'Could not update bootstrap snapshot.');
+			}
+		}
 		return finish('ok');
 	}
 
@@ -152,6 +179,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	}
 	const transferAimd = createTransferAimd(Boolean(Platform.isDesktopApp));
 	drive.setRateLimitHandler?.(() => transferAimd.onRateLimit());
+	let seededBootstrapFromArchive = false;
 	try {
 	await folders.createByLevel(byKind('remoteCreateFolder'), attempt, options.pauseRequested);
 	for (const act of byKind('localMove')) {
@@ -326,8 +354,60 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			}),
 		);
 	}
+	const downloadActions = byKind('download');
+	let remainingDownloads = downloadActions;
+	if (
+		options.settings.enableBootstrapSnapshot &&
+		(prepared.initial || Boolean(state.pendingMerge)) &&
+		downloadActions.some((a) => !a.local && !a.isConfig && !a.configResolution && Boolean(a.remote.md5))
+	) {
+		const bundle = await tryDownloadBootstrapSnapshot({ drive, store, state, check, signal });
+		if (bundle) {
+			const fromSnapshot: { act: (typeof downloadActions)[number]; entry: BootstrapManifestEntry }[] = [];
+			const rest: (typeof downloadActions)[number][] = [];
+			for (const act of downloadActions) {
+				const entry =
+					!act.local && !act.isConfig && !act.configResolution && act.remote.md5 && !snapshot.files[act.path]
+						? bundle.decoded.entriesByPath.get(act.path) ?? bundle.decoded.entriesById.get(act.remote.id)
+						: undefined;
+				if (entry && entry.id === act.remote.id && entry.md5 === act.remote.md5 && entry.size === act.remote.size) {
+					fromSnapshot.push({ act, entry });
+				} else {
+					rest.push(act);
+				}
+			}
+			for (const { act, entry } of fromSnapshot) {
+				if (options.pauseRequested?.()) break;
+				let content: ArrayBuffer;
+				try {
+					content = extractBootstrapEntry(bundle.decoded, entry);
+				} catch {
+					// 单条校验异常时透明回退到普通单文件下载，绝不阻断初始化。
+					rest.push(act);
+					continue;
+				}
+				await attempt(act, async () => {
+					const mtime = Date.parse(act.remote.modifiedTime) || Date.now();
+					const stat = await local.writeLocalBinary(act.path, content, mtime, false);
+					rememberFile(state, act.path, act.remote, { ...stat, md5: entry.md5 });
+					markdown?.remember(act.path, entry.md5, content);
+					result.downloads++;
+				});
+			}
+			remainingDownloads = rest;
+			if (!state.bootstrapSnapshot) {
+				state.bootstrapSnapshot = {
+					fileId: bundle.node.id,
+					createdAt: bundle.decoded.manifest.createdAt,
+					changesCount: remainingDownloads.length,
+					changesPageToken: bundle.decoded.manifest.changesPageToken,
+				};
+				seededBootstrapFromArchive = true;
+			}
+		}
+	}
 	await mapBySize(
-		byKind('download'),
+		remainingDownloads,
 		(a) => a.remote.size,
 		transferAimd,
 		(act) =>
@@ -434,9 +514,19 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		state.configConflicts = remaining.length ? remaining : undefined;
 	}
 	const { changesPageToken, lastSyncAt } = state;
+	const cleanFullSync = !paused && !result.errors.length && !pending.size && !unresolved.length && !options.onlyFile;
 	if (!paused && !result.errors.length && !pending.size && !options.onlyFile) {
 		state.changesPageToken = checkpoint.token;
 		state.lastSyncAt = Date.now();
+	}
+	if (cleanFullSync && !state.pendingMerge && options.settings.enableBootstrapSnapshot && state.bootstrapSnapshot && !seededBootstrapFromArchive) {
+		const changedFilesCount = result.uploads + result.downloads + result.moves + result.deletes;
+		if (changedFilesCount > 0) {
+			state.bootstrapSnapshot = {
+				...state.bootstrapSnapshot,
+				changesCount: state.bootstrapSnapshot.changesCount + changedFilesCount,
+			};
+		}
 	}
 	const compact = Boolean(options.forceFullScan || prepared.initial || state.pendingMerge);
 	try {
@@ -449,5 +539,26 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	}
 	if (paused && !result.errors.length) return finish('paused');
 	if (!result.errors.length && !options.onlyFile && !signal?.aborted) await options.onCommitted?.(state.base);
+	if (
+		cleanFullSync &&
+		!state.pendingMerge &&
+		!signal?.aborted &&
+		options.settings.enableBootstrapSnapshot &&
+		shouldPublishBootstrapSnapshot(state, Date.now())
+	) {
+		try {
+			await publishBootstrapSnapshot({
+				app,
+				pluginId: options.pluginId,
+				drive,
+				store,
+				settings: options.settings,
+				state,
+				check,
+			});
+		} catch {
+			if (!signal?.aborted) store.log('warn', 'Could not update bootstrap snapshot.');
+		}
+	}
 	return finish(result.errors.length || unresolved.length ? 'partial' : 'ok');
 }

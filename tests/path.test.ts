@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
 	ancestorDirsOf,
+	BOOTSTRAP_SNAPSHOT_NAME,
 	buildConflictPath,
 	createPathFilter,
 	normalizeVaultPath,
@@ -65,5 +66,11 @@ describe('path utilities', () => {
 		expect(
 			filterOn('.obsidian/plugins/gdrive-vault-sync-xhs', 'folder'),
 		).toBe(false);
+
+		// 隐藏冷启动快照文件绝不纳入本地库同步
+		expect(BOOTSTRAP_SNAPSHOT_NAME).toBe('.gdrive-sync-bootstrap.v1.gz');
+		expect(filterOff(BOOTSTRAP_SNAPSHOT_NAME, 'file')).toBe(false);
+		expect(filterOn(BOOTSTRAP_SNAPSHOT_NAME, 'file')).toBe(false);
+		expect(filterOn(`sub/${BOOTSTRAP_SNAPSHOT_NAME}`, 'file')).toBe(false);
 	});
 });

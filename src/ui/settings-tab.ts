@@ -209,7 +209,15 @@ export class GDriveSettingTab extends PluginSettingTab {
 		}
 		const toggle = (
 			name: string,
-			key: 'autoSync' | 'syncOnFocus' | 'syncOnStartup' | 'syncConfigDir' | 'syncNotes' | 'syncAttachments' | 'autoMergeMarkdown',
+			key:
+				| 'autoSync'
+				| 'syncOnFocus'
+				| 'syncOnStartup'
+				| 'syncConfigDir'
+				| 'syncNotes'
+				| 'syncAttachments'
+				| 'autoMergeMarkdown'
+				| 'enableBootstrapSnapshot',
 			desc: string,
 		) => {
 			row(
@@ -219,7 +227,7 @@ export class GDriveSettingTab extends PluginSettingTab {
 					void s.addToggle((t) =>
 						t.setValue(settings[key]).onChange(async (value) => {
 							await plugin.saveSettings(() => ({ [key]: value }));
-							if (key === 'syncConfigDir' || key === 'autoSync') this.redraw();
+							if (key === 'syncConfigDir' || key === 'autoSync' || key === 'enableBootstrapSnapshot') this.redraw();
 						}),
 					),
 			);
@@ -328,6 +336,28 @@ export class GDriveSettingTab extends PluginSettingTab {
 			'massDeleteThreshold',
 			0,
 			10000,
+		);
+		row(
+			text('Bootstrap snapshot', '冷启动快照'),
+			text(
+				'Optional. After clean syncs, maintain one hidden gzipped archive (.gdrive-sync-bootstrap.v1.gz) in the Drive root to speed up new-device setup. Plain Drive files stay unchanged.',
+				'可选。干净同步后在云端根目录维护一个隐藏的压缩快照（.gdrive-sync-bootstrap.v1.gz），用于加速新设备初始化。云端普通文件保持不变。',
+			),
+			(s) => {
+				if (settings.enableBootstrapSnapshot) {
+					s.addButton((b) =>
+						b.setButtonText(text('Update bootstrap snapshot', '更新冷启动快照')).onClick(() => {
+							void plugin.triggerSync({ manual: true, kind: 'bootstrap-snapshot' });
+						}),
+					);
+				}
+				s.addToggle((t) =>
+					t.setValue(settings.enableBootstrapSnapshot).onChange(async (value) => {
+						await plugin.saveSettings(() => ({ enableBootstrapSnapshot: value }));
+						this.redraw();
+					}),
+				);
+			},
 		);
 		row(
 			text('Index and rescan', '全量扫描'),

@@ -33,6 +33,8 @@ export interface PluginSettings {
 	massDeleteThreshold: number;
 	/** 设备标签（用于冲突文件名标识） */
 	deviceName: string;
+	/** 启用冷启动压缩快照加速新设备初始化（默认关闭） */
+	enableBootstrapSnapshot: boolean;
 }
 
 export const DEFAULT_SETTINGS: PluginSettings = {
@@ -55,6 +57,7 @@ export const DEFAULT_SETTINGS: PluginSettings = {
 	ignorePatterns: '',
 	massDeleteThreshold: 20,
 	deviceName: '',
+	enableBootstrapSnapshot: false,
 };
 
 export interface AccessTokenState {
@@ -99,6 +102,13 @@ export interface SyncTarget {
 	folderName: string;
 }
 
+export interface BootstrapSnapshotMeta {
+	fileId: string;
+	createdAt: number;
+	changesCount: number;
+	changesPageToken: string;
+}
+
 export interface SyncState {
 	configConflicts?: string[];
 	selection?: Pick<PluginSettings, 'syncNotes' | 'syncAttachments' | 'syncConfigDir' | 'configGroups' | 'ignorePatterns' | 'pausedPaths'>;
@@ -106,6 +116,7 @@ export interface SyncState {
 	pendingMerge?: boolean;
 	receiptPaths?: string[];
 	recoveryCopies?: Record<string, { path: string; md5: string; modifiedTime: string; copyId?: string }>;
+	bootstrapSnapshot?: BootstrapSnapshotMeta;
 	revision?: string;
 	version: 1;
 	rootFolderId: string;

@@ -8,7 +8,7 @@ import {
 	type DriveChangeItem,
 } from '../drive/tree';
 import type { PluginSettings, SyncState, SyncTarget, RemoteNode } from '../types';
-import { ancestorDirsOf, baseNameOf } from '../utils/path';
+import { ancestorDirsOf, baseNameOf, BOOTSTRAP_SNAPSHOT_NAME } from '../utils/path';
 import type { SyncContext } from './prepare';
 
 // 仅限可直接向用户展示的检查提示，不携带原始响应或异常。
@@ -88,11 +88,22 @@ async function verifyMissing(
 	return trashed;
 }
 
+function isRootBootstrapSnapshot(name: string | undefined, parentId: string | undefined, root: string): boolean {
+	return name === BOOTSTRAP_SNAPSHOT_NAME && parentId === root;
+}
+
 function affectsVault(change: DriveChangeItem, root: string, nodes: SyncState['remoteNodes']) {
 	const node = nodes[change.fileId];
 	if (!node) {
 		const parent = change.file?.parents?.[0];
+		if (isRootBootstrapSnapshot(change.file?.name, parent, root)) return false;
 		return Boolean(parent && (parent === root || nodes[parent]));
+	}
+	if (
+		isRootBootstrapSnapshot(node.name, node.parentId, root) &&
+		(!change.file || isRootBootstrapSnapshot(change.file.name, change.file.parents?.[0], root))
+	) {
+		return false;
 	}
 	if (change.removed || !change.file) return true;
 	const actual = toRemoteNode(change.file);

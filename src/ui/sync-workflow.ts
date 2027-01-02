@@ -4,8 +4,10 @@ import type GDriveVaultSyncPlugin from '../main';
 import { AuthError } from '../drive/auth';
 import { GoogleDriveClient } from '../drive/client';
 import { approvedTool, type Tool } from '../sync/approval';
+import { isBootstrapCompressionSupported, publishBootstrapSnapshot } from '../sync/bootstrap-snapshot';
 import { preference } from '../sync/config-conflicts';
 import { runSync } from '../sync/executor';
+import { matchesTarget, requireRoot, ROOT_ERROR, syncTarget } from '../sync/remote';
 import type { EditTracking, SyncScheduler } from '../sync/scheduler';
 import type { SyncProgress, SyncResult } from '../types';
 import { showTool } from './file-tools';
@@ -18,6 +20,7 @@ export type SyncRequest =
 	| { manual: true; kind?: undefined; preview?: boolean; forceFullScan?: boolean }
 	| { manual: true; kind: 'resume' }
 	| { manual: true; kind: 'resume-path' | 'file'; path: string }
+	| { manual: true; kind: 'bootstrap-snapshot' }
 	| { manual: true; kind: 'tool'; tool: Tool };
 
 interface WorkflowContext {
@@ -31,16 +34,33 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 	const { plugin, scheduler, signal, redraw } = workflow;
 	const { manual, kind } = request;
 	const tool = kind === 'tool' ? request.tool : undefined;
+	const bootstrapSnapshot = kind === 'bootstrap-snapshot';
 	const onlyFile = kind === 'file' ? request.path : undefined;
 	const resumeAutomatic = kind === 'resume';
 	const resumePath = kind === 'resume-path' ? request.path : undefined;
 	const paused = !!plugin.settings.automaticPause;
 	const preview = request.kind === undefined && request.manual && request.preview;
 	const inspecting = tool || paused || resumePath || preview;
-	const fileTool = !!onlyFile || (tool && tool.kind !== 'health');
-	plugin.setStatus(inspecting ? tr('GDrive: Checking…', '云端硬盘 · 正在检查…') : tr('GDrive: Syncing...', '云端硬盘 · 正在同步…'), 'syncing');
+	const fileTool = !!onlyFile || (tool && tool.kind !== 'health') || bootstrapSnapshot;
+	plugin.setStatus(
+		bootstrapSnapshot
+			? tr('Drive: Updating snapshot…', '云端硬盘 · 正在更新快照…')
+			: inspecting
+				? tr('GDrive: Checking…', '云端硬盘 · 正在检查…')
+				: tr('GDrive: Syncing...', '云端硬盘 · 正在同步…'),
+		'syncing',
+	);
 
-	let progressNotice = manual ? new Notice(inspecting ? tr('Checking Google Drive…', '正在检查 Google Drive…') : tr('Syncing with Google Drive...', '正在与 Google Drive 同步…'), 0) : null;
+	let progressNotice = manual
+		? new Notice(
+			bootstrapSnapshot
+				? tr('Updating bootstrap snapshot…', '正在更新冷启动快照…')
+				: inspecting
+					? tr('Checking Google Drive…', '正在检查 Google Drive…')
+					: tr('Syncing with Google Drive...', '正在与 Google Drive 同步…'),
+			0,
+		)
+		: null;
 
 	const hideProgress = () => {
 		progressNotice?.hide();
@@ -77,6 +97,59 @@ export async function runWorkflow(request: SyncRequest, workflow: WorkflowContex
 		};
 		if (resumePath)
 			context.settings.pausedPaths = context.settings.pausedPaths.filter(path => path !== resumePath);
+		if (bootstrapSnapshot) {
+			if (!context.settings.enableBootstrapSnapshot) {
+				plugin.setStatus(tr('Drive: Idle', '云端硬盘 · 空闲'), 'idle');
+				return null;
+			}
+			if (!isBootstrapCompressionSupported()) {
+				plugin.setStatus(tr('Drive: Idle', '云端硬盘 · 空闲'), 'idle');
+				new Notice(tr('Bootstrap snapshot is unavailable in this runtime.', '当前运行环境不支持冷启动快照压缩。'));
+				return null;
+			}
+			const state = await plugin.store.load();
+			signal.throwIfAborted();
+			if (!state.rootFolderId || !state.target?.accountId) {
+				plugin.setStatus(tr('Drive: Setup required', '云端硬盘 · 待设置'), 'idle');
+				new Notice(tr('Complete vault setup before updating the bootstrap snapshot.', '请先完成笔记库同步设置，再更新冷启动快照。'));
+				return null;
+			}
+			if (state.pendingMerge) {
+				plugin.setStatus(tr('Drive: Review required', '云端硬盘 · 需要检查'), 'idle');
+				new Notice(tr('Finish receive-only setup before updating the bootstrap snapshot.', '请先完成仅接收模式的设置，再更新冷启动快照。'));
+				return null;
+			}
+			const accountId = await plugin.auth.getAccountId();
+			signal.throwIfAborted();
+			if (!matchesTarget(state, syncTarget(context.settings, plugin.app.vault.getName(), accountId))) {
+				throw new Error(ROOT_ERROR);
+			}
+			await requireRoot(context.drive, state.rootFolderId);
+			signal.throwIfAborted();
+			const published = await publishBootstrapSnapshot({
+				app: context.app,
+				pluginId: context.pluginId,
+				drive: context.drive,
+				store: context.store,
+				settings: context.settings,
+				state,
+				check: () => signal.throwIfAborted(),
+				force: true,
+			});
+			signal.throwIfAborted();
+			plugin.setStatus(tr('Drive: Idle', '云端硬盘 · 空闲'), 'idle');
+			if (published.updated) {
+				new Notice(
+					tr(
+						`Bootstrap snapshot updated (${published.includedCount ?? 0} files).`,
+						`冷启动快照已更新（${published.includedCount ?? 0} 个文件）。`,
+					),
+				);
+			} else {
+				new Notice(tr('No eligible files to include in the bootstrap snapshot.', '没有可打包进冷启动快照的文件。'));
+			}
+			return null;
+		}
 		if (tool) {
 			const approved = await approvedTool(context, tool, path => {
 				plugin.setStatus(tr('Drive: Review', '云端硬盘 · 检查'), 'idle');

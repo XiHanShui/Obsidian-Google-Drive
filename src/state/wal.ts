@@ -1,4 +1,4 @@
-import type { BaseEntry, RemoteNode, SyncState } from '../types';
+import type { BaseEntry, BootstrapSnapshotMeta, RemoteNode, SyncState } from '../types';
 import { baseNameOf } from '../utils/path';
 import { defineProp, isConvergedBase, sameJson } from './codec';
 
@@ -20,6 +20,7 @@ interface WalRecord {
 	s?: SyncState['selection'] | null;
 	c?: string[] | null;
 	k?: Record<string, RecoveryCopy | null>;
+	bs?: BootstrapSnapshotMeta | null;
 	u?: WalConvergedUpsert[];
 	n?: RemoteNode[];
 	dn?: string[];
@@ -110,6 +111,7 @@ export function encodeWalRecord(
 	if (next.lastSyncAt !== prev.lastSyncAt) record.l = next.lastSyncAt;
 	if (!sameJson(prev.selection, next.selection)) record.s = next.selection ?? null;
 	if (!sameJson(prev.configConflicts, next.configConflicts)) record.c = next.configConflicts ?? null;
+	if (!sameJson(prev.bootstrapSnapshot, next.bootstrapSnapshot)) record.bs = next.bootstrapSnapshot ?? null;
 
 	const prevCopies = prev.recoveryCopies ?? {};
 	const nextCopies = next.recoveryCopies ?? {};
@@ -326,6 +328,21 @@ function decodeConvergedUpsert(
 	return null;
 }
 
+function isValidBootstrapMeta(value: unknown): value is BootstrapSnapshotMeta {
+	if (!value || typeof value !== 'object' || Array.isArray(value)) return false;
+	const bs = value as BootstrapSnapshotMeta;
+	return (
+		typeof bs.fileId === 'string' &&
+		bs.fileId.length > 0 &&
+		typeof bs.createdAt === 'number' &&
+		Number.isFinite(bs.createdAt) &&
+		typeof bs.changesCount === 'number' &&
+		Number.isInteger(bs.changesCount) &&
+		bs.changesCount >= 0 &&
+		typeof bs.changesPageToken === 'string'
+	);
+}
+
 function validateAndDecodeRecord(
 	record: WalRecord,
 	rootFolderId: string,
@@ -345,6 +362,9 @@ function validateAndDecodeRecord(
 		return null;
 	}
 	if (record.k !== undefined && (typeof record.k !== 'object' || record.k === null || Array.isArray(record.k))) {
+		return null;
+	}
+	if (record.bs !== undefined && record.bs !== null && !isValidBootstrapMeta(record.bs)) {
 		return null;
 	}
 	if (record.n !== undefined && (!Array.isArray(record.n) || record.n.some((item) => !isValidRemoteNode(item)))) {
@@ -449,6 +469,10 @@ export function replayWal(state: SyncState, walText: string, snapshotRevision: s
 			}
 			if (Object.keys(copies).length) state.recoveryCopies = copies;
 			else delete state.recoveryCopies;
+		}
+		if (record.bs !== undefined) {
+			if (record.bs === null) delete state.bootstrapSnapshot;
+			else state.bootstrapSnapshot = { ...record.bs };
 		}
 
 		entries++;

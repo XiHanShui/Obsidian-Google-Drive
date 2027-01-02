@@ -21,6 +21,10 @@ const warnings = new Map([
 	['Could not remove the previous local index.', '无法移除旧版索引。'],
 	['Could not remove the obsolete download record.', '无法移除旧下载记录。'],
 	['Index reset. Could not remove the obsolete cursor file.', '已重置索引，但无法移除旧进度文件。'],
+	['Bootstrap snapshot updated.', '冷启动快照已更新。'],
+	['Could not update bootstrap snapshot.', '无法更新冷启动快照，已跳过。'],
+	['Bootstrap snapshot skipped: gzip compression is not supported in this runtime.', '当前运行环境不支持 gzip 压缩，已跳过冷启动快照。'],
+	['Bootstrap snapshot unavailable or invalid; falling back to per-file download.', '冷启动快照不可用或校验失败，已自动回退为逐文件下载。'],
 ]);
 
 function describe(entry: SyncLogEntry) {

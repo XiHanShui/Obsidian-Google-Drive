@@ -180,7 +180,7 @@ export class SyncScheduler {
 		const run: ExecuteSync = tracking => execute({
 			...tracking, selfWrites: this.selfWrites, pauseRequested: () => !paused && !!settings.automaticPause,
 		});
-		if (request.kind === 'file' || request.kind === 'tool') {
+		if (request.kind === 'file' || request.kind === 'tool' || request.kind === 'bootstrap-snapshot') {
 			// 单文件写入产生的事件不能推迟其他路径的截止时间。
 			if (request.kind === 'file') this.idleReady = false;
 			const deadline = this.editDeadline;
