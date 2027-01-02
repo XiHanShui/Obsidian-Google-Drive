@@ -207,7 +207,7 @@ export async function prepareSync(options: SyncContext, state: SyncState, copyDa
 	await reserveCopies(plan, vault, state, remote.snapshot);
 	const receivePlan = (initial || state.pendingMerge) && state.rootFolderId
 		? await receiveOnly(plan, vault, copyDate, state, snapshot) : undefined;
-	return { state, snapshot, checkpoint, plan, targetFile: undefined, receivePlan, remote, initial, returning: [...returning], resumePath };
+	return { state, snapshot, checkpoint, plan, receivePlan, remote, initial, returning: [...returning], resumePath };
 }
 
 export type Prepared = Awaited<ReturnType<typeof prepareSync>>;

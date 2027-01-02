@@ -468,3 +468,197 @@ describe('headRevisionId & listRevisions pagination (#42)', () => {
 		expect(revPage.nextPageToken).toBe('p2');
 	});
 });
+
+describe('drive.file single-query listSubtree with automatic BFS fallback (#43)', () => {
+	beforeEach(() => {
+		mocks.requestUrl.mockReset();
+	});
+
+	const makeClient = () =>
+		new GoogleDriveClient({
+			getAccessToken: async () => 'token',
+		} as unknown as GoogleAuthManager);
+
+	it('lists a 337-item depth-3 vault in 1 files.list call under flatScope and excludes items outside root', async () => {
+		// Build 30 folders across depth 1..3 and 307 files (337 items total) plus root itself + 20 foreign items
+		const files: Array<Record<string, unknown>> = [
+			{ id: 'root-vault', name: 'Vault', parents: ['my-drive'], mimeType: DRIVE_FOLDER_MIME },
+			{ id: 'foreign-root', name: 'OtherVault', parents: ['my-drive'], mimeType: DRIVE_FOLDER_MIME },
+		];
+		for (let i = 0; i < 19; i++) {
+			files.push({
+				id: `foreign-${i}`,
+				name: `other-${i}.md`,
+				parents: ['foreign-root'],
+				mimeType: 'text/markdown',
+				md5Checksum: 'fff',
+				size: '3',
+				modifiedTime: '2026-01-01T00:00:00Z',
+			});
+		}
+		// 10 depth-1 folders, 10 depth-2 folders, 10 depth-3 folders = 30 folders
+		for (let i = 0; i < 10; i++) {
+			files.push({
+				id: `d1-${i}`,
+				name: `dir1-${i}`,
+				parents: ['root-vault'],
+				mimeType: DRIVE_FOLDER_MIME,
+				modifiedTime: '2026-01-01T00:00:00Z',
+			});
+			files.push({
+				id: `d2-${i}`,
+				name: `dir2-${i}`,
+				parents: [`d1-${i}`],
+				mimeType: DRIVE_FOLDER_MIME,
+				modifiedTime: '2026-01-01T00:00:00Z',
+			});
+			files.push({
+				id: `d3-${i}`,
+				name: `dir3-${i}`,
+				parents: [`d2-${i}`],
+				mimeType: DRIVE_FOLDER_MIME,
+				modifiedTime: '2026-01-01T00:00:00Z',
+			});
+		}
+		// 307 files distributed across depth 1..3 (reverse parent order too to prove order-independence)
+		for (let i = 0; i < 307; i++) {
+			const bucket = i % 10;
+			const parent = i % 3 === 0 ? `d3-${bucket}` : i % 3 === 1 ? `d2-${bucket}` : `d1-${bucket}`;
+			files.push({
+				id: `file-${i}`,
+				name: `note-${i}.md`,
+				parents: [parent],
+				mimeType: 'text/markdown',
+				md5Checksum: 'abc',
+				size: '10',
+				modifiedTime: '2026-01-01T00:00:00Z',
+			});
+		}
+
+		mocks.requestUrl.mockResolvedValueOnce(makeResponse(200, { files }));
+
+		const client = makeClient();
+		const nodes = await client.listSubtree('root-vault', { flatScope: true });
+
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(1);
+		const url = new URL((mocks.requestUrl.mock.calls[0]?.[0] as { url: string }).url);
+		expect(url.pathname).toBe('/drive/v3/files');
+		expect(url.searchParams.get('q')).toBe('trashed=false');
+		expect(url.searchParams.get('pageSize')).toBe('1000');
+		expect(url.searchParams.get('spaces')).toBe('drive');
+
+		expect(Object.keys(nodes)).toHaveLength(337);
+		expect(nodes['root-vault']).toBeUndefined();
+		expect(nodes['foreign-root']).toBeUndefined();
+		expect(nodes['foreign-0']).toBeUndefined();
+		expect(nodes['d3-9']?.parentId).toBe('d2-9');
+		expect(nodes['file-0']?.parentId).toBe('d3-0');
+	});
+
+	it('continues flat pagination when <=50% of page 1 lies outside root and links cross-page parents', async () => {
+		mocks.requestUrl
+			.mockResolvedValueOnce(
+				makeResponse(200, {
+					nextPageToken: 'page-2',
+					files: [
+						{ id: 'd1', name: 'A', parents: ['root-vault'], mimeType: DRIVE_FOLDER_MIME },
+						{ id: 'f1', name: 'a.md', parents: ['d1'], mimeType: 'text/markdown', md5Checksum: '1', size: '1' },
+						{ id: 'f2', name: 'b.md', parents: ['d1'], mimeType: 'text/markdown', md5Checksum: '2', size: '1' },
+						// Parent d2 arrives on page 2
+						{ id: 'f3', name: 'c.md', parents: ['d2'], mimeType: 'text/markdown', md5Checksum: '3', size: '1' },
+						// 1 unrelated item (2/5 = 40% outside <= 50%)
+						{ id: 'other', name: 'x.md', parents: ['foreign'], mimeType: 'text/markdown', md5Checksum: '9', size: '1' },
+					],
+				}),
+			)
+			.mockResolvedValueOnce(
+				makeResponse(200, {
+					files: [
+						{ id: 'd2', name: 'B', parents: ['root-vault'], mimeType: DRIVE_FOLDER_MIME },
+					],
+				}),
+			);
+
+		const client = makeClient();
+		const nodes = await client.listSubtree('root-vault', { flatScope: true });
+
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(2);
+		const page2Url = new URL((mocks.requestUrl.mock.calls[1]?.[0] as { url: string }).url);
+		expect(page2Url.searchParams.get('pageToken')).toBe('page-2');
+		expect(Object.keys(nodes).sort()).toEqual(['d1', 'd2', 'f1', 'f2', 'f3']);
+	});
+
+	it('aborts flat pagination and falls back to parent-batched BFS when >50% of page 1 lies outside root', async () => {
+		// Page 1 has nextPageToken and 7 foreign items (including a foreign subtree) vs 2 vault items (>50% outside)
+		mocks.requestUrl
+			.mockResolvedValueOnce(
+				makeResponse(200, {
+					nextPageToken: 'page-2-should-not-be-fetched',
+					files: [
+						{ id: 'vault-dir', name: 'Notes', parents: ['root-vault'], mimeType: DRIVE_FOLDER_MIME },
+						{ id: 'vault-f1', name: 'a.md', parents: ['vault-dir'], mimeType: 'text/markdown', md5Checksum: '1', size: '1' },
+						{ id: 'other-root', name: 'OtherVault', parents: ['my-drive'], mimeType: DRIVE_FOLDER_MIME },
+						{ id: 'other-1', name: '1.md', parents: ['other-root'], mimeType: 'text/markdown' },
+						{ id: 'other-2', name: '2.md', parents: ['other-root'], mimeType: 'text/markdown' },
+						{ id: 'other-3', name: '3.md', parents: ['other-root'], mimeType: 'text/markdown' },
+						{ id: 'other-4', name: '4.md', parents: ['other-root'], mimeType: 'text/markdown' },
+						{ id: 'other-5', name: '5.md', parents: ['other-root'], mimeType: 'text/markdown' },
+						{ id: 'other-6', name: '6.md', parents: ['other-root'], mimeType: 'text/markdown' },
+					],
+				}),
+			)
+			// BFS round 1: children of root-vault
+			.mockResolvedValueOnce(
+				makeResponse(200, {
+					files: [{ id: 'vault-dir', name: 'Notes', parents: ['root-vault'], mimeType: DRIVE_FOLDER_MIME }],
+				}),
+			)
+			// BFS round 2: children of vault-dir
+			.mockResolvedValueOnce(
+				makeResponse(200, {
+					files: [{ id: 'vault-f1', name: 'a.md', parents: ['vault-dir'], mimeType: 'text/markdown', md5Checksum: '1', size: '1' }],
+				}),
+			);
+
+		const client = makeClient();
+		const nodes = await client.listSubtree('root-vault', { flatScope: true });
+
+		expect(mocks.requestUrl).toHaveBeenCalledTimes(3);
+		const bfs1Url = new URL((mocks.requestUrl.mock.calls[1]?.[0] as { url: string }).url);
+		expect(bfs1Url.searchParams.get('q')).toContain("'root-vault' in parents");
+		expect(bfs1Url.searchParams.get('pageToken')).toBeNull();
+		expect(Object.keys(nodes).sort()).toEqual(['vault-dir', 'vault-f1']);
+	});
+
+	it('throws on incompleteSearch during flatScope listing', async () => {
+		mocks.requestUrl.mockResolvedValueOnce(makeResponse(200, { incompleteSearch: true, files: [] }));
+		const client = makeClient();
+		await expect(client.listSubtree('root-vault', { flatScope: true })).rejects.toThrow(/Incomplete Drive/);
+	});
+
+	it('notifies rate-limit handler on HTTP 429 and retryable 403 while honoring Retry-After', async () => {
+		vi.useFakeTimers();
+		vi.stubGlobal('window', globalThis);
+		try {
+			const onRateLimit = vi.fn();
+			const client = makeClient();
+			client.setRateLimitHandler(onRateLimit);
+
+			mocks.requestUrl
+				.mockResolvedValueOnce(makeResponse(429, {}, 'Too Many Requests', { 'Retry-After': '1' }))
+				.mockResolvedValueOnce(
+					makeResponse(403, {}, '{"error":{"errors":[{"reason":"userRateLimitExceeded"}]}}'),
+				)
+				.mockResolvedValueOnce(makeResponse(200, { startPageToken: '99' }));
+
+			const promise = client.getStartPageToken();
+			await vi.runAllTimersAsync();
+			expect(await promise).toBe('99');
+			expect(onRateLimit).toHaveBeenCalledTimes(2);
+			expect(mocks.requestUrl).toHaveBeenCalledTimes(3);
+		} finally {
+			vi.unstubAllGlobals();
+			vi.useRealTimers();
+		}
+	});
+});

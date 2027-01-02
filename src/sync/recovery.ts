@@ -1,20 +1,23 @@
 import type { App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
+import { remoteFileAt } from '../drive/tree';
 import type { RemoteFileEntry } from '../types';
 import { md5 } from '../utils/md5';
 import { writeRecoveryCopy } from './recovery-copy';
 export { writeRecoveryCopy } from './recovery-copy';
 import { syncFilter } from '../utils/path';
 import type { SyncContext } from './prepare';
-import { lookupTargetFile } from './target-file';
+import { resolveRemoteTarget } from './remote';
 
 export async function cloudFile(options: SyncContext, path: string) {
-	const { app, store, settings, pluginId } = options;
-	const filter = syncFilter(app.vault.configDir, pluginId, { ...settings, pausedPaths: [] });
-	if (!filter(path, 'file')) throw new Error('This file is excluded from sync.');
-	const { file } = await lookupTargetFile(options, await store.load(), path);
-	if (!file) throw new Error('Drive file missing. Preview vault sync.');
-	return file;
+	const { app, drive, store, settings, pluginId, signal } = options;
+	if (!syncFilter(app.vault.configDir, pluginId, { ...settings, pausedPaths: [] })(path, 'file'))
+		throw new Error('This file is excluded from sync.');
+	const { node } = await resolveRemoteTarget(options, await store.load(), path);
+	if (!node) throw new Error('Drive file missing. Preview vault sync.');
+	const verified = (await drive.requireUnchanged(node)) ?? node;
+	signal?.throwIfAborted();
+	return { ...remoteFileAt(verified, path), version: verified.version };
 }
 
 async function readCopy(drive: GoogleDriveClient, remote: RemoteFileEntry) {

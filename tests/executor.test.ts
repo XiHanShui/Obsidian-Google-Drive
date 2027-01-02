@@ -1015,4 +1015,248 @@ describe('runSync executor', () => {
 		expect(summary).toContain('note.md');
 		expect(summary).toMatch(/version history|concurrent/i);
 	});
+
+	it('batches level-grouped remoteCreateFolder and skips orphaned children on partial failure (#43)', async () => {
+		const folders = [
+			...Array.from({ length: 30 }, (_, i) => `top-${String(i).padStart(2, '0')}`),
+			'top-00/child-a',
+			'top-01/child-b',
+			'top-02/child-c',
+		];
+		const env = createInMemoryEnv({}, folders);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		await store.save({
+			version: 1,
+			target: { accountId: 'account', clientId: '', scope: 'drive.file', vaultName: 'TestVault', folderName: 'TestVault' },
+			rootFolderId: 'root-id',
+			changesPageToken: 'tok-1',
+			lastSyncAt: 1000,
+			base: {},
+			remoteNodes: {},
+		});
+
+		const batchSizes: number[] = [];
+		let seq = 0;
+		const batchCreateFolders = vi.fn(async (items: readonly { name: string; parentId: string }[]) => {
+			batchSizes.push(items.length);
+			return items.map((item) => {
+				if (item.name === 'top-01') {
+					return { ok: false, status: 403, error: new Error('Forbidden') };
+				}
+				const id = `dir-${++seq}`;
+				return {
+					ok: true,
+					status: 200,
+					node: {
+						id,
+						name: item.name,
+						parentId: item.parentId,
+						type: 'folder' as const,
+						md5: '',
+						modifiedTime: '2026-01-01T00:00:00Z',
+						size: 0,
+						trashed: false,
+					},
+				};
+			});
+		});
+
+		const drive = {
+			requireUnchanged: vi.fn(async () => undefined),
+			verifyFolderExists: vi.fn(async () => true),
+			listChanges: vi.fn(async () => ({ newStartPageToken: 'tok-2', changes: [] })),
+			createFolder: vi.fn(),
+			batchCreateFolders,
+		} as unknown as GoogleDriveClient;
+
+		const result = await runSync({
+			app: env.app as never,
+			auth: { getAccountId: async () => 'account' },
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS },
+		});
+
+		// Depth 1: 30 folders in 1 batch; Depth 2: 2 folders (top-01/child-b skipped because parent failed) in 1 batch
+		expect(batchSizes).toEqual([30, 2]);
+		expect(drive.createFolder).not.toHaveBeenCalled();
+		expect(result.status).toBe('partial');
+		expect(result.folderCreates).toBe(31);
+		expect(result.errors.sort()).toEqual(['top-01', 'top-01/child-b']);
+	});
+
+	it('batches 20 remoteMove operations via batchGetNodes + batchMoveOrRename while aborting changed items (#43)', async () => {
+		const initialFiles: Record<string, string> = {};
+		const base: SyncState['base'] = {};
+		const remoteNodes: SyncState['remoteNodes'] = {};
+		for (let i = 0; i < 20; i++) {
+			const oldPath = `old-${i}.md`;
+			const newPath = `new-${i}.md`;
+			const content = `unique-content-${i}`;
+			const md5 = md5String(content);
+			initialFiles[newPath] = content;
+			base[oldPath] = {
+				id: `file-${i}`,
+				parentId: 'root-id',
+				type: 'file',
+				path: oldPath,
+				localMtime: 1000,
+				localSize: content.length,
+				md5,
+				remoteModifiedTime: '2026-01-01T00:00:00Z',
+			};
+			remoteNodes[`file-${i}`] = {
+				id: `file-${i}`,
+				name: oldPath,
+				parentId: 'root-id',
+				type: 'file',
+				md5,
+				modifiedTime: '2026-01-01T00:00:00Z',
+				size: content.length,
+				trashed: false,
+			};
+		}
+
+		const env = createInMemoryEnv(initialFiles, []);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		await store.save({
+			version: 1,
+			target: { accountId: 'account', clientId: '', scope: 'drive.file', vaultName: 'TestVault', folderName: 'TestVault' },
+			rootFolderId: 'root-id',
+			changesPageToken: 'tok-1',
+			lastSyncAt: 1000,
+			base,
+			remoteNodes,
+		});
+
+		const batchGetNodes = vi.fn(async (ids: readonly string[]) =>
+			ids.map((id) => ({
+				ok: true,
+				status: 200,
+				// Simulate file-5 changing concurrently on Drive before move
+				node:
+					id === 'file-5'
+						? { ...remoteNodes[id]!, md5: md5String('changed-remotely') }
+						: { ...remoteNodes[id]! },
+			})),
+		);
+		const batchMoveOrRename = vi.fn(
+			async (items: readonly { fileId: string; name?: string; addParentId?: string }[]) =>
+				items.map((item) => ({
+					ok: true,
+					status: 200,
+					node: {
+						...remoteNodes[item.fileId]!,
+						name: item.name ?? remoteNodes[item.fileId]!.name,
+						parentId: item.addParentId ?? remoteNodes[item.fileId]!.parentId,
+					},
+				})),
+		);
+
+		const drive = {
+			requireUnchanged: vi.fn(async () => undefined),
+			verifyFolderExists: vi.fn(async () => true),
+			listChanges: vi.fn(async () => ({ newStartPageToken: 'tok-2', changes: [] })),
+			moveOrRename: vi.fn(),
+			batchGetNodes,
+			batchMoveOrRename,
+		} as unknown as GoogleDriveClient;
+
+		const result = await runSync({
+			app: env.app as never,
+			auth: { getAccountId: async () => 'account' },
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS },
+		});
+
+		expect(batchGetNodes).toHaveBeenCalledTimes(1);
+		expect(batchGetNodes.mock.calls[0]?.[0]).toHaveLength(20);
+		expect(batchMoveOrRename).toHaveBeenCalledTimes(1);
+		expect(batchMoveOrRename.mock.calls[0]?.[0]).toHaveLength(19);
+		expect(drive.moveOrRename).not.toHaveBeenCalled();
+		expect(result.moves).toBe(19);
+		expect(result.errors).toEqual(['new-5.md']);
+	});
+
+	it('batches multiple remoteTrash file deletions while preserving requireUnchanged and partial error reporting (#43)', async () => {
+		const base: SyncState['base'] = {};
+		const remoteNodes: SyncState['remoteNodes'] = {};
+		for (let i = 0; i < 4; i++) {
+			const path = `del-${i}.md`;
+			const md5 = md5String(`body-${i}`);
+			base[path] = {
+				id: `d-${i}`,
+				parentId: 'root-id',
+				type: 'file',
+				path,
+				localMtime: 1000,
+				localSize: 6,
+				md5,
+				remoteModifiedTime: '2026-01-01T00:00:00Z',
+			};
+			remoteNodes[`d-${i}`] = {
+				id: `d-${i}`,
+				name: path,
+				parentId: 'root-id',
+				type: 'file',
+				md5,
+				modifiedTime: '2026-01-01T00:00:00Z',
+				size: 6,
+				trashed: false,
+			};
+		}
+
+		const env = createInMemoryEnv({}, []);
+		const store = new SyncStore(env.adapter as never, '.obsidian', 'gdrive-vault-sync-xhs');
+		await store.save({
+			version: 1,
+			target: { accountId: 'account', clientId: '', scope: 'drive.file', vaultName: 'TestVault', folderName: 'TestVault' },
+			rootFolderId: 'root-id',
+			changesPageToken: 'tok-1',
+			lastSyncAt: 1000,
+			base,
+			remoteNodes,
+		});
+
+		const batchGetNodes = vi.fn(async (ids: readonly string[]) =>
+			ids.map((id) => ({ ok: true, status: 200, node: { ...remoteNodes[id]! } })),
+		);
+		const batchTrashFiles = vi.fn(async (ids: readonly string[]) =>
+			ids.map((id) =>
+				id === 'd-2'
+					? { ok: false, status: 404, error: new Error('Not found') }
+					: { ok: true, status: 200 },
+			),
+		);
+
+		const drive = {
+			requireUnchanged: vi.fn(async () => undefined),
+			verifyFolderExists: vi.fn(async () => true),
+			listChanges: vi.fn(async () => ({ newStartPageToken: 'tok-2', changes: [] })),
+			trashFile: vi.fn(),
+			batchGetNodes,
+			batchTrashFiles,
+		} as unknown as GoogleDriveClient;
+
+		const result = await runSync({
+			review: async () => 'sync',
+			app: env.app as never,
+			auth: { getAccountId: async () => 'account' },
+			pluginId: 'gdrive-vault-sync-xhs',
+			drive,
+			store,
+			settings: { ...DEFAULT_SETTINGS, massDeleteThreshold: 0 },
+		});
+
+		expect(batchGetNodes).toHaveBeenCalledTimes(1);
+		expect(batchTrashFiles).toHaveBeenCalledTimes(1);
+		expect(drive.trashFile).not.toHaveBeenCalled();
+		expect(result.deletes).toBe(3);
+		expect(result.errors).toEqual(['del-2.md']);
+		const saved = await store.load();
+		expect(Object.keys(saved.base)).toEqual(['del-2.md']);
+	});
 });
