@@ -7,6 +7,7 @@ import type { RemoteNode, RemoteSnapshot, SyncAction, SyncPlan, SyncResult, Sync
 import { md5 } from '../utils/md5';
 import { baseNameOf, numberedRecoveryPath, parentPathOf, recoveryPath, RECOVERY_DIR } from '../utils/path';
 import type { localFiles } from './local';
+import type { SelfWriteLedger } from './self-writes';
 import type { transfers } from './transfers';
 
 type Conflict = Extract<SyncAction, { kind: 'conflict' }>;
@@ -178,6 +179,7 @@ export async function restoreInterruptedMoves(state: SyncState, actions: SyncAct
 interface CopyContext {
 	app: App;
 	markdown?: MarkdownBases;
+	selfWrites?: SelfWriteLedger;
 	check: () => void;
 	drive: GoogleDriveClient;
 	state: SyncState;
@@ -251,7 +253,7 @@ export async function syncConflict(action: Conflict, context: CopyContext) {
 		if (ancestor && base && base.id === remote.id && download && remote.md5 && copy.id !== remote.id &&
 			copy.md5 === download.hash && /\.md$/i.test(file.path)) {
 			await drive.requireUnchanged(state.remoteNodes[remote.id]!);
-			const merged = await mergeNote(context.app, file, base, ancestor, content, context.check);
+			const merged = await mergeNote(context.app, file, base, ancestor, content, context.check, context.selfWrites);
 			if (merged) {
 				original = merged;
 				(result.merged ??= []).push(file.path);

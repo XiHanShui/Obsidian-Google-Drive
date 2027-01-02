@@ -3,6 +3,7 @@ import type { BaseEntry, LocalFileEntry } from '../types';
 import { beforeMergePath } from '../utils/path';
 import { md5 } from '../utils/md5';
 import { writeRecoveryCopy } from './recovery-copy';
+import type { SelfWriteLedger } from './self-writes';
 
 const MAX_NOTE = 128 * 1024;
 const MAX_BYTES = 1024 * 1024;
@@ -58,7 +59,7 @@ export function mergeMarkdown(base: string, local: string, remote: string) {
 }
 
 export async function mergeNote(app: App, file: LocalFileEntry, base: BaseEntry, ancestor: ArrayBuffer,
-	remote: ArrayBuffer, check: () => void) {
+	remote: ArrayBuffer, check: () => void, selfWrites?: SelfWriteLedger) {
 	const note = app.vault.getFileByPath(file.path);
 	if (!note || Math.max(file.size, remote.byteLength) > MAX_NOTE || md5(ancestor) !== base.md5) return;
 	const data = await app.vault.readBinary(note);
@@ -75,11 +76,24 @@ export async function mergeNote(app: App, file: LocalFileEntry, base: BaseEntry,
 	const saved = app.vault.getFileByPath(backup);
 	if (!saved || md5(await app.vault.readBinary(saved)) !== file.md5) throw new Error('Backup verification failed.');
 	check();
-	await app.vault.process(note, current => {
-		check();
-		if (note.path !== file.path || md5(encode(current)) !== file.md5) throw new Error('Local note changed.');
-		return merged;
-	});
 	const content = encode(merged);
+	const token = selfWrites?.record({
+		path: file.path,
+		kind: 'file',
+		op: 'modify',
+		mtime: Date.now(),
+		size: content.byteLength,
+	});
+	try {
+		await app.vault.process(note, current => {
+			check();
+			if (note.path !== file.path || md5(encode(current)) !== file.md5) throw new Error('Local note changed.');
+			return merged;
+		});
+	} catch (error) {
+		if (token) selfWrites?.cancel(token);
+		throw error;
+	}
+	if (token) selfWrites?.update(token, { mtime: note.stat.mtime, size: content.byteLength });
 	return { ...file, mtime: note.stat.mtime, size: content.byteLength, md5: md5(content) };
 }

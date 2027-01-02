@@ -194,6 +194,7 @@ export async function approvedSync(request: SyncExecutorOptions) {
 	const options = {
 		...request, accountId,
 		folderRename: request.preview || request.resumeAutomatic || request.settings.automaticPause ? undefined : request.folderRename,
+		canShortCircuitIdle: request.preview || request.resumeAutomatic || request.settings.automaticPause ? false : request.canShortCircuitIdle,
 	};
 	const copyDate = new Date();
 	let current = await prepareSync(options, saved, copyDate);

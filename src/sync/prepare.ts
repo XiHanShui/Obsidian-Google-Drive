@@ -1,7 +1,7 @@
 import type { App } from 'obsidian';
 import type { GoogleDriveClient } from '../drive/client';
 import type { SyncStore } from '../state/sync-store';
-import type { PluginSettings, SyncProgress, SyncState } from '../types';
+import type { LocalSnapshot, PluginSettings, RemoteSnapshot, SyncPlan, SyncProgress, SyncState } from '../types';
 import { ancestorDirsOf, isConfigPath, syncFilter } from '../utils/path';
 import { foldDirectoryMove } from './directory-moves';
 import { reserveCopies } from './effects';
@@ -10,6 +10,7 @@ import { buildSyncPlan } from './planner';
 import { changedFiles } from './incremental';
 import { fetchRemote, remoteTree, requireRoot, syncTarget } from './remote';
 import { prepareFile } from './single-file';
+import type { SelfWriteLedger } from './self-writes';
 import { scanLocalVault } from './scanner';
 
 export interface SyncContext {
@@ -26,6 +27,8 @@ export interface SyncContext {
 	forceFullScan?: boolean;
 	folderRename?: { from: string; to: string };
 	dirtyPaths?: ReadonlySet<string> | null;
+	canShortCircuitIdle?: boolean;
+	selfWrites?: SelfWriteLedger;
 	reviewChanges?: () => ReadonlySet<string> | null;
 	onProgress?: (progress: SyncProgress) => void;
 }
@@ -74,6 +77,52 @@ export async function prepareSync(options: SyncContext, state: SyncState, copyDa
 		filter,
 	);
 	check();
+	if (
+		options.canShortCircuitIdle &&
+		!options.forceFullScan &&
+		!initial &&
+		!state.pendingMerge &&
+		!resumePath &&
+		!settings.syncConfigDir &&
+		!settings.automaticPause &&
+		!previous &&
+		!state.configConflicts?.length &&
+		!options.folderRename &&
+		!reviewed &&
+		options.dirtyPaths &&
+		options.dirtyPaths.size === 0 &&
+		!checkpoint.dirty &&
+		!checkpoint.trashed?.size
+	) {
+		const snapshot: LocalSnapshot = {
+			files: Object.create(null) as LocalSnapshot['files'],
+			folders: Object.create(null) as LocalSnapshot['folders'],
+		};
+		const remoteSnapshot: RemoteSnapshot = {
+			files: Object.create(null) as RemoteSnapshot['files'],
+			folders: Object.create(null) as RemoteSnapshot['folders'],
+		};
+		const plan: SyncPlan = {
+			actions: [],
+			deletePreview: { local: [], remote: [] },
+			summary: {
+				uploads: 0, downloads: 0, moves: 0, localDeletes: 0, remoteDeletes: 0,
+				conflicts: 0, folderCreates: 0, emptyDirRemovals: 0, skipped: 0,
+			},
+		};
+		return {
+			state,
+			snapshot,
+			checkpoint,
+			plan,
+			targetFile: undefined,
+			receivePlan: undefined,
+			remote: { snapshot: remoteSnapshot, protectedFolders: new Set<string>() },
+			initial: false,
+			returning: [] as string[],
+			resumePath: undefined,
+		};
+	}
 	onProgress?.({ phase: 'scanning', completed: 0, total: 1, detail: 'Scanning local vault' });
 	const dirtyPaths = reviewed ? options.reviewChanges?.() ?? null : options.dirtyPaths;
 	const unresolved = syncConfigDir ? state.configConflicts : undefined;

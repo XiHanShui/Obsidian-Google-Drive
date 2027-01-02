@@ -76,7 +76,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 	check();
 	const commit = await prepareLocalWrites(state, actions, store, check, result.errors);
 	const folderCreated = () => { result.folderCreates++; };
-	const local = localFiles(app, snapshot, check, folderCreated, commit);
+	const local = localFiles(app, snapshot, check, folderCreated, commit, options.selfWrites);
 	const ensureRemote = remoteFolders(state, remote.snapshot, drive, check, folderCreated);
 	const markdown = options.settings.autoMergeMarkdown ? store.markdown : undefined;
 	const transfer = transfers(state, drive, local, ensureRemote, check, prepared.targetFile?.verifyTarget, markdown);
@@ -108,7 +108,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 
 	for (const act of byKind('renameFolder')) {
 		await attempt(act, async () => {
-			await renameDirectory(act, app, drive, state, snapshot, local.verify, check);
+			await renameDirectory(act, app, drive, state, snapshot, local.verify, check, options.selfWrites, options.dirtyPaths);
 			result.moves++;
 			result.movedItems += 1 + act.descendants.length;
 		});
@@ -152,8 +152,24 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 			if (await adapter.exists(toPath)) throw new Error('Destination already exists.');
 			check();
 			const existing = vault.getFileByPath(fromPath);
-			if (!isConfig && existing) await app.fileManager.renameFile(existing, toPath);
-			else await adapter.rename(fromPath, toPath);
+			if (!isConfig && existing) {
+				const token = options.selfWrites?.record({
+					path: toPath,
+					fromPath,
+					kind: 'file',
+					op: 'rename',
+					mtime: existing.stat.mtime,
+					size: existing.stat.size,
+				});
+				try {
+					await app.fileManager.renameFile(existing, toPath);
+				} catch (error) {
+					if (token) options.selfWrites?.cancel(token);
+					throw error;
+				}
+				const movedStat = await adapter.stat(toPath);
+				if (token && movedStat) options.selfWrites?.update(token, { mtime: movedStat.mtime, size: movedStat.size });
+			} else await adapter.rename(fromPath, toPath);
 			const stat = await adapter.stat(toPath);
 			if (!stat) throw new Error('Moved file missing.');
 			rememberFile(state, toPath, act.remote, { ...stat, md5: act.remote.md5 });
@@ -198,6 +214,7 @@ export async function runSync(options: SyncExecutorOptions): Promise<SyncResult>
 		state.pendingMerge ? 1 : 2,
 		(act) => attempt(act, () => syncConflict(act, {
 			drive, state, local, transfer, result, app, check,
+			selfWrites: options.selfWrites,
 			markdown: 'direct' in prepared ? markdown : undefined,
 			saveRecovery: (file, path) => saveRecoveryCopy(app, drive, file, check, path),
 		})),
